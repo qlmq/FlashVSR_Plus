@@ -671,7 +671,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 
 - Left: the job list (drag & drop files or folders). Right: settings, the selected job's log and input info. Bottom: the overall log.
 - Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(混在)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
-- Built-in preset: `4K` (the fastest measured settings: `--height 2160 --tile`, 768x3840 tiles, `--int8 --cf --kv-prefetch --kv-resident-layers 4`). Your own presets are stored as differences from the CLI defaults.
+- Built-in preset: `4K` (the fastest measured settings: `--height 2160 --tile`, 768x3840 tiles, `--int8 --cf --kv-prefetch --decoder-tensorrt`; without the `tensorrt` package the decoder runs in PyTorch). Your own presets are stored as differences from the CLI defaults.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
 - `python -m gui.check_options` checks that the GUI option table matches the CLI parser.

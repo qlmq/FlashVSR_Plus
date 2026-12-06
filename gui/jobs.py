@@ -106,11 +106,13 @@ class Job:
 BUILTIN_PRESETS = {
     # Fastest measured (RTX 4070 Ti Super): 3 full-width 768-row tiles + INT8
     # (0.863 fps against 0.839 for 2x2 tiles + INT8); KV prefetch fits in VRAM
-    # with these tiles and adds ~3% (0.850-0.878 fps). 4 GPU-resident KV layers
-    # trade ~2 GiB VRAM for ~2.4 GiB less pinned RAM (VRAM peak 10.7 GiB).
+    # with these tiles and adds ~3% (0.850-0.878 fps). No GPU-resident KV layers:
+    # 4 of them ran out of VRAM on long videos. The TensorRT decoder (falls back
+    # to PyTorch when tensorrt is not installed) avoided that OOM and was ~10%
+    # faster on long videos.
     "4K": {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
            "color_correction": True, "int8": True, "kv_prefetch": True,
-           "kv_resident_layers": 4},
+           "decoder_tensorrt": True},
 }
 
 
