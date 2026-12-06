@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): video encoder options, sol_attn kernel choice,
+#   .env loading.
 from __future__ import annotations
 
 import argparse

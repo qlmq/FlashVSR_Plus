@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): normalized LQ transfer (lq_to).
 from __future__ import annotations
 
 from typing import Callable

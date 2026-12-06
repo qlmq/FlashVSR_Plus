@@ -78,6 +78,12 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
 - **`.env` support:** machine-specific variables such as `TEMP` live outside
   the repository.
 
+**License:** this fork is distributed under the same Apache License 2.0 as the
+original FlashVSR+ (see [LICENSE](LICENSE)). The original authors' copyright and
+attribution notices are kept, and every original source file changed here starts
+with a `Modified from the original FlashVSR+` comment. This is an unofficial
+fork, not affiliated with or endorsed by the FlashVSR+ authors.
+
 ## Third-Party Integrations
 
 We appreciate the community's efforts to extend and optimize FlashVSR+:

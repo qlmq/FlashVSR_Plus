@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): tiling and FFN token-slab settings.
 from __future__ import annotations
 
 from pathlib import Path

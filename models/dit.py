@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): KV cache offload to reusable pinned buffers, H2D
+#   prefetch, GPU-resident layers.
 from __future__ import annotations
 
 import copy

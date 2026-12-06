@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): sol_attn kernel registration.
 from __future__ import annotations
 
 import importlib

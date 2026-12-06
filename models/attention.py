@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): direct KV cache concatenation, RoPE into the
+#   window layout, sol_attn backend.
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): fused Triton RoPE, slab-wise RoPE tables.
 from __future__ import annotations
 
 import math

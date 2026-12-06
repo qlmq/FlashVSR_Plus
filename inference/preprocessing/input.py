@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): ffmpeg decoding with color matrix / range / SAR
+#   handling, 16-bit input, prefetching, frame count.
 from __future__ import annotations
 
 import queue

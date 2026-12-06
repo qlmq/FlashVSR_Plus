@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): host buffer pool and KV prefetch stream fields.
 from __future__ import annotations
 
 from dataclasses import dataclass, field

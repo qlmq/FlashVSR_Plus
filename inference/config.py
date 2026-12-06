@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): TilingConfig (tiled / full-frame 4K, KV prefetch
+#   and residency).
 from __future__ import annotations
 
 from dataclasses import dataclass, field

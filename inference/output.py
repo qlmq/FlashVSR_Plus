@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): HEVC NVENC / x265 encoder settings, 10-bit and
+#   BT.709 output, threaded writer.
 """Inference output serialization helpers."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): tiled / full-frame path and video encoder
+#   configuration.
 from __future__ import annotations
 
 import os

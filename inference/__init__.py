@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): export TilingConfig and VideoEncoderConfig.
 from .config import (
     ColorCorrectionConfig,
     DecoderConfig,

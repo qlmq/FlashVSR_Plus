@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): segment decoding kept on the GPU, pinned memory
+#   stash, normalized LQ transfer.
 from __future__ import annotations
 
 from typing import Any

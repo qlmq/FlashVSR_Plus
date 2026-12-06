@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): input_depth (8 / 16-bit input decoding).
 from __future__ import annotations
 
 from dataclasses import dataclass, field

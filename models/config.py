@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): sol_attn kernel choice.
 from __future__ import annotations
 
 from dataclasses import dataclass, field

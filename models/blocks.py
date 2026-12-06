@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): fused modulation / gated residual, FFN token
+#   slabs written in place.
 from __future__ import annotations
 
 import torch

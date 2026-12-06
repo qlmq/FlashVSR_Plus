@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
+#   and KV options, timing report, GUI progress events.
 from __future__ import annotations
 
 import argparse

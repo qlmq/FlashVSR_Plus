@@ -1,3 +1,5 @@
+# Modified from the original FlashVSR+ (2026): sectioned console report, live progress bar,
+#   stage timing summary.
 from __future__ import annotations
 
 import os

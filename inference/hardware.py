@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): sol_attn (comfy-kitchen) detection.
 """Hardware capability detection and inference backend selection.
 
 The selector only chooses implementations that are installed and supported by
