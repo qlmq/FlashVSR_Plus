@@ -217,6 +217,7 @@ of them are optional for plain inference:
 | `psutil` | Peak RAM and installed RAM in the run summary. |
 | `PySide6-Essentials` | The [Batch GUI](#batch-gui). |
 | `python-dotenv` | Reading the [`.env` file](#environment-file-env). |
+| `tensorrt-cu13` (or `-cu12`), `onnx`, `onnxscript` | `--decoder-tensorrt` only. Not listed as a requirement (large, and tied to the CUDA major version of your PyTorch build). |
 
 ## Model Files
 
@@ -523,6 +524,27 @@ other algorithms for the fused calls and the residual is added before
 rounding, so the output is not bit-identical, but it is slightly closer to an
 FP32 decode than the unfused path (59.4 vs 58.9 dB).
 
+The Tiny Decoder runs in FP16 by default (`--decoder-dtype`; the original
+used the model's BF16). Its activations stay below 4, far from the FP16
+limit, and the extra mantissa bits bring it much closer to an FP32 decode at
+the same speed (PSNR 77.3 vs 59.3 dB, max error 1.8 vs 12.8 of 255, measured
+on real decoder inputs).
+
+`--decoder-tensorrt` (off by default, needs the `tensorrt` package) runs the
+decoder through a TensorRT FP16 engine. The engine covers one latent frame
+(four output frames) with the decoder's temporal memories as inputs and
+outputs, so it follows the serial decoder exactly; one engine per decoder
+tile size is built on first use (about 30-40 s) and cached in
+`ckpts/tensorrt/`. TensorRT uses FP16-accumulating convolutions: a decoder
+segment takes 579 ms instead of 736 ms, but in a full 4K run the gain is
+only about 1-2% (the decoder is a third of the time and other work
+overlaps), VRAM peak rises by about 1.4 GiB (10.7 to 12.1 GiB) and the result
+is less precise than the PyTorch FP16 path (65.5 vs 77.3 dB against FP32,
+still above BF16). INT8 / FP8 engines were tried and dropped: INT8 for all
+convolutions is about 2x faster than FP16 but only 32.5 dB against FP32 (the
+first convolution and the full-resolution ones carry pixel detail that 8 bits
+cannot hold), and FP8 is not faster on Ada.
+
 `--fp8` and `--int8` (experimental, off) run the DiT's 240 large Linear
 layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--int8` needs
 `comfy-kitchen`: INT8 weights with per-channel scales, activations rotated
@@ -619,6 +641,8 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--input-depth {8,16,auto}` | `auto` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
 | `--fast-norm/--no-fast-norm` | on | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
 | `--decoder-fusion/--no-decoder-fusion` | on | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
+| `--decoder-dtype {fp16,bf16}` | `fp16` | Tiny Decoder precision (the original ran it in the model dtype, bf16). FP16 is as fast and much closer to FP32. |
+| `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
 | `--attn-kernel NAME` | `auto` | Adds `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |

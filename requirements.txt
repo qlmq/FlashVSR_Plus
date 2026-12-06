@@ -19,6 +19,8 @@ PySide6-Essentials>=6.8
 triton-windows; sys_platform == "win32"
 # --int8 / --fp8 quantized DiT layers and --attn-kernel sol_attn; optional.
 comfy-kitchen>=0.2.42
+# --decoder-tensorrt (optional, large, matched to the CUDA major version of the
+# PyTorch build), e.g. for CUDA 13: pip install tensorrt-cu13 onnx onnxscript
 # Baseline fused attention operator. Install with the CUDA/PyTorch combination
 # supported by your machine; PyTorch SDPA remains the fallback for masked sparse
 # attention when this package is unavailable.

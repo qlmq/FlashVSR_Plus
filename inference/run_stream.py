@@ -246,6 +246,21 @@ def build_parser() -> argparse.ArgumentParser:
              "closer to FP32) (default: true)",
     )
     parser.add_argument(
+        "--decoder-dtype",
+        choices=("fp16", "bf16"),
+        default="fp16",
+        help="Tiny Decoder precision; fp16 is as fast as bf16 and much closer to an FP32 "
+             "decode (default: fp16)",
+    )
+    parser.add_argument(
+        "--decoder-tensorrt",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="run the Tiny Decoder through a TensorRT FP16 engine (about 27%% faster "
+             "decoding; needs the tensorrt package; the engine for each decoder tile size "
+             "is built once, about a minute, and cached in ckpts/tensorrt) (default: false)",
+    )
+    parser.add_argument(
         "--fp8",
         action="store_true",
         help="run the DiT's large Linear layers as FP8 (e4m3) GEMMs (Ada or newer): "
@@ -465,6 +480,8 @@ def main() -> None:
         sparse_topk_ratio=args.sparse_topk_ratio,
         sparse_kv_ratio=float(args.kv_cache_blocks),
         sliding_local_range=args.sliding_local_range,
+        decoder_dtype=args.decoder_dtype,
+        decoder_tensorrt=args.decoder_tensorrt,
         tiling=TilingConfig(
             enabled=args.tile or args.full_frame,
             full_frame=args.full_frame,
@@ -521,10 +538,13 @@ def main() -> None:
     from inference.decoders import tiny_model
 
     tiny_model.FUSE_CONV_RELU = args.decoder_fusion
-    kernels.append(
-        f"decoder conv {console.paint('fused (cuDNN)', '32')}"
-        if args.decoder_fusion else "decoder conv standard"
-    )
+    if args.decoder_tensorrt:
+        kernels.append(f"decoder {console.paint('TensorRT FP16', '32')}")
+    else:
+        kernels.append(
+            f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"
+            if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
+        )
     if args.fp8 and args.int8:
         raise SystemExit("--fp8 and --int8 cannot be combined")
     if args.int8:

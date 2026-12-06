@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Modified from the original FlashVSR+ (2026): cuDNN fused conv + ReLU and conv + add + ReLU.
+# Modified from the original FlashVSR+ (2026): cuDNN fused conv + ReLU and conv + add + ReLU,
+#   optional TensorRT step runner (step_runner).
 """
 Tiny AutoEncoder for Hunyuan Video (Decoder-only, pruned)
 - Inference-only BF16 decoder executor
@@ -325,6 +326,9 @@ class TAEHV(nn.Module):
         # Initialize decoder mem state
         self.mem = [None] * len(self.decoder)
         self.use_channels_last = False
+        # Optional replacement for the serial executor (TensorRTDecoderRunner):
+        # step_runner(x_ntchw, mem) -> (frames_ntchw, mem).
+        self.step_runner = None
 
     @staticmethod
     def _apply_identity_deepen(decoder: nn.Sequential, how_many_each=1, k=3) -> nn.Sequential:
@@ -365,14 +369,17 @@ class TAEHV(nn.Module):
         if cond is not None:
             x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
 
-        x, self.mem = apply_model_with_memblocks(
-            self.decoder,
-            x,
-            parallel,
-            show_progress_bar,
-            mem=self.mem,
-            channels_last=self.use_channels_last,
-        )
+        if self.step_runner is not None and not parallel:
+            x, self.mem = self.step_runner(x, self.mem)
+        else:
+            x, self.mem = apply_model_with_memblocks(
+                self.decoder,
+                x,
+                parallel,
+                show_progress_bar,
+                mem=self.mem,
+                channels_last=self.use_channels_last,
+            )
 
         if trim_flag:
             return x[:, self.frames_to_trim:]

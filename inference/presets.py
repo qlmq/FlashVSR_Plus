@@ -63,6 +63,8 @@ def stream_config_for_mode(
     sparse_topk_ratio: float = 2.5,
     sparse_kv_ratio: float = 3.0,
     sliding_local_range: int = 3,
+    decoder_dtype: str = "fp16",
+    decoder_tensorrt: bool = False,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -104,6 +106,8 @@ def stream_config_for_mode(
             kind="tiny",
             tiny_decoder_parallel_mode=tiny_decoder_mode,
             tiny_decoder_channels_last=tiny_decoder_channels_last,
+            tiny_dtype=decoder_dtype,
+            tensorrt=decoder_tensorrt,
             decode_every=decode_every,
         ),
         color_correction=ColorCorrectionConfig(

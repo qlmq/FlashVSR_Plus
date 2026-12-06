@@ -49,6 +49,11 @@ class DecoderConfig:
     # Use NHWC storage for BF16 CUDA convolutions. This is mathematically
     # equivalent and can be disabled for strict contiguous-layout regression.
     tiny_decoder_channels_last: bool = True
+    # Tiny Decoder precision. FP16 is as fast as BF16 and much closer to FP32
+    # (activations stay below 4, far from the FP16 limit).
+    tiny_dtype: str = "fp16"
+    # Run the serial Tiny Decoder through a cached TensorRT FP16 engine.
+    tensorrt: bool = False
     decode_every: int | str = "auto"
 
     def validate(self) -> None:
@@ -59,6 +64,8 @@ class DecoderConfig:
             raise ValueError("decoder tile sizes and strides must be positive")
         if len(self.tiny_channels) != 4 or any(value <= 0 for value in self.tiny_channels):
             raise ValueError("tiny_channels must contain four positive values")
+        if self.tiny_dtype not in {"fp16", "bf16", "fp32"}:
+            raise ValueError("tiny_dtype must be 'fp16', 'bf16' or 'fp32'")
         if isinstance(self.decode_every, str):
             self.decode_every = self.decode_every.lower()
             if self.decode_every != "auto":

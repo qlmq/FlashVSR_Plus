@@ -276,6 +276,17 @@ class TiledStreamRunner(StreamRunner):
                     f"{decoder_regions[0].width}x{decoder_regions[0].height} per "
                     f"{tile_width}x{tile_height} region"
                 )
+        # Load or build the TensorRT decoder engines (one per sub-tile shape)
+        # before the first chunk, so a first-time build is not counted as decoding.
+        prepare = getattr(self.bundle.decoder, "prepare", None)
+        if prepare is not None:
+            shapes = sorted({
+                (sub.height, sub.width)
+                for region in regions
+                for sub in self._decoder_plan(region.height, region.width)[0]
+            })
+            for sub_height, sub_width in shapes:
+                prepare(sub_height, sub_width, progress)
         tiles = [
             _TileState(
                 region, weight,

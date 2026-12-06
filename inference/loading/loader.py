@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): Tiny Decoder precision (decoder.tiny_dtype).
 from __future__ import annotations
 
 import torch
@@ -78,7 +79,7 @@ def _build_decoder_module(config: InferenceConfig, paths: ModelPaths, factories:
         module = build_tcdecoder(
             new_channels=list(config.decoder.tiny_channels),
             device="cpu",
-            dtype=dtype_from_name(config.dtype),
+            dtype=dtype_from_name(config.decoder.tiny_dtype),
             new_latent_channels=config.decoder.tiny_latent_channels,
         )
         if paths.tiny_decoder:
@@ -111,5 +112,8 @@ def build_model_bundle(
     dtype = dtype_from_name(config.dtype)
     device = torch.device(config.device)
     denoiser.to(device=device, dtype=dtype)
-    decoder_module.to(device=device, dtype=dtype)
+    decoder_dtype = (
+        dtype_from_name(config.decoder.tiny_dtype) if config.decoder.kind == "tiny" else dtype
+    )
+    decoder_module.to(device=device, dtype=decoder_dtype)
     return ModelBundle(denoiser, decoder, scheduler, _load_context(paths.context)).eval()
