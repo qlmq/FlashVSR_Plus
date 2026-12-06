@@ -6,6 +6,7 @@ import importlib
 from .config import ColorCorrectionConfig, DecoderConfig, InferenceConfig, StreamConfig
 from .console import print_banner, print_configuration, print_stage
 from .loading import ComponentFactories, ModelPaths
+from .output import add_video_encoder_args, video_encoder_from_args
 from .pipeline import build_inference_pipeline
 from .request import InferenceRequest
 
@@ -55,6 +56,7 @@ def parse_args():
             "sdpa",
             "block_sparse",
             "triton_block_sparse",
+            "sol_attn",
             "flash_attn2",
             "flash_attn3",
         ],
@@ -162,10 +164,14 @@ def parse_args():
     parser.add_argument("--denoiser_factory", default=None, help="Denoiser factory in module:function format")
     parser.add_argument("--vae_factory", default=None, help="VAE factory in module:function format")
     parser.add_argument("--tiny_factory", default=None, help="Tiny decoder factory in module:function format")
+    add_video_encoder_args(parser)
     return parser.parse_args()
 
 
 def main() -> None:
+    from inference.project_env import load_project_env
+
+    load_project_env()
     args = parse_args()
     config = InferenceConfig(
         is_sparse=args.is_sparse,
@@ -210,6 +216,7 @@ def main() -> None:
         dtype=args.dtype,
     )
     config.validate()
+    video_encoder = video_encoder_from_args(args)
     paths = ModelPaths(
         dit=args.dit,
         student=args.student,
@@ -237,7 +244,8 @@ def main() -> None:
             width=args.width,
             max_frames=args.max_frames,
             fps=args.fps,
-        )
+        ),
+        video_encoder=video_encoder,
     )
     print_stage(
         f"Inference complete · {result.frames} frames · Saved to {result.output_path}",

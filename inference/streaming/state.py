@@ -29,3 +29,10 @@ class StreamState:
     reuse_host_cache: bool = False
     write_cache: bool = True
     release_attention_workspaces: bool = False
+    # Optional HostBufferPool scope: offloaded KV is copied into one reusable,
+    # exact-size page-locked buffer per (layer, k/v) instead of a fresh
+    # caching-allocator block every chunk.
+    host_buffers: Any = None
+    # Optional CUDA stream that copies the next layer's host KV cache to the
+    # GPU while the current layer computes (H2D prefetch, one layer ahead).
+    attention_cache_prefetch_stream: Any = None

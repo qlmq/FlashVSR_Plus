@@ -17,6 +17,8 @@ class InferenceRequest:
     width: int | None = None
     max_frames: int | None = None
     fps: float | None = None
+    # 8: decode file inputs as 8-bit RGB; 16: as 16-bit RGB (for 10/12-bit sources).
+    input_depth: int = 8
 
     def validate(self) -> None:
         if (self.input_path is None) == (self.lq_video is None):
@@ -29,6 +31,8 @@ class InferenceRequest:
             raise ValueError("max_frames must be positive")
         if self.fps is not None and self.fps <= 0:
             raise ValueError("fps must be positive")
+        if self.input_depth not in (8, 16):
+            raise ValueError("input_depth must be 8 or 16")
         if (self.height is None) != (self.width is None):
             raise ValueError("height and width must be provided together")
 

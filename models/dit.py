@@ -194,6 +194,54 @@ class FlashVSRDiT(nn.Module):
                 f"stream cache offload layer index exceeds DiT depth {len(self.blocks)}"
             )
         transfer_stream = getattr(state, "attention_cache_transfer_stream", None)
+        prefetch_stream = getattr(state, "attention_cache_prefetch_stream", None)
+        if prefetch_stream is None or not x.is_cuda or not old_caches:
+            prefetch_stream = None
+        prefetched: dict[int, tuple] = {}
+        prefetch_buffers = getattr(state, "attention_cache_prefetch_buffers", None)
+        if prefetch_buffers is None:
+            prefetch_buffers = {}
+            if prefetch_stream is not None:
+                state.attention_cache_prefetch_buffers = prefetch_buffers
+
+        def prefetch(index: int) -> None:
+            # Copy layer ``index``'s host cache to the GPU on the prefetch
+            # stream so the transfer overlaps the current layer's compute.
+            # Values are copied verbatim; only residency/timing changes.
+            if index >= len(old_caches) or old_caches[index] is None:
+                return
+            entry = old_caches[index]
+            if not all(
+                isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.is_pinned()
+                for t in entry
+            ):
+                return
+            main = torch.cuda.current_stream(x.device)
+            # Two reusable GPU buffer sets (ping-pong), so prefetching adds no
+            # allocator churn. Set ``index % 2`` was last read by layer
+            # index - 2, which is queued on the main stream before this wait.
+            slot = index % 2
+            buffers = prefetch_buffers.get(slot)
+            if buffers is None or any(
+                b.shape != t.shape or b.dtype != t.dtype for b, t in zip(buffers, entry)
+            ):
+                buffers = tuple(torch.empty_like(t, device=x.device) for t in entry)
+                prefetch_buffers[slot] = buffers
+            device_entry = buffers
+            prefetch_stream.wait_stream(main)
+            ready = old_ready_events[index] if old_ready_events else None
+            if ready is not None:
+                # The previous chunk's D2H into this host buffer must land first.
+                prefetch_stream.wait_event(ready)
+                old_ready_events[index] = None
+            with torch.cuda.stream(prefetch_stream):
+                for target, source in zip(device_entry, entry):
+                    target.copy_(source, non_blocking=True)
+                done = prefetch_stream.record_event()
+            prefetched[index] = (device_entry, done)
+
+        if prefetch_stream is not None:
+            prefetch(0)
         for block_index, block in enumerate(self.blocks):
             if block_index < len(layer_conditions):
                 condition = layer_conditions[block_index].to(device=x.device, dtype=x.dtype)
@@ -216,6 +264,16 @@ class FlashVSRDiT(nn.Module):
                     ready_event = None
             else:
                 ready_event = None
+            if block_index in prefetched:
+                # The host buffer stays referenced by nothing else; the D2H of
+                # this layer's new cache (after this block, on the transfer
+                # stream) is ordered after this wait, so it cannot overwrite
+                # the buffer before the prefetch has read it.
+                cache, done = prefetched.pop(block_index)
+                torch.cuda.current_stream(x.device).wait_event(done)
+                ready_event = None
+            if prefetch_stream is not None:
+                prefetch(block_index + 1)
             if ready_event is not None and x.is_cuda:
                 # The previous chunk's D2H copy may still be in flight on
                 # the transfer stream. This wait orders the host source before
@@ -301,7 +359,16 @@ class FlashVSRDiT(nn.Module):
                     if getattr(state, "attention_cache_pin_memory", True):
                         try:
                             previous = None if cache is None else cache[cache_index]
-                            if (
+                            host_buffers = getattr(state, "host_buffers", None)
+                            if host_buffers is not None:
+                                # The old contents of this buffer were this
+                                # layer's previous cache, already copied to
+                                # the GPU synchronously by attention, and the
+                                # transfer stream waits for that work above.
+                                host_value = host_buffers.get(
+                                    (block_index, cache_index), value
+                                )
+                            elif (
                                 getattr(state, "reuse_host_cache", False)
                                 and previous is not None
                                 and previous.device.type == "cpu"

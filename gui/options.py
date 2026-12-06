@@ -1,0 +1,272 @@
+"""Option schema of ``inference.run_stream`` as seen by the GUI.
+
+One table drives the settings form, the conversion to command-line
+arguments, enable/disable rules and preset diffs. It mirrors the CLI parser
+without importing it (that would load torch); ``python -m gui.check_options``
+verifies the two stay in sync.
+"""
+
+from __future__ import annotations
+
+import shlex
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
+X265_PRESETS = (
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo",
+)
+NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
+X265_TUNES = ("none", "grain", "psnr", "ssim", "fastdecode", "zerolatency", "animation")
+CODEC_DEFAULTS = {
+    "hevc_nvenc": {"preset": "p7", "quality": 16.0, "tune": "hq"},
+    "libx265": {"preset": "slow", "quality": 16.0, "tune": "none"},
+}
+SPLIT_LABELS = {"none": "なし", "tile": "tile（タイル分割）", "full_frame": "full-frame（分割なし4K）"}
+
+
+@dataclass(frozen=True)
+class Option:
+    key: str                    # argparse dest (or a GUI-only key)
+    label: str
+    group: str
+    kind: str                   # bool | int | float | str | choice | dir | file
+    default: Any = None         # the CLI default; None = argument not passed
+    flag: str = ""
+    choices: tuple | Callable[[dict], tuple] = ()
+    choice_labels: dict = field(default_factory=dict)
+    nullable: bool = False      # None is a valid value (left to the CLI)
+    placeholder: str = ""       # text shown for None
+    negatable: bool = False     # BooleanOptionalAction: --x / --no-x
+    help: str = ""
+    enabled: Callable[[dict], bool] | None = None
+
+    def choices_for(self, values: dict) -> tuple:
+        return self.choices(values) if callable(self.choices) else self.choices
+
+    def is_enabled(self, values: dict) -> bool:
+        return self.enabled is None or bool(self.enabled(values))
+
+
+def _split(values: dict) -> str:
+    return values.get("split", "none")
+
+
+def _codec(values: dict) -> str:
+    return values.get("video_codec", "hevc_nvenc")
+
+
+def _codec_default(key: str) -> Callable[[dict], str]:
+    def text(values: dict) -> str:
+        return f"既定（{CODEC_DEFAULTS[_codec(values)][key]:g}）" if key == "quality" else \
+            f"既定（{CODEC_DEFAULTS[_codec(values)][key]}）"
+    return text
+
+
+# (group title, collapsed by default)
+GROUPS = (
+    ("出力", False),
+    ("処理方式", False),
+    ("色補正", False),
+    ("タイル", False),
+    ("時間方向", True),
+    ("エンコード", True),
+    ("詳細", True),
+)
+
+OPTIONS: tuple[Option, ...] = (
+    # -- output ---------------------------------------------------------------
+    Option("output_dir", "出力先フォルダ", "出力", "dir", None, "--output-dir", nullable=True,
+           placeholder="（入力と同じフォルダ）",
+           enabled=lambda v: not v.get("output")),
+    Option("output_name", "ファイル名", "出力", "str", None, "--output-name", nullable=True,
+           placeholder="（入力名-flashvsrp.mp4）",
+           help="拡張子がなければ .mp4 を付けます",
+           enabled=lambda v: not v.get("output")),
+    Option("output", "出力パス（直接指定）", "出力", "file", None, "--output", nullable=True,
+           placeholder="（指定するとフォルダ・ファイル名より優先）"),
+    Option("height", "高さ", "出力", "int", None, "--height", nullable=True,
+           placeholder="自動（幅と縦横比から）",
+           help="片方だけ指定すると、もう片方は入力の縦横比から計算します"),
+    Option("width", "幅", "出力", "int", None, "--width", nullable=True,
+           placeholder="自動（高さと縦横比から）"),
+    Option("max_frames", "最大フレーム数", "出力", "int", None, "--max-frames", nullable=True,
+           placeholder="全部"),
+    # -- processing -----------------------------------------------------------
+    Option("split", "分割", "処理方式", "choice", "none",
+           choices=("none", "tile", "full_frame"), choice_labels=SPLIT_LABELS,
+           help="16GB で 4K 出力するには tile か full-frame が必要です"),
+    Option("mode", "モード", "処理方式", "choice", "turbo", "--mode",
+           choices=("turbo", "base", "v1")),
+    Option("ckpt_dir", "チェックポイント", "処理方式", "dir", None, "--ckpt-dir", nullable=True,
+           placeholder="（モードの既定）"),
+    Option("input_depth", "入力深度", "処理方式", "choice", "auto", "--input-depth",
+           choices=("auto", "8", "16"),
+           choice_labels={"auto": "auto（10bit以上なら16）", "8": "8-bit", "16": "16-bit"}),
+    Option("fast_norm", "fast-norm（Triton RMSNorm）", "処理方式", "bool", True, "--fast-norm",
+           negatable=True, help="約6%高速。ビット単位では一致しません"),
+    Option("fp8", "FP8（実験的）", "処理方式", "bool", False, "--fp8",
+           help="VRAM 約1.2GiB 減、画質低下あり"),
+    Option("int8", "INT8（実験的）", "処理方式", "bool", False, "--int8",
+           help="comfy-kitchen の INT8 GEMM。FP8 とは併用不可"),
+    Option("seed", "シード", "処理方式", "int", 1, "--seed"),
+    # -- color correction -----------------------------------------------------
+    Option("color_correction", "色補正（--cf）", "色補正", "bool", False, "--cf", negatable=True),
+    Option("color_correction_levels", "レベル", "色補正", "int", 5,
+           "--color-correction-levels", enabled=lambda v: v.get("color_correction")),
+    Option("color_correction_chunk_size", "チャンク", "色補正", "int", 16,
+           "--color-correction-chunk-size",
+           enabled=lambda v: v.get("color_correction") and _split(v) == "none"),
+    # -- tiles ----------------------------------------------------------------
+    Option("tile_height", "タイル高さ", "タイル", "int", 1152, "--tile-height",
+           enabled=lambda v: _split(v) == "tile"),
+    Option("tile_width", "タイル幅", "タイル", "int", 2048, "--tile-width",
+           enabled=lambda v: _split(v) == "tile"),
+    Option("tile_overlap", "タイル重なり", "タイル", "int", 32, "--tile-overlap",
+           enabled=lambda v: _split(v) == "tile"),
+    Option("decoder_tile_height", "デコーダ高さ", "タイル", "int", 1152, "--decoder-tile-height",
+           enabled=lambda v: _split(v) != "none"),
+    Option("decoder_tile_width", "デコーダ幅", "タイル", "int", 2048, "--decoder-tile-width",
+           enabled=lambda v: _split(v) != "none"),
+    Option("decoder_tile_overlap", "デコーダ重なり", "タイル", "int", 128,
+           "--decoder-tile-overlap", enabled=lambda v: _split(v) != "none"),
+    Option("tile_color_batch", "色補正バッチ", "タイル", "int", 4, "--tile-color-batch",
+           enabled=lambda v: _split(v) != "none"),
+    Option("tile_pin_memory", "pin memory", "タイル", "bool", True, "--tile-pin-memory",
+           negatable=True, enabled=lambda v: _split(v) != "none"),
+    Option("kv_resident_layers", "KV を GPU に残す層数", "タイル", "int", 0,
+           "--kv-resident-layers", help="0〜30。VRAM を使う代わりに RAM と転送を減らす",
+           enabled=lambda v: _split(v) != "none"),
+    Option("kv_prefetch", "KV prefetch", "タイル", "bool", False, "--kv-prefetch",
+           negatable=True, help="VRAM に余裕がある時に有効（768x3840 タイルで約3%速い）",
+           enabled=lambda v: _split(v) != "none"),
+    # -- temporal -------------------------------------------------------------
+    Option("temporal_compression", "temporal-compression", "時間方向", "choice", 4,
+           "--temporal-compression", choices=(4, 2, 1)),
+    Option("temporal_merge", "merge", "時間方向", "choice", "gaussian", "--temporal-merge",
+           choices=("gaussian", "first"),
+           enabled=lambda v: v.get("temporal_compression", 4) != 4),
+    Option("temporal_gaussian_sigma", "sigma", "時間方向", "float", 1.0,
+           "--temporal-gaussian-sigma",
+           enabled=lambda v: v.get("temporal_compression", 4) != 4
+           and v.get("temporal_merge", "gaussian") == "gaussian"),
+    # -- encoding -------------------------------------------------------------
+    Option("video_codec", "コーデック", "エンコード", "choice", "hevc_nvenc", "--video-codec",
+           choices=("hevc_nvenc", "libx265")),
+    Option("video_preset", "preset", "エンコード", "choice", None, "--video-preset",
+           nullable=True, placeholder=_codec_default("preset"),
+           choices=lambda v: NVENC_PRESETS if _codec(v) == "hevc_nvenc" else X265_PRESETS),
+    Option("video_quality", "品質（CQ/CRF）", "エンコード", "float", None, "--video-quality",
+           nullable=True, placeholder=_codec_default("quality"), help="小さいほど高画質"),
+    Option("video_tune", "tune", "エンコード", "choice", None, "--video-tune",
+           nullable=True, placeholder=_codec_default("tune"),
+           choices=lambda v: NVENC_TUNES if _codec(v) == "hevc_nvenc" else X265_TUNES),
+    Option("video_pix_fmt", "ピクセル形式", "エンコード", "choice", "yuv420p10le",
+           "--video-pix-fmt",
+           choices=("yuv420p10le", "p010le", "yuv420p", "yuv422p10le", "yuv444p10le")),
+    Option("video_threads", "スレッド", "エンコード", "int", 32, "--video-threads",
+           enabled=lambda v: _codec(v) == "libx265"),
+    Option("nvenc_options", "NVENC追加オプション", "エンコード", "str", "", "--nvenc-options",
+           placeholder="例: -bf 3 -rc-lookahead 32",
+           enabled=lambda v: _codec(v) == "hevc_nvenc"),
+    Option("x265_params", "x265-params", "エンコード", "str", "", "--x265-params",
+           placeholder="例: aq-mode=3:psy-rd=2.0",
+           enabled=lambda v: _codec(v) == "libx265"),
+    # -- advanced -------------------------------------------------------------
+    Option("device", "デバイス", "詳細", "str", "cuda:0", "--device"),
+    Option("hardware_profile", "hardware-profile", "詳細", "choice", "auto",
+           "--hardware-profile", choices=("auto", "generic")),
+    Option("attn_kernel", "attn-kernel", "詳細", "choice", "auto", "--attn-kernel",
+           choices=("auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn"),
+           help="sol_attn は実験用（comfy-kitchen が必要・速度向上なし・画質が変わる）"),
+    Option("decode_every", "decode-every", "詳細", "str", "auto", "--decode-every",
+           help="auto か 4 の倍数", enabled=lambda v: _split(v) == "none"),
+    Option("ffn_chunk_tokens", "ffn-chunk-tokens", "詳細", "int", 32768, "--ffn-chunk-tokens"),
+    Option("cache_offload_mode", "KVキャッシュ退避", "詳細", "choice", "auto",
+           "--cache-offload-mode", choices=("auto", "never", "always"),
+           enabled=lambda v: _split(v) == "none"),
+    Option("offload_original_cache", "offload-original-cache", "詳細", "bool", False,
+           "--offload-original-cache", enabled=lambda v: _split(v) == "none"),
+    Option("tiny_decoder_mode", "TinyDecoder", "詳細", "choice", "auto", "--tiny-decoder-mode",
+           choices=("auto", "serial", "parallel")),
+    Option("tiny_decoder_channels_last", "channels-last", "詳細", "bool", True,
+           "--tiny-decoder-channels-last", negatable=True),
+    Option("serial_tiny_decoder", "serial TinyDecoder", "詳細", "bool", False,
+           "--serial-tiny-decoder"),
+    Option("extra_args", "追加引数", "詳細", "str", "", placeholder="自由入力（そのまま末尾に追加）"),
+)
+
+OPTION_BY_KEY = {option.key: option for option in OPTIONS}
+
+
+def default_values() -> dict:
+    return {option.key: option.default for option in OPTIONS}
+
+
+def sanitize(values: dict) -> dict:
+    """Fill missing keys and drop choices that are no longer valid (e.g. an
+    NVENC preset after switching to libx265)."""
+    for option in OPTIONS:
+        values.setdefault(option.key, option.default)
+        if option.kind == "choice":
+            value = values[option.key]
+            if value is not None and value not in option.choices_for(values):
+                values[option.key] = option.default
+    return values
+
+
+def _format(value: Any) -> str:
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+def split_extra(text: str) -> list[str]:
+    """Split free-form arguments; Windows paths keep their backslashes."""
+    parts = shlex.split(text, posix=False)
+    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] == '"' else p for p in parts]
+
+
+def to_args(values: dict, input_path: str) -> list[str]:
+    """Command-line arguments for one job; options left at the CLI default
+    (or disabled by other settings) are not passed."""
+    args = ["--input", input_path]
+    for option in OPTIONS:
+        value = values.get(option.key, option.default)
+        if option.key in ("split", "extra_args") or not option.is_enabled(values):
+            continue
+        if value == option.default or (value in (None, "") and option.nullable):
+            continue
+        if option.kind == "bool":
+            if value:
+                args.append(option.flag)
+            elif option.negatable:
+                args.append("--no-" + option.flag[2:])
+        else:
+            args += [option.flag, _format(value)]
+    split = values.get("split", "none")
+    if split == "tile":
+        args.append("--tile")
+    elif split == "full_frame":
+        args.append("--full-frame")
+    if values.get("extra_args"):
+        args += split_extra(values["extra_args"])
+    return args
+
+
+def validate(values: dict) -> list[str]:
+    """Problems that would make run_stream refuse the job."""
+    problems = []
+    if values.get("height") is None and values.get("width") is None:
+        problems.append("高さか幅のどちらかを指定してください")
+    if values.get("fp8") and values.get("int8"):
+        problems.append("FP8 と INT8 は併用できません")
+    if values.get("extra_args"):
+        try:
+            split_extra(values["extra_args"])
+        except ValueError as error:
+            problems.append(f"追加引数を解釈できません: {error}")
+    return problems
+
+
+def diff_from_defaults(values: dict) -> dict:
+    return {k: v for k, v in values.items() if k in OPTION_BY_KEY and v != OPTION_BY_KEY[k].default}

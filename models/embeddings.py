@@ -51,18 +51,188 @@ def rope_angles_3d(
     return torch.cat(chunks, dim=-1)
 
 
+# Elements of float64 workspace per RoPE token slab (~128 MiB per temporary).
+_ROPE_SLAB_ELEMENTS = 1 << 24
+
+
+def _rope_rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    x_float = x.to(torch.float64).reshape(*x.shape[:-1], -1, 2)
+    first, second = x_float[..., 0], x_float[..., 1]
+    rotated = torch.stack((first * cos - second * sin, second * cos + first * sin), dim=-1)
+    return rotated.flatten(-2).to(dtype=x.dtype)
+
+
+# The tables depend only on (shape, offset, head_dim, device), which every
+# DiT layer of a stream chunk shares; keep the most recent pair.
+_ROPE_TABLE_CACHE: dict = {}
+
+
+def _rope_tables(shape, head_dim: int, device: torch.device, temporal_offset: int):
+    key = (tuple(shape), head_dim, device, temporal_offset)
+    tables = _ROPE_TABLE_CACHE.get(key)
+    if tables is None:
+        angles = rope_angles_3d(
+            shape, head_dim, device, temporal_offset=temporal_offset
+        ).to(dtype=torch.float64)
+        tables = (angles.cos().contiguous(), angles.sin().contiguous())
+        _ROPE_TABLE_CACHE.clear()
+        _ROPE_TABLE_CACHE[key] = tables
+    return tables
+
+
 def apply_rope_3d(
     x: torch.Tensor,
     shape: tuple[int, int, int],
     *,
     temporal_offset: int = 0,
 ) -> torch.Tensor:
-    angles = rope_angles_3d(
-        shape, x.shape[-1], x.device, temporal_offset=temporal_offset
-    ).to(dtype=torch.float64)
-    x_float = x.to(torch.float64).reshape(*x.shape[:-1], -1, 2)
-    cos = angles.cos().view(1, 1, angles.shape[0], -1)
-    sin = angles.sin().view(1, 1, angles.shape[0], -1)
-    first, second = x_float[..., 0], x_float[..., 1]
-    rotated = torch.stack((first * cos - second * sin, second * cos + first * sin), dim=-1)
-    return rotated.flatten(-2).to(dtype=x.dtype)
+    cos_table, sin_table = _rope_tables(shape, x.shape[-1], x.device, temporal_offset)
+    if _fused_rope_available(x, cos_table):
+        return _fused_rope(x, cos_table, sin_table)
+    cos = cos_table.view(1, 1, cos_table.shape[0], -1)
+    sin = sin_table.view(1, 1, sin_table.shape[0], -1)
+    tokens = x.shape[-2]
+    per_token = max(x.numel() // max(tokens, 1), 1)
+    slab = max(_ROPE_SLAB_ELEMENTS // per_token, 1)
+    if tokens <= slab:
+        return _rope_rotate(x, cos, sin)
+    # The rotation is element-wise per token, so token slabs give bit-identical
+    # results while bounding the float64 temporaries (a 4K stream chunk would
+    # otherwise allocate several 1.5 GiB float64 tensors at once).
+    output = torch.empty_like(x)
+    for start in range(0, tokens, slab):
+        stop = min(start + slab, tokens)
+        output[..., start:stop, :] = _rope_rotate(
+            x[..., start:stop, :], cos[..., start:stop, :], sin[..., start:stop, :]
+        )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Fused RoPE (Triton). Same float64 arithmetic as _rope_rotate, in the same
+# order and without FMA contraction, then float64 -> float32 -> output dtype
+# exactly like PyTorch's cast, so results are bit-identical. It avoids the
+# float64 copies of Q/K that dominate the eager version's memory traffic.
+# ---------------------------------------------------------------------------
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover - optional dependency
+    triton = None
+
+if triton is not None:
+
+    @triton.jit
+    def _rope_kernel(
+        x_ptr, out_ptr, cos_ptr, sin_ptr,
+        heads, tokens,
+        sxb, sxh, sxn, sob, soh, son,
+        grid_h, grid_w, win_f, win_h, win_w,
+        HALF: tl.constexpr, BLOCK_N: tl.constexpr, WINDOWED: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        b = (pid_bh // heads).to(tl.int64)
+        h = (pid_bh % heads).to(tl.int64)
+        n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        pair = tl.arange(0, HALF).to(tl.int64)
+        mask = (n < tokens)[:, None]
+        x_offsets = b * sxb + h * sxh + n[:, None] * sxn + 2 * pair[None, :]
+        if WINDOWED:
+            # Token (f, y, x) -> 3D window block and position inside it, the
+            # layout of attention_backends.sparse.partition_heads.
+            plane = grid_h * grid_w
+            f = n // plane
+            y = (n // grid_w) % grid_h
+            xx = n % grid_w
+            blocks_h = grid_h // win_h
+            blocks_w = grid_w // win_w
+            block = ((f // win_f) * blocks_h + y // win_h) * blocks_w + xx // win_w
+            inner = ((f % win_f) * win_h + y % win_h) * win_w + xx % win_w
+            out_n = block * (win_f * win_h * win_w) + inner
+        else:
+            out_n = n
+        o_offsets = b * sob + h * soh + out_n[:, None] * son + 2 * pair[None, :]
+        t_offsets = n[:, None] * HALF + pair[None, :]
+        first = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float64)
+        second = tl.load(x_ptr + x_offsets + 1, mask=mask, other=0.0).to(tl.float64)
+        cos = tl.load(cos_ptr + t_offsets, mask=mask, other=0.0)
+        sin = tl.load(sin_ptr + t_offsets, mask=mask, other=0.0)
+        out_first = first * cos - second * sin
+        out_second = second * cos + first * sin
+        dtype = out_ptr.dtype.element_ty
+        tl.store(out_ptr + o_offsets, out_first.to(tl.float32).to(dtype), mask=mask)
+        tl.store(out_ptr + o_offsets + 1, out_second.to(tl.float32).to(dtype), mask=mask)
+
+
+def _fused_rope_available(x: torch.Tensor, table: torch.Tensor) -> bool:
+    return (
+        triton is not None
+        and x.is_cuda
+        and x.ndim == 4
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.stride(-1) == 1
+        and x.shape[-1] % 2 == 0
+        and (x.shape[-1] // 2) & (x.shape[-1] // 2 - 1) == 0  # power of two pairs
+        and table.shape == (x.shape[-2], x.shape[-1] // 2)
+    )
+
+
+def _fused_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    shape: tuple[int, int, int] | None = None,
+    window: tuple[int, int, int] | None = None,
+) -> torch.Tensor:
+    batch, heads, tokens, dim = x.shape
+    windowed = window is not None
+    if windowed:
+        # Written straight into the contiguous window-partitioned layout.
+        output = torch.empty((batch, heads, tokens, dim), dtype=x.dtype, device=x.device)
+        _, grid_h, grid_w = shape
+        win_f, win_h, win_w = window
+    else:
+        output = torch.empty_like(x)
+        grid_h = grid_w = win_f = win_h = win_w = 1
+    block_n = 32
+    grid = (batch * heads, triton.cdiv(tokens, block_n))
+    _rope_kernel[grid](
+        x, output, cos, sin,
+        heads, tokens,
+        x.stride(0), x.stride(1), x.stride(2),
+        output.stride(0), output.stride(1), output.stride(2),
+        grid_h, grid_w, win_f, win_h, win_w,
+        HALF=dim // 2, BLOCK_N=block_n, WINDOWED=windowed,
+        enable_fp_fusion=False,
+    )
+    return output
+
+
+def apply_rope_3d_windows(
+    x: torch.Tensor,
+    shape: tuple[int, int, int],
+    window: tuple[int, int, int],
+    *,
+    temporal_offset: int = 0,
+) -> torch.Tensor:
+    """RoPE followed by 3D-window partitioning, as one pass when possible.
+
+    Returns ``[B, H, num_blocks, block_tokens, D]``, identical to
+    ``partition_heads(apply_rope_3d(x, ...), shape, window)[0]``. The token
+    shape must be divisible by the window (no padding), as in streaming.
+    """
+    if any(size % win for size, win in zip(shape, window)):
+        raise ValueError(f"token shape {shape} must be divisible by window {window}")
+    batch, heads, tokens, dim = x.shape
+    blocks = tokens // (window[0] * window[1] * window[2])
+    cos_table, sin_table = _rope_tables(shape, dim, x.device, temporal_offset)
+    if _fused_rope_available(x, cos_table):
+        output = _fused_rope(x, cos_table, sin_table, shape=shape, window=window)
+        return output.view(batch, heads, blocks, tokens // blocks, dim)
+    from .attention_backends.sparse import partition_heads
+
+    return partition_heads(
+        apply_rope_3d(x, shape, temporal_offset=temporal_offset), shape, window
+    )[0]

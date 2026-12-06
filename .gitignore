@@ -8,3 +8,7 @@ outputs/
 tests/
 operators/Block-Sparse-Attention
 *.egg-info
+.note
+.claude/
+gui/state/
+.env

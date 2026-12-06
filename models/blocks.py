@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from .attention import AttentionRuntime, CrossAttention, build_self_attention
 from .config import AttentionConfig
+from . import fused_ops
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -65,7 +66,7 @@ class DiTBlock(nn.Module):
             self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device)
             + time_modulation
         ).chunk(6, dim=1)
-        attention_input = modulate(self.norm1(x), shift_msa, scale_msa)
+        attention_input = fused_ops.modulate(self.norm1(x), shift_msa, scale_msa)
         if hasattr(self.self_attn, "forward_stream"):
             attention_output, next_cache = self.self_attn.forward_stream(
                 attention_input, runtime
@@ -73,7 +74,8 @@ class DiTBlock(nn.Module):
         else:
             attention_output = self.self_attn(attention_input, runtime)
             next_cache = None
-        x = x + gate_msa * attention_output
+        x = fused_ops.gated_residual(x, gate_msa, attention_output)
+        del attention_output
         x = x + self.cross_attn(self.norm3(x), context, context_mask)
         chunk_tokens = runtime.stream_ffn_chunk_tokens
         if chunk_tokens is not None and x.shape[1] > chunk_tokens:
@@ -82,22 +84,25 @@ class DiTBlock(nn.Module):
             # token slabs independently and concatenate only the final
             # model-width result. This is numerically the same inference
             # operation, with a bounded [chunk_tokens, ffn_dim] workspace.
-            ffn_parts = []
+            # Each slab's gated residual is written straight into the output,
+            # so the FFN results are never concatenated (same values).
+            output = torch.empty_like(x)
             for start in range(0, x.shape[1], chunk_tokens):
                 stop = min(start + chunk_tokens, x.shape[1])
-                ffn_parts.append(
-                    self.ffn(
-                        modulate(
-                            self.norm2(x[:, start:stop]),
-                            shift_mlp,
-                            scale_mlp,
-                        )
+                part = self.ffn(
+                    fused_ops.modulate(
+                        self.norm2(x[:, start:stop]),
+                        shift_mlp,
+                        scale_mlp,
                     )
                 )
-            ffn_output = torch.cat(ffn_parts, dim=1)
-        else:
-            ffn_output = self.ffn(modulate(self.norm2(x), shift_mlp, scale_mlp))
-        return x + gate_mlp * ffn_output, next_cache
+                fused_ops.gated_residual(
+                    x[:, start:stop], gate_mlp, part, out=output[:, start:stop]
+                )
+                del part
+            return output, next_cache
+        ffn_output = self.ffn(fused_ops.modulate(self.norm2(x), shift_mlp, scale_mlp))
+        return fused_ops.gated_residual(x, gate_mlp, ffn_output), next_cache
 
 
 class OutputHead(nn.Module):

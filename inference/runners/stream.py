@@ -6,6 +6,7 @@ import torch
 
 from inference.config import TEMPORAL_DOWNSAMPLE
 from inference.preprocessing import TemporalVideoStream, repeat_last_frame, truncate_video_frames
+from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
 from inference.streaming.memory_policy import choose_stream_cache_offload
 from inference.postprocessing import WaveletColorCorrector
@@ -113,7 +114,7 @@ class StreamRunner(BaseRunner):
             raise TypeError("FlashVSR stream inference requires LQProjection.stream_forward")
         conditions = None
         if process_index == 0:
-            first = lq_video[:, :, :1].to(device=device, dtype=dtype)
+            first = lq_to(lq_video[:, :, :1], device=device, dtype=dtype)
             conditions = self._append_conditions(
                 conditions, projection.stream_forward(first)
             )
@@ -123,7 +124,7 @@ class StreamRunner(BaseRunner):
             latent_index = process_index * chunk_latents + inner
             start = 1 + latent_index * TEMPORAL_DOWNSAMPLE - frame_offset
             end = start + TEMPORAL_DOWNSAMPLE
-            clip = lq_video[:, :, start:end].to(device=device, dtype=dtype)
+            clip = lq_to(lq_video[:, :, start:end], device=device, dtype=dtype)
             conditions = self._append_conditions(
                 conditions, projection.stream_forward(clip)
             )

@@ -9,6 +9,7 @@ from .config import (
     ColorCorrectionConfig,
     InferenceConfig,
     StreamConfig,
+    TilingConfig,
 )
 from .loading import ModelPaths
 from .hardware import detect_hardware, select_kernels
@@ -56,6 +57,8 @@ def stream_config_for_mode(
     color_correction: bool = False,
     color_correction_levels: int = 5,
     color_correction_chunk_size: int = 16,
+    tiling: TilingConfig | None = None,
+    ffn_chunk_tokens: int | None = 32768,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -104,9 +107,12 @@ def stream_config_for_mode(
             chunk_size=color_correction_chunk_size,
         ),
         streaming=StreamConfig(chunk_latents=4),
+        tiling=tiling if tiling is not None else TilingConfig(),
         temporal_compression=temporal_compression,
         temporal_merge=temporal_merge,
         temporal_gaussian_sigma=temporal_gaussian_sigma,
+        # Row-wise FFN slabs: identical math, bounded [tokens, 8960] workspace.
+        stream_ffn_chunk_tokens=ffn_chunk_tokens or None,
         num_inference_steps=1,
         sigma_shift=5.0,
         seed=seed,

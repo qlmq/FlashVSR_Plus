@@ -1,0 +1,475 @@
+"""Spatially tiled (or full-frame) stream inference.
+
+With ``tiling.full_frame`` a single tile covers the whole frame, padded to the
+model's 128-pixel grid and cropped after decoding; every DiT layer's KV cache
+lives in host memory between chunks, so 4K fits in 16 GB without tiling.
+
+All tiles advance through the video together, one 4-latent stream chunk at a
+time. Each tile owns its DiT KV cache, LQ-projection causal-conv cache and
+TinyDecoder temporal memory; while another tile runs, that state is parked
+in host memory. Decoded tile chunks are feather-blended into a full-frame
+tensor in memory, temporally merged, color corrected against the
+full-frame LQ reference and handed to the writer. No intermediate files.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from inference.config import INPUT_MULTIPLE, TEMPORAL_DOWNSAMPLE
+from inference.postprocessing import WaveletColorCorrector
+from inference.output import video_to_frames
+from inference.preprocessing import TemporalVideoStream
+from inference.preprocessing.input import lq_to
+from inference.streaming import StreamState
+from inference.streaming.host_memory import HostBufferPool, ScopedHostBuffers
+from inference.tiling import TileRegion, plan_tiles, tile_weights
+from inference.timing import ChunkProgress, StageTimer
+
+from .base import RunnerOutput
+from .stream import StreamRunner, _merge_segment_groups
+
+
+def _pad_frames(value: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
+    """Replicate-pad [B,C,F,H,W] on the bottom/right edges (any dtype)."""
+    if pad_h:
+        edge = value[..., -1:, :].expand(*value.shape[:-2], pad_h, value.shape[-1])
+        value = torch.cat((value, edge), dim=-2)
+    if pad_w:
+        edge = value[..., -1:].expand(*value.shape[:-1], pad_w)
+        value = torch.cat((value, edge), dim=-1)
+    return value
+
+
+@dataclass
+class _TileState:
+    region: TileRegion
+    weight: torch.Tensor | None
+    stream: StreamState
+    host: ScopedHostBuffers
+    projection: dict[str, Any] = field(default_factory=dict)
+    # Decoder sub-tile layout (regions, weights, weight sum) and the temporal
+    # memory of each sub-tile, kept on the host between chunks.
+    decoder_plan: tuple | None = None
+    decoder_mems: dict[int, list] = field(default_factory=dict)
+
+
+_PROJECTION_STATE = ("_stream_cache1", "_stream_cache2", "_stream_clip_index")
+
+
+class TiledStreamRunner(StreamRunner):
+    def _new_stream_state(
+        self, topk: int, offload_layers, transfer_stream, host, prefetch_stream=None
+    ) -> StreamState:
+        return StreamState(
+            attention_topk=topk,
+            attention_cache_blocks=int(self.config.sparse_kv_ratio),
+            attention_block_size=self.config.block_size,
+            memory_trace=None,
+            ffn_chunk_tokens=self.config.stream_ffn_chunk_tokens,
+            attention_block_m=self.config.stream_block_m,
+            attention_cache_offload_layers=offload_layers,
+            attention_cache_pin_memory=self.config.stream_cache_pin_memory,
+            release_attention_workspaces=True,
+            attention_cache_transfer_stream=transfer_stream,
+            attention_cache_prefetch_stream=prefetch_stream,
+            host_buffers=host,
+        )
+
+    def _activate(self, tile: _TileState, device: torch.device) -> None:
+        projection = self.bundle.denoiser.LQ_proj_in
+        projection.clear_cache()
+        for name, value in tile.projection.items():
+            if isinstance(value, torch.Tensor):
+                value = value.to(device)
+            setattr(projection, name, value)
+        # Attention layers copy host caches to the GPU on demand.
+
+    def _park(self, tile: _TileState) -> None:
+        state = tile.stream
+        # Offloaded layers move their KV to the host inside forward_stream, so
+        # normally those entries are already host buffers; stash any that are
+        # not. Resident layers (--kv-resident-layers) stay on the GPU.
+        offload = state.attention_cache_offload_layers
+        state.attention_cache = [
+            entry if entry is None or index not in offload else tuple(
+                tile.host.stash(("kv_park", index, part), value)
+                for part, value in enumerate(entry)
+            )
+            for index, entry in enumerate(state.attention_cache)
+        ]
+        projection = self.bundle.denoiser.LQ_proj_in
+        tile.projection = {}
+        for name in _PROJECTION_STATE:
+            value = getattr(projection, name, None)
+            if isinstance(value, torch.Tensor):
+                value = tile.host.stash(("projection", name), value)
+            tile.projection[name] = value
+        projection.clear_cache()
+
+    def _decoder_plan(self, height: int, width: int) -> tuple:
+        tiling = self.config.tiling
+        limit_h, limit_w = tiling.decoder_tile_height, tiling.decoder_tile_width
+        if not limit_h or (height <= limit_h and width <= limit_w):
+            return [TileRegion(0, 0, 0, height, width)], [None], None
+        regions = plan_tiles(height, width, limit_h, limit_w, tiling.decoder_min_overlap)
+        weights, total = tile_weights(regions, height, width)
+        return regions, weights, total
+
+    def _decode(self, tile: _TileState, latents: torch.Tensor, lq: torch.Tensor, first: bool) -> torch.Tensor:
+        """Decode one DiT tile's chunk, in decoder sub-tiles if it is large."""
+        decoder = self.bundle.decoder
+        if tile.decoder_plan is None:
+            regions, weights, total = self._decoder_plan(tile.region.height, tile.region.width)
+            device = latents.device
+            tile.decoder_plan = (
+                regions,
+                [None if w is None else w.to(device) for w in weights],
+                None if total is None else total.to(device),
+            )
+        regions, weights, total = tile.decoder_plan
+        down = self.config.spatial_downsample
+        accumulator = None
+        for sub, weight in zip(regions, weights):
+            # Each sub-tile resumes its own temporal memory; first=True resets.
+            memory = tile.decoder_mems.get(sub.index)
+            if memory is not None:
+                decoder.module.mem = memory
+            decoded = decoder.decode_stream_segment(
+                latents[..., sub.top // down:sub.bottom // down, sub.left // down:sub.right // down],
+                sub.crop(lq),
+                first=first,
+                keep_on_device=True,
+                memory_stash=lambda index, value, sub=sub.index: tile.host.stash(
+                    ("decoder", sub, index), value
+                ),
+            ).video
+            tile.decoder_mems[sub.index] = decoder.module.mem  # already on host
+            decoder.reset()
+            if weight is None:
+                return decoded
+            if accumulator is None:
+                accumulator = torch.zeros(
+                    1, 3, decoded.shape[2], tile.region.height, tile.region.width,
+                    dtype=torch.float32, device=decoded.device,
+                )
+            elif decoded.shape[2] != accumulator.shape[2]:
+                raise RuntimeError("decoder sub-tiles decoded different frame counts")
+            sub.crop(accumulator).addcmul_(decoded.float(), weight)
+            del decoded
+        return accumulator.div_(total)
+
+    def _finish_frames(self, corrector, video, reference, device, depth=8):
+        """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
+
+        Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
+        (depth 16) frames reach the host.
+        """
+        batch = self.config.tiling.color_batch_frames
+        parts = []
+        for start in range(0, video.shape[2], batch):
+            stop = min(start + batch, video.shape[2])
+            generated = video[:, :, start:stop].to(device)
+            if corrector is not None:
+                style = lq_to(reference[:, :, start:stop], device=device, dtype=torch.float32)
+                generated = corrector(generated, style)
+                del style
+            parts.append(video_to_frames(generated, depth=depth))
+            del generated
+        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+
+    @torch.inference_mode()
+    def run(
+        self,
+        lq_video: TemporalVideoStream,
+        context: torch.Tensor | None,
+        *,
+        progress: Callable[[str], None] | None = None,
+        segment_writer=None,
+        output_frame_limit: int | None = None,
+    ) -> RunnerOutput:
+        if not isinstance(lq_video, TemporalVideoStream):
+            raise TypeError("tiled inference consumes a TemporalVideoStream")
+        if self.config.num_inference_steps != 1:
+            raise ValueError("cached stream inference supports exactly one denoising step")
+        input_stream = lq_video
+        tiling = self.config.tiling
+        first_frame = input_stream.window(0, 1)
+        height, width = first_frame.shape[-2:]
+        del first_frame
+        if tiling.full_frame:
+            # One tile covering the whole frame, padded up to the model's
+            # 128-pixel grid (e.g. 2160 -> 2176) and cropped after decoding.
+            pad_h = -height % INPUT_MULTIPLE
+            pad_w = -width % INPUT_MULTIPLE
+            regions = [TileRegion(0, 0, 0, height + pad_h, width + pad_w)]
+            weights, weight_total = [None], None
+        else:
+            pad_h = pad_w = 0
+            regions = plan_tiles(
+                height, width, tiling.tile_height, tiling.tile_width, tiling.min_overlap
+            )
+            weights, weight_total = tile_weights(regions, height, width)
+            # Blending runs on the GPU; keep the feather weights there.
+            weights = [w.to(self.config.device) for w in weights]
+            weight_total = weight_total.to(self.config.device)
+        model_height, model_width = height + pad_h, width + pad_w
+        single = len(regions) == 1
+        tile_height, tile_width = regions[0].height, regions[0].width
+        self._validate_video(torch.empty(1, 3, 1, tile_height, tile_width, device="meta"))
+
+        device = torch.device(self.config.device)
+        dtype = self._execution_dtype()
+        timer = StageTimer(device)
+        embedded = self._context(context, 1, device, dtype)
+        spatial_windows = (tile_height // 16 // 8) * (tile_width // 16 // 8)
+        topk = self.config.sparse_topk
+        if topk is None:
+            topk = int(spatial_windows * spatial_windows * self.config.sparse_topk_ratio) - 1
+        # Offload every layer's KV to host memory as soon as the layer has
+        # produced it. Copies run on a side stream overlapped with compute,
+        # so the GPU never holds more than the active layer's cache. This is
+        # what makes full-frame 4K fit in 16 GB, and for multiple tiles the
+        # caches would have to be parked on the host anyway.
+        # --kv-resident-layers keeps the first N layers' caches on the GPU
+        # (one copy per tile) when VRAM allows.
+        depth = len(self.bundle.denoiser.blocks)
+        resident = min(tiling.kv_resident_layers, depth)
+        offload_layers = frozenset(range(resident, depth))
+        transfer_stream = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda" and self.config.stream_cache_pin_memory
+            else None
+        )
+        # H2D prefetch of the next layer's KV needs page-locked host buffers.
+        prefetch_stream = (
+            torch.cuda.Stream(device=device)
+            if transfer_stream is not None and tiling.pin_memory and tiling.kv_prefetch
+            else None
+        )
+        pool = HostBufferPool(tiling.pin_memory and self.config.stream_cache_pin_memory)
+        if progress is not None:
+            if single:
+                padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
+                progress(f"Full frame: {width}x{height}{padded}, no tiling")
+            else:
+                progress(
+                    f"Tiling: {len(regions)} tiles of {tile_width}x{tile_height} "
+                    f"for {width}x{height} output"
+                )
+            if resident:
+                progress(
+                    f"KV cache: {resident} layers resident on GPU, "
+                    f"{len(offload_layers)} offloaded to host per layer"
+                )
+            else:
+                progress(f"KV cache: all {len(offload_layers)} layers offloaded to host per layer")
+            decoder_regions = self._decoder_plan(tile_height, tile_width)[0]
+            if len(decoder_regions) > 1:
+                progress(
+                    f"Decoder: {len(decoder_regions)} sub-tiles of "
+                    f"{decoder_regions[0].width}x{decoder_regions[0].height} per "
+                    f"{tile_width}x{tile_height} region"
+                )
+        tiles = [
+            _TileState(
+                region, weight,
+                self._new_stream_state(
+                    topk, offload_layers, transfer_stream,
+                    pool.scope("tile", region.index), prefetch_stream,
+                ),
+                pool.scope("tile", region.index),
+            )
+            for region, weight in zip(regions, weights)
+        ]
+        color_config = self.config.color_correction
+        corrector = (
+            WaveletColorCorrector(levels=color_config.levels, chunk_size=tiling.color_batch_frames)
+            if color_config.enabled else None
+        )
+        factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
+        chunk_latents = self.config.streaming.chunk_latents
+        timestep = self.bundle.scheduler.timesteps(1, device, dtype)[0]
+        generator = torch.Generator(device=device).manual_seed(self.config.seed)
+        projection = self.bundle.denoiser.LQ_proj_in
+        decoder = self.bundle.decoder
+        down = self.config.spatial_downsample
+        projection.clear_cache()
+        decoder.reset()
+        outputs = []
+        produced_frames = 0
+        process_count = 0
+        pinned_peak = 0
+        chunks = input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE)
+        try:
+            while True:
+                started = time.perf_counter()
+                with timer.stage("input"):
+                    item = next(chunks, None)
+                    if item is None:
+                        break
+                    process_index, projection_chunk, frame_offset, last_chunk = item
+                    latent_offset = process_index * chunk_latents
+                    decode_start = max(0, 4 * latent_offset - 3)
+                    decode_stop = 4 * (latent_offset + chunk_latents) - 3
+                    decoder_lq = input_stream.window(decode_start, decode_stop)
+                    projection_chunk = _pad_frames(projection_chunk, pad_h, pad_w)
+                    decoder_lq_model = _pad_frames(decoder_lq, pad_h, pad_w)
+                # One full-frame noise draw per chunk; tiles crop it so their
+                # overlaps start from identical latent noise.
+                noise = torch.randn(
+                    1, self.config.latent_channels, chunk_latents,
+                    model_height // down, model_width // down,
+                    generator=generator, device=device, dtype=dtype,
+                )
+                accumulator = None
+                video = None
+                for tile in tiles:
+                    region = tile.region
+                    if not single:
+                        with timer.stage("tile_swap"):
+                            self._activate(tile, device)
+                    with timer.stage("lq_projection"):
+                        conditions = self._project_lq_chunk(
+                            region.crop(projection_chunk), process_index,
+                            device=device, dtype=dtype, frame_offset=frame_offset,
+                        )
+                    with timer.stage("dit"):
+                        current = noise[
+                            ..., region.top // down:region.bottom // down,
+                            region.left // down:region.right // down,
+                        ].contiguous()
+                        tile.stream.chunk_index = process_index
+                        tile.stream.write_cache = not last_chunk
+                        prediction = self.bundle.denoiser.forward_stream(
+                            current, timestep.expand(1), embedded,
+                            layer_conditions=conditions, state=tile.stream,
+                        )
+                        denoised = self.bundle.scheduler.step(prediction, timestep, current)
+                        del conditions, current, prediction
+                    if not single:
+                        with timer.stage("tile_swap"):
+                            self._park(tile)
+                    with timer.stage("decoder"):
+                        decoded = self._decode(
+                            tile, denoised, region.crop(decoder_lq_model),
+                            first=(process_index == 0),
+                        )
+                        del denoised
+                    with timer.stage("blend"):
+                        if single:
+                            video = decoded[..., :height, :width].float()
+                        else:
+                            if accumulator is None:
+                                accumulator = torch.zeros(
+                                    1, 3, decoded.shape[2], height, width,
+                                    dtype=torch.float32, device=decoded.device,
+                                )
+                            elif decoded.shape[2] != accumulator.shape[2]:
+                                raise RuntimeError("tiles decoded different frame counts")
+                            region.crop(accumulator).addcmul_(
+                                decoded.float(), tile.weight
+                            )
+                        del decoded
+                del noise, decoder_lq_model
+                if device.type == "cuda":
+                    # Decoder sub-tiles and DiT layers allocate differently
+                    # sized blocks; return the unused ones so the next
+                    # chunk's DiT workspace is not starved by fragmentation.
+                    torch.cuda.empty_cache()
+                if not single:
+                    with timer.stage("blend"):
+                        video = accumulator.div_(weight_total)
+                        del accumulator
+                # uint8 (or float16 with 16-bit input) on the host; color
+                # correction normalizes it on device.
+                reference = decoder_lq[:, :, :video.shape[2]]
+                if factor > 1:
+                    with timer.stage("temporal_merge"):
+                        first = process_index == 0
+                        video = _merge_segment_groups(
+                            video, factor, first=first, mode=self.config.temporal_merge,
+                            sigma=self.config.temporal_gaussian_sigma,
+                        )
+                        reference = _merge_segment_groups(
+                            reference, factor, first=first, mode="first",
+                            sigma=self.config.temporal_gaussian_sigma,
+                        )
+                limit = output_frame_limit
+                if input_stream.eof:
+                    limit = (
+                        input_stream.source_frames if limit is None
+                        else min(limit, input_stream.source_frames)
+                    )
+                if limit is not None:
+                    video = video[:, :, :max(limit - produced_frames, 0)]
+                frame_count = video.shape[2]
+                if frame_count:
+                    with timer.stage("color" if corrector is not None else "quantize"):
+                        frames = self._finish_frames(
+                            corrector, video, reference[:, :, :frame_count], device,
+                            depth=getattr(segment_writer, "input_depth", 8),
+                        )
+                    with timer.stage("write"):
+                        if segment_writer is not None:
+                            segment_writer.append_frames(frames)
+                        else:
+                            outputs.append(
+                                torch.from_numpy(frames).permute(3, 0, 1, 2)
+                                .float().div_(127.5).sub_(1.0).unsqueeze(0)
+                            )  # depth 8 without a writer
+                    del frames
+                produced_frames += frame_count
+                input_stream.release_before(decode_stop)
+                process_count = process_index + 1
+                pinned_peak = max(pinned_peak, pool.nbytes)
+                if progress is not None:
+                    progress(ChunkProgress(
+                        index=process_count, tiles=len(tiles), frames=frame_count,
+                        produced=produced_frames, seconds=time.perf_counter() - started,
+                    ))
+                del video, reference, decoder_lq, projection_chunk
+            result = None if segment_writer is not None else torch.cat(outputs, dim=2)
+            outputs.clear()
+        finally:
+            if transfer_stream is not None:
+                transfer_stream.synchronize()
+            for tile in tiles:
+                tile.stream.attention_cache.clear()
+                tile.stream.attention_cache_ready_events.clear()
+                tile.projection.clear()
+                tile.decoder_mems.clear()
+            projection.clear_cache()
+            decoder.reset()
+            pool.close()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        return RunnerOutput(
+            result,
+            {
+                "runner": "tiled_stream",
+                "full_frame": tiling.full_frame,
+                "model_size": [model_height, model_width],
+                "tiles": [
+                    {"top": t.region.top, "left": t.region.left,
+                     "height": t.region.height, "width": t.region.width}
+                    for t in tiles
+                ],
+                "pinned_host_peak_mib": pinned_peak / 1024**2,
+                "pinned_host_registered": pool.pin,
+                "chunks": process_count,
+                "source_frames": input_stream.source_frames,
+                "input_frames": input_stream.expanded_frames,
+                "output_frames": produced_frames,
+                "input_buffer_peak_frames": input_stream.max_buffer_frames,
+                "attention_topk": topk,
+                "cache_offload_layers": sorted(offload_layers),
+                "tiny_decoder_execution_mode": getattr(decoder, "last_execution_mode", None),
+                "timings": timer.as_dict(),
+            },
+        )

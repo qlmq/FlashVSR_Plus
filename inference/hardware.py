@@ -25,6 +25,7 @@ class HardwareCapabilities:
     flash_attn3: bool
     block_sparse: bool
     triton_block_sparse: bool
+    sol_attn: bool = False
 
     @property
     def sm(self) -> int | None:
@@ -37,6 +38,7 @@ class HardwareCapabilities:
             "flash_attn3": self.cuda and self.flash_attn3,
             "block_sparse": self.cuda and self.block_sparse,
             "triton_block_sparse": self.cuda and self.triton_block_sparse,
+            "sol_attn": self.cuda and self.sol_attn,
         }.get(kernel, False)
 
 
@@ -67,6 +69,8 @@ def detect_hardware(device: str = "cuda:0") -> HardwareCapabilities:
         flash_attn3=_installed("flash_attn_interface"),
         block_sparse=_installed("block_sparse_attn"),
         triton_block_sparse=_installed("flashvsr_attn"),
+        # comfy-kitchen Sol-Attn needs sm_80+; the import is deferred to first use.
+        sol_attn=_installed("comfy_kitchen") and capability >= (8, 0),
     )
 
 

@@ -14,6 +14,7 @@ SUPPORTED_KERNELS = {
     "flash_attn3",
     "block_sparse",
     "triton_block_sparse",
+    "sol_attn",
 }
 
 
@@ -32,6 +33,7 @@ def attention_kernel_status() -> dict[str, bool]:
         "flash_attn3": _optional_module("flash_attn_interface") is not None,
         "block_sparse": _optional_module("block_sparse_attn") is not None,
         "triton_block_sparse": _optional_module("flashvsr_attn") is not None,
+        "sol_attn": _optional_module("comfy_kitchen") is not None,
     }
 
 
@@ -205,9 +207,9 @@ def run_attention(
         # layout directly. Each entry represents one 128-token window.
         return _run_block_sparse(q, k, v, block_mask)
 
-    if kernel == "triton_block_sparse":
+    if kernel in {"triton_block_sparse", "sol_attn"}:
         raise ValueError(
-            "triton_block_sparse accepts the unflattened stream window layout; "
+            f"{kernel} accepts the unflattened stream window layout; "
             "call it through forward_stream()"
         )
 

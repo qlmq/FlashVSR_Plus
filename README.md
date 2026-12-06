@@ -52,6 +52,32 @@ We release the inference code, pretrained models, and training dataset to facili
 - **Long-video option:** a numeric `--decode-every` reads and writes video in segments; the default `auto` mode loads the full input.
 - **Attention backends:** use Block Sparse Attention, the included Triton operator, or PyTorch SDPA.
 
+## This Fork: 4K on a 16 GB GPU
+
+This fork adds 4K output on a 16 GB consumer GPU (developed and measured on
+Windows 11 with an RTX 4070 Ti SUPER 16 GB and 64 GB RAM, for DVD to HD
+sources). Everything from the original release keeps working; the additions
+are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
+
+- **4K without a 24 GB GPU:** `--tile` (overlapping tiles blended in memory) or
+  `--full-frame` (whole frame, every layer's KV cache parked in host RAM).
+  No intermediate files; `--cf` color correction runs on the merged frame.
+- **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm` (default),
+  experimental `--int8` / `--fp8` DiT layers, KV prefetch. About 0.86 fps for
+  1080p to 4K with the fastest settings, against 0.48 fps for the first tiled
+  version.
+- **Correct input colors:** input decoded with ffmpeg/zimg using the stream's
+  own YUV matrix, range and chroma siting; anamorphic DVDs keep their display
+  aspect; 10/12-bit sources can be read at 16 bits.
+- **HEVC 10-bit output:** `hevc_nvenc` by default (`libx265` optional), with
+  every encoder parameter available on the command line.
+- **Easier CLI:** output path and size can be derived from the input, a
+  sectioned console report with a progress bar, a per-stage timing / memory
+  summary, and machine-readable progress for front ends.
+- **Batch GUI:** a PySide6 job queue with per-job settings and presets.
+- **`.env` support:** machine-specific variables such as `TEMP` live outside
+  the repository.
+
 ## Third-Party Integrations
 
 We appreciate the community's efforts to extend and optimize FlashVSR+:
@@ -72,6 +98,11 @@ We appreciate the community's efforts to extend and optimize FlashVSR+:
 - Input height and width must both be divisible by 128
 
 The released inference pipeline is CUDA-only and does not support CPU inference.
+
+> **This fork** is also used on **Windows 11** (Python 3.14, PyTorch 2.15 with
+> CUDA 13.2, `triton-windows`). With `--tile` / `--full-frame` the output size
+> only needs to be a multiple of 8, and the input can be any size. See
+> [Optional packages](#3-optional-packages-this-fork).
 
 ## Installation
 
@@ -166,6 +197,19 @@ python -m inference.run_stream ... --hardware-profile generic
 ```
 
 You can also explicitly select an attention backend using `--attn-kernel`. If the requested backend is unavailable, inference will fail early instead of silently switching implementations.
+
+### 3. Optional packages (this fork)
+
+`requirements.txt` also lists the packages used by this fork's additions. All
+of them are optional for plain inference:
+
+| Package | Used for |
+|---|---|
+| `triton-windows` (Windows only) | Fused Triton kernels (`--fast-norm`, RoPE / modulation / residual kernels, `triton_block_sparse`). Linux PyTorch wheels already include Triton. |
+| `comfy-kitchen` | `--int8`, the fused activation quantizer of `--fp8`, and `--attn-kernel sol_attn`. |
+| `psutil` | Peak RAM and installed RAM in the run summary. |
+| `PySide6-Essentials` | The [Batch GUI](#batch-gui). |
+| `python-dotenv` | Reading the [`.env` file](#environment-file-env). |
 
 ## Model Files
 
@@ -264,6 +308,11 @@ Both `height` and `width` must be divisible by 128.
 
 The CLI center-crops and resizes the input, then writes an H.264 MP4. It keeps the input FPS and audio stream when present. Incomplete temporal groups are padded internally and cropped back to the original frame count.
 
+> **This fork:** the output is HEVC 10-bit (see [Output encoding](#output-encoding)),
+> the crop honours the input's sample aspect ratio, and with `--tile` /
+> `--full-frame` the output size only needs to be a multiple of 8. `--output`,
+> `--height` and `--width` can be omitted (see [Output path and size](#output-path-and-size)).
+
 ### Temporal compression
 
 `--temporal-compression` controls the effective number of input frames per VAE latent frame: `4` (default), `2`, or `1`. For videos with large motion, use `2` or `1` to better preserve motion details, at the cost of increased inference time. We recommend `4` for most videos, and `2` or `1` for large-motion videos.
@@ -284,6 +333,10 @@ The CLI center-crops and resizes the input, then writes an H.264 MP4. It keeps t
 | `--cf` | off | Enable low-frequency color correction. |
 
 For all available options, run `python -m inference.run_stream --help`.
+
+> **This fork** adds many options and changes a few of the defaults above
+> (`--output`, `--height` / `--width` and `--video-preset`); see
+> [Options added or changed](#options-added-or-changed).
 
 <details>
 <summary>Advanced options</summary>
@@ -308,6 +361,275 @@ For all available options, run `python -m inference.run_stream --help`.
 
 </details>
 
+## Fork Additions
+
+Measurements below are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM, 16-core
+CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
+±5%, so compare settings back to back.
+
+### Quick start: 4K on a 16 GB GPU
+
+```bash
+# Default tiles (2x2 of 2048x1152), color correction
+python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
+
+# Fastest measured settings (about 0.86 fps): three full-width tiles, INT8
+# DiT layers (needs comfy-kitchen), KV prefetch
+python -m inference.run_stream --input input.mp4 --height 2160 --tile \
+    --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch
+
+# Whole frame, no tiling (no tile seams, about 7% slower than --tile)
+python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
+```
+
+The output goes next to the input as `<input name>-flashvsrp.mp4` and the width
+follows the input's display aspect ratio (3840 for 16:9).
+
+### Full frame and tiles
+
+Both modes keep every DiT layer's KV cache in host RAM between stream chunks:
+each layer copies its new cache to an exact-size, reused page-locked buffer
+on a side CUDA stream (overlapped with compute) and pulls it back just before
+it runs. The GPU therefore holds only the weights, the active layer's cache and
+the chunk workspace. The DiT FFN is also processed in token slabs
+(`--ffn-chunk-tokens`, numerically identical).
+
+`--full-frame` processes the whole frame as a single tile. The frame is padded
+to the model's 128-pixel grid (3840x2160 runs as 3840x2176) and cropped back.
+For 4K this needs about 16 GB of page-locked host RAM for the KV caches.
+The DiT always sees the whole frame; only the TinyDecoder, which needs several
+GB per full-resolution activation, works on overlapping sub-tiles (default
+2048x1152 with at least 128 px overlap, each with its own temporal memory,
+feather-blended). The decoder is purely convolutional with a local receptive
+field, so the blend is seamless.
+
+`--tile` splits each frame into overlapping tiles (default 2048x1152, minimum
+overlap 32 px; 2x2 tiles for 3840x2160). All tiles advance through the video
+together, one stream chunk at a time; each tile keeps its own KV cache,
+LQ-projection cache and TinyDecoder memory in host RAM while the other tiles
+run. Decoded tiles are feather-blended in memory.
+
+In both modes there are no intermediate files, `--cf` color correction runs on
+the complete frame, the output size only needs to be a multiple of 8, the input
+is always read in segments, and `--decode-every` is ignored
+(`--cache-offload-mode` / `--offload-original-cache` are ignored with a
+warning).
+
+Tile size, measured with `--int8 --cf` (45 frames):
+
+| Tiles (height x width) | Count | fps | DiT | VRAM peak |
+|---|---:|---:|---:|---:|
+| 768 x 3840 | 3 | **0.863** (avg of 3) | 21.7 s | 7.58 GiB |
+| 768 x 2048 | 6 | 0.849 | 22.1 s | 6.96 GiB |
+| 1152 x 2048 (default) | 4 | 0.839 (avg of 3) | 22.8 s | 8.60 GiB |
+| 1152 x 3840 | 2 | 0.837 | 23.4 s | 9.49 GiB |
+| 1152 x 1408 | 6 | 0.824 | 23.0 s | 7.06 GiB |
+| 640 x 3840 | 4 | 0.799 | 23.3 s | 6.95 GiB |
+
+Three full-width tiles process the least area (2160 is not a multiple of 128,
+so a single tile row is not possible). Seam visibility has not been compared.
+
+### Input decoding
+
+Input video is decoded with ffmpeg using the stream's own YUV matrix and
+range (untagged sources: BT.709 from 720 lines up, BT.601 below), and the
+center crop honours the sample aspect ratio, so anamorphic DVDs fill a 16:9
+target. Inputs flagged as interlaced produce a warning: deinterlace them first.
+The YUV to RGB conversion uses zimg (`zscale`), which honours the chroma
+siting tag (swscale assumed centered chroma, shifting color edges by half a
+pixel for the usual left-sited 4:2:0). The original reader (OpenCV) converted
+BT.709 HD sources with the BT.601 matrix, shifting their colors.
+
+`--input-depth 16` decodes the input as 16-bit RGB and resizes it in float, so 10/12-bit
+sources reach the model without rounding to 8 bits (window stored as float16,
+twice the RAM of uint8). It is about 7% slower than the default 8-bit path
+(0.65 vs 0.70 fps, 1080p 10-bit to 4K `--tile`). `auto` (the default) picks 16
+for sources above 8 bits. The startup report shows the source pixel format and chosen depth.
+
+The total frame count is read exactly (the container's frame count, or a
+packet count without decoding) so the progress bar and ETA are correct.
+
+### Output path and size
+
+- `--output` is optional. Without it the file is written to `--output-dir`
+  (default: the input's folder) as `--output-name` (default:
+  `<input name>-flashvsrp.mp4`). Writing over the input is refused.
+- `--height` or `--width` alone is enough: the other side follows the input's
+  display aspect ratio (sample aspect ratio applied), rounded to a multiple of
+  8 with `--tile` / `--full-frame` and to 128 otherwise.
+
+### Output encoding
+
+The output is encoded as HEVC Main 10 (BT.709, `hvc1` tag for `.mp4`/`.mov`).
+For 10-bit output formats the frames are piped to ffmpeg as 16-bit RGB
+(`rgb48le`), so gradations finer than 8 bits survive into the 10-bit encode;
+8-bit formats (`--video-pix-fmt yuv420p`) use `rgb24`.
+The default encoder is `hevc_nvenc`, which keeps CPU and RAM usage low and
+needs a few hundred MB of VRAM:
+`-preset p7 -tune hq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 20 -bf 4`.
+
+Option spellings differ between ffmpeg builds (e.g. `-spatial_aq` vs
+`-spatial-aq`), so the built-in NVENC options are matched against
+`ffmpeg -h encoder=hevc_nvenc`; any the bundled ffmpeg lacks are skipped with a
+warning. A one-second test encode runs before the model is loaded, so encoder
+problems are reported immediately. The input's audio stream is copied as
+before.
+
+`--video-codec libx265` switches to CPU encoding (`--video-preset slow
+--video-crf 16` plus
+`aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:rc-lookahead=60:bframes=8`).
+x265 at 4K can use several GB of RAM; lower it with e.g.
+`--x265-params "rc-lookahead=20:bframes=4:frame-threads=3"`.
+
+```bash
+python -m inference.run_stream ... --video-quality 18 --nvenc-options "-bf 3"
+python -m inference.run_stream ... --video-codec libx265 --x265-params "psy-rd=1.5"
+```
+
+### Speed and memory
+
+The I/O is pipelined: the next input segment is decoded and resized on a
+background thread (kept as uint8), blending, temporal merge, color correction
+and quantization run on the GPU, and frames are piped to the encoder from
+another thread. RoPE (fused with the attention window partitioning), the
+adaptive-norm modulation and the gated residuals use Triton kernels that
+reproduce PyTorch's rounding exactly, so outputs are bit-identical to the
+unfused code. Measured 1080p to 4K: `--full-frame` about 0.70 fps, `--tile`
+about 0.75 fps (the first tiled version ran at 0.48 fps). Host memory stays
+constant over long videos.
+
+`--fast-norm` (on by default; `--no-fast-norm` disables it) fuses the DiT
+RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
+1080p 10-bit to 4K `--tile`). Its float32 summation order differs from
+PyTorch, so rare values differ by one BF16 ulp and the output is not
+bit-identical (PSNR about 53 dB on raw frames, about 46 dB after the HEVC
+encode, which turns the tiny differences into different coding decisions;
+the gap stays constant over the video instead of accumulating).
+
+`--fp8` and `--int8` (experimental, off) run the DiT's 240 large Linear
+layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--int8` needs
+`comfy-kitchen`: INT8 weights with per-channel scales, activations rotated
+(ConvRot Hadamard) and quantized per row inside the GEMM call; the FFN's GELU
+is folded into the second GEMM's quantizer. With comfy-kitchen installed,
+`--fp8` also uses its fused activation quantizer. 4K `--tile`, 45 frames,
+back to back:
+
+| Run | fps | DiT | PSNR-Y vs default |
+|---|---:|---:|---:|
+| default (bf16) | 0.713 | 32.0 s | — |
+| `--fp8` | 0.763 | 27.9 s | 45.7 dB |
+| `--int8` | 0.836 | 22.8 s | 46.9 dB |
+
+`--kv-prefetch` copies the next layer's KV cache to the GPU while the current
+layer computes (numerically identical). It needs about 1 GiB more VRAM, which
+made it slower in an earlier 4K measurement without INT8 (0.587 against 0.677
+fps); with `--tile-height 768 --tile-width 3840 --int8` there is room for it
+and it is about 3% faster (0.85-0.88 against 0.84 fps).
+
+`--kv-resident-layers N` keeps the KV caches of the first N DiT layers on the
+GPU for every tile instead of host RAM: per layer about 0.18 GiB of VRAM per
+tile instead of the same amount of page-locked RAM (numerically identical).
+It is a RAM saver, not a speed-up: with `--kv-prefetch` the copies are
+already hidden. With three 768x3840 tiles and `--kv-prefetch`, N=4 lowers
+peak RAM from 26.6 to 24.2 GiB (VRAM peak 10.7 GiB); N=10 runs out of VRAM.
+
+`--attn-kernel sol_attn` (experimental) replaces the stream block-sparse
+attention with comfy-kitchen's Sol-Attn, which routes key blocks itself
+instead of using FlashVSR's learned mask. It was not faster end to end
+(0.680 against 0.678 fps; attention is only ~9 s of the DiT time and the
+KV cache makes the key sequence longer) and changes the output (PSNR-Y about
+40 dB). Tuning: `FLASHVSR_SOL_TAU`, `FLASHVSR_SOL_TOPK` (a fraction or
+`match`), `FLASHVSR_SOL_TAIL` (see `models/attention_backends/sol.py`).
+
+Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
+`--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
+without prefetch, `cudnn.benchmark`.
+
+### Console report and progress
+
+`inference.run_stream` prints a sectioned report: **Setup** (GPU, kernels,
+model load time), **Job** (input format and color interpretation, exact frame
+count, output size and path, encoder, warnings), **Inference** (a progress bar
+with frames, fps, elapsed time and ETA, redrawn in place on a terminal and one
+line per chunk otherwise) and **Done** (start / end time, total and inference
+time, fps, output file size, peak VRAM and RAM against the installed amounts,
+and a per-stage timing chart). Colors are used on terminals only; set
+`NO_COLOR` to disable them.
+
+`--progress-json` additionally prints `@@progress {json}` lines (`start`,
+`chunk`, `done` events) for front ends such as the [Batch GUI](#batch-gui).
+
+### Environment file (`.env`)
+
+Machine-specific environment variables such as `TEMP` go in a `.env` file in
+the repository root, one `KEY=VALUE` per line (`.env` is git-ignored):
+
+```text
+TEMP=D:\Temp
+TMP=%TEMP%
+```
+
+`inference.run_stream`, `inference.cli` and the GUI load it with python-dotenv
+when they start (the GUI's jobs inherit the variables). Variables already set
+in the environment win, and `${VAR}` / `%VAR%` are expanded. Importing the
+`inference` package does not read it, so host applications are unaffected.
+
+### Options added or changed
+
+These rows supersede the corresponding rows of [CLI Options](#cli-options).
+
+| Option | Default | Description |
+|---|---:|---|
+| `--output PATH` | none | Output file path; takes precedence over the two options below. |
+| `--output-dir DIR` | input's folder | Output folder. |
+| `--output-name NAME` | `<input name>-flashvsrp.mp4` | Output file name (`.mp4` is added when it has no extension). |
+| `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8 with `--tile` / `--full-frame`, otherwise 128. |
+| `--full-frame` | off | Process the whole frame without tiling. |
+| `--tile` | off | Enable tiled inference. |
+| `--tile-height N` / `--tile-width N` | `1152` / `2048` | Tile size, multiples of 128. |
+| `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
+| `--tile-color-batch N` | `4` | Frames per GPU batch for post-merge color correction. |
+| `--tile-pin-memory/--no-tile-pin-memory` | on | Store host-resident caches in page-locked RAM. |
+| `--ffn-chunk-tokens N` | `32768` | FFN token slab size; `0` disables slabbing. |
+| `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
+| `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
+| `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
+| `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
+| `--input-depth {8,16,auto}` | `auto` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
+| `--fast-norm/--no-fast-norm` | on | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
+| `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
+| `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
+| `--attn-kernel NAME` | `auto` | Adds `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
+| `--video-codec {hevc_nvenc,libx265}` | `hevc_nvenc` | HEVC encoder: NVIDIA GPU (NVENC) or CPU (x265). |
+| `--video-preset NAME` | `p7` / `slow` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x265. |
+| `--video-quality N` (`--video-crf`) | `16` | CQ for NVENC, CRF for x265; lower is higher quality and larger. |
+| `--video-tune NAME` | `hq` / `none` | NVENC: `hq`, `uhq`, `ll`, `ull`, `lossless`; x265: `grain`, `psnr`, `ssim`, ... |
+| `--video-pix-fmt NAME` | `yuv420p10le` | 10-bit output (mapped to `p010le` for NVENC). NVENC also accepts `yuv420p`. |
+| `--video-threads N` | `32` | x265 thread pool size (`pools`), sized for a 16-core / 32-thread CPU. |
+| `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
+| `--nvenc-options STR` | empty | Extra raw ffmpeg options for NVENC, e.g. `"-bf 3 -rc-lookahead 32"`; they override the built-in options. |
+| `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`). |
+
+## Batch GUI
+
+`gui/` is a PySide6 front end that queues videos and runs `inference.run_stream` for each one in a
+separate process (so every job starts with empty VRAM / RAM). It needs `PySide6-Essentials` and is
+started from the repository root inside the venv:
+
+```bash
+python -m gui
+```
+
+On Windows, double-click `run-gui.vbs` to start it with `pythonw` and no console window (jobs run hidden
+as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
+
+- Left: the job list (drag & drop files or folders). Right: settings, the selected job's log and input info. Bottom: the overall log.
+- Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(混在)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
+- Built-in presets: `4K tile`, `4K full-frame`, their `INT8` variants, and `4K 最速` (the fastest measured settings: 768x3840 tiles, `--int8 --cf --kv-prefetch --kv-resident-layers 4`). Your own presets are stored as differences from the CLI defaults.
+- Stopping a job ends the inference process together with its encoder.
+- The queue, presets and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
+- `python -m gui.check_options` checks that the GUI option table matches the CLI parser.
+
 ## Attention Backend Examples
 
 Force BSA:
@@ -329,6 +651,14 @@ Force the portable PyTorch SDPA implementation:
 ```bash
 python -m inference.run_stream ... \
     --hardware-profile generic
+```
+
+Try comfy-kitchen's Sol-Attn instead of the learned sparse mask (this fork,
+experimental, see [Speed and memory](#speed-and-memory)):
+
+```bash
+python -m inference.run_stream ... \
+    --attn-kernel sol_attn
 ```
 
 ## Python API
@@ -381,6 +711,8 @@ model_io/        checkpoint loading and key normalization
 operators/       optional attention operators
 prompt_tensor/   released context tensor
 ckpts/           local model weights
+gui/             PySide6 batch GUI (this fork; runs inference.run_stream as a subprocess)
+run-gui.vbs      starts the GUI on Windows without a console window (this fork)
 ```
 
 ## Citation

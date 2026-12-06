@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import queue
+import re
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
+import imageio_ffmpeg
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -34,44 +41,334 @@ def _resize_tensor_video(value: torch.Tensor, height: int, width: int) -> torch.
     return flat.reshape(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4)
 
 
+def lq_to(value: torch.Tensor, *, device, dtype: torch.dtype) -> torch.Tensor:
+    """Move an LQ window to ``device``/``dtype`` in the model's [-1, 1] range.
+
+    uint8 windows (the compact form kept by tiled streaming) are normalized
+    on the target device. The divisor is a one-element device tensor: CUDA
+    turns division by a Python scalar into multiplication by its reciprocal,
+    which rounds differently from the CPU loader; tensor division is IEEE
+    exact, so the result is bit-identical to loading floats up front.
+    """
+    if value.dtype == torch.uint8:
+        value = value.to(device=device).float()
+        divisor = _LQ_DIVISORS.get(value.device)
+        if divisor is None:
+            divisor = _LQ_DIVISORS[value.device] = torch.full(
+                (1,), 127.5, dtype=torch.float32, device=value.device
+            )
+        return value.div_(divisor).sub_(1.0).to(dtype)
+    return value.to(device=device, dtype=dtype)
+
+
+_LQ_DIVISORS: dict = {}
+
+
+_RESIZE_POOL: ThreadPoolExecutor | None = None
+
+
+def _resize_pool() -> ThreadPoolExecutor:
+    # PIL releases the GIL while resampling, so frames resize in parallel.
+    global _RESIZE_POOL
+    if _RESIZE_POOL is None:
+        _RESIZE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="lq-resize")
+    return _RESIZE_POOL
+
+
+# ffmpeg colorspace names -> swscale in_color_matrix values.
+_COLOR_MATRICES = {
+    "bt709": "bt709",
+    "smpte170m": "bt601", "bt470bg": "bt601", "bt601": "bt601",
+    "bt2020nc": "bt2020", "bt2020c": "bt2020",
+    "smpte240m": "smpte240m", "fcc": "fcc",
+}
+
+
+@dataclass(frozen=True)
+class VideoProbe:
+    width: int
+    height: int
+    fps: float | None
+    color_matrix: str  # swscale name, e.g. "bt709" / "bt601"
+    color_range: str   # "tv" (limited) or "pc" (full)
+    pixel_aspect: float  # sample aspect ratio (SAR), 1.0 for square pixels
+    matrix_tagged: bool
+    # Field order reported by the container/codec ("top first", ...), or None.
+    field_order: str | None = None
+    pixel_format: str = ""
+    duration: float | None = None  # container duration in seconds, if reported
+
+    @property
+    def estimated_frames(self) -> int | None:
+        """Frame count estimated from duration x fps (None when unknown)."""
+        if not self.duration or not self.fps:
+            return None
+        return max(1, int(round(self.duration * self.fps)))
+
+    @property
+    def bit_depth(self) -> int:
+        """Bits per component of the source pixel format (8 when unknown)."""
+        match = re.search(r"p(9|10|12|14|16)(?:le|be)?$", self.pixel_format)
+        return int(match.group(1)) if match else (16 if "64" in self.pixel_format or "48" in self.pixel_format else 8)
+
+
+def probe_video(path) -> VideoProbe:
+    """Read size, frame rate, YUV matrix/range and SAR of the first video stream.
+
+    Untagged streams use the usual convention: BT.709 for HD (height >= 720),
+    BT.601 for SD (DVD); limited range unless the pixel format is yuvj*.
+    """
+    completed = subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+    )
+    line = next((l for l in completed.stderr.splitlines() if " Video: " in l), None)
+    if line is None:
+        raise ValueError(f"Could not open input video: {path}")
+    match = re.search(r",\s*([a-z0-9_]+)(?:\(([^)]*)\))?,\s*(\d+)x(\d+)", line)
+    if match is None:
+        raise ValueError(f"Could not parse the video stream of {path}: {line.strip()}")
+    pixel_format, details, width, height = match.group(1), match.group(2) or "", int(match.group(3)), int(match.group(4))
+    tokens = [t.strip() for t in details.split(",") if t.strip()]
+    color_range = "pc" if pixel_format.startswith("yuvj") else "tv"
+    matrix = None
+    for token in tokens:
+        if token in ("tv", "pc"):
+            color_range = token
+            continue
+        name = token.split("/")[0]
+        if name in _COLOR_MATRICES and matrix is None:
+            matrix = _COLOR_MATRICES[name]
+    field_order = next(
+        (t for t in tokens if t in ("top first", "bottom first", "top coded first (swapped)",
+                                    "bottom coded first (swapped)")),
+        None,
+    )
+    tagged = matrix is not None
+    if matrix is None:
+        matrix = "bt709" if height >= 720 else "bt601"
+    sar = re.search(r"\[SAR (\d+):(\d+) DAR", line)
+    pixel_aspect = 1.0
+    if sar and int(sar.group(1)) > 0 and int(sar.group(2)) > 0:
+        pixel_aspect = int(sar.group(1)) / int(sar.group(2))
+    fps_match = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
+    fps = float(fps_match.group(1)) if fps_match else None
+    duration_match = re.search(r"Duration: (\d+):(\d+):([\d.]+)", completed.stderr)
+    duration = None
+    if duration_match:
+        hours, minutes, seconds = duration_match.groups()
+        duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return VideoProbe(
+        width, height, fps, matrix, color_range, pixel_aspect, tagged, field_order,
+        pixel_format, duration,
+    )
+
+
+def count_video_frames(path) -> tuple[int | None, str]:
+    """Exact frame count of the first video stream without decoding.
+
+    Returns (count, method). Tries ffprobe's container frame count (instant
+    for mp4/mov, when ffprobe is on PATH), then counts packets with a stream
+    copy to a null muxer (reads the file but decodes nothing; about 0.15s
+    for 90 MB). (None, "") when neither works.
+    """
+    import shutil
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            completed = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(path)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30,
+            )
+            value = completed.stdout.strip().split(",")[0]
+            if value.isdigit() and int(value) > 0:
+                return int(value), "container"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        completed = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", str(path),
+             "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+        )
+    except OSError:
+        return None, ""
+    counts = re.findall(r"frame=\s*(\d+)", completed.stderr)
+    if completed.returncode == 0 and counts and int(counts[-1]) > 0:
+        return int(counts[-1]), "packets"
+    return None, ""
+
+
+_ZSCALE_MATRICES = {
+    "bt709": "709", "bt601": "170m", "bt2020": "2020_ncl", "smpte240m": "240m", "fcc": "fcc",
+}
+
+
+def _zscale_filter(probe: VideoProbe, depth: int = 16) -> str:
+    """YUV -> planar RGB (8 or 16 bit) with zimg.
+
+    zimg honours the chroma siting tag and converts exactly (swscale's 16-bit
+    RGB maps limited-range white to 65283 instead of 65535). Only the matrix
+    and range are converted: transfer and primaries are declared equal on
+    both sides so no gamut/gamma conversion happens. 8-bit output is rounded
+    (no dither), so identical frames always decode identically.
+    """
+    planar = "gbrp16le" if depth == 16 else "gbrp"
+    if probe.pixel_format.startswith(("rgb", "bgr", "gbr")):
+        return f"format={planar}"
+    matrix = _ZSCALE_MATRICES.get(probe.color_matrix, "709")
+    rangein = "full" if probe.color_range == "pc" else "limited"
+    return (
+        f"zscale=matrixin={matrix}:rangein={rangein}:transferin=709:primariesin=709"
+        f":matrix={matrix}:range=full:transfer=709:primaries=709:filter=bicubic:dither=none"
+        f",format={planar}"
+    )
+
+
+def iter_rgb_frames(path, probe: VideoProbe, max_frames: int | None = None, depth: int = 8):
+    """Yield ``[H,W,3]`` RGB frames decoded by ffmpeg.
+
+    ``depth`` 8 yields uint8 (rgb24); 16 yields uint16 (rgb48), which keeps
+    the extra precision of 10/12-bit sources.
+
+    The YUV->RGB conversion uses the stream's own matrix and range (OpenCV
+    always assumed BT.601, shifting the colors of HD sources), and every
+    decoded frame is passed through unchanged (no frame-rate conversion).
+    """
+    # zimg for both depths: swscale ignores the chroma siting tag (half a
+    # pixel off at color edges for the usual "left" 4:2:0) and its 16-bit
+    # RGB is slightly dark (see _zscale_filter).
+    scale = _zscale_filter(probe, depth)
+    frames = imageio_ffmpeg.read_frames(
+        str(path), pix_fmt="rgb48le" if depth == 16 else "rgb24", bpp=6 if depth == 16 else 3,
+        output_params=["-vf", scale, "-fps_mode", "passthrough", "-an", "-sn", "-dn"],
+    )
+    try:
+        meta = next(frames)
+        width, height = meta["size"]
+        count = 0
+        for data in frames:
+            if max_frames is not None and count >= max_frames:
+                break
+            dtype = np.dtype("<u2") if depth == 16 else np.uint8
+            yield np.frombuffer(data, dtype=dtype).reshape(height, width, 3)
+            count += 1
+    finally:
+        frames.close()
+
+
+def _crop_box(source_width, source_height, target_width, target_height, pixel_aspect):
+    """Center-crop box ``(left, top, right, bottom)`` in source pixels, or None.
+
+    The crop is chosen in display space: ``pixel_aspect`` (SAR) makes
+    anamorphic sources such as 16:9 DVDs fill a 16:9 target.
+    """
+    display_width = source_width * pixel_aspect
+    source_aspect = source_height / display_width
+    target_aspect = target_height / target_width
+    if source_aspect < target_aspect:
+        crop_width = min(
+            source_width,
+            int(round(source_height / target_height * target_width / pixel_aspect)),
+        )
+        left = (source_width - crop_width) // 2
+        return (left, 0, left + crop_width, source_height)
+    if source_aspect > target_aspect:
+        crop_height = min(source_height, int(round(display_width / target_width * target_height)))
+        top = (source_height - crop_height) // 2
+        return (0, top, source_width, top + crop_height)
+    return None
+
+
 def pil_center_crop_resize(
     frames: np.ndarray,
     target_height: int,
     target_width: int,
     *,
     resample: Image.Resampling = Image.Resampling.BILINEAR,
+    pixel_aspect: float = 1.0,
 ) -> np.ndarray:
     """Center crop to the requested aspect ratio and resize with PIL.
 
-    This mirrors the geometry used by the original full-video inference path.
-    OpenCV is only responsible for decoding; all spatial image operations are
-    deliberately performed by PIL.
+    This mirrors the geometry used by the original full-video inference path;
+    all spatial image operations are deliberately performed by PIL. The crop
+    is chosen in display space (see :func:`_crop_box`).
     """
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError(f"Expected [F,H,W,3] RGB frames, got {frames.shape}")
     if target_height <= 0 or target_width <= 0:
         raise ValueError("target height and width must be positive")
 
-    output = []
-    for frame in frames:
+    def resize(frame: np.ndarray) -> np.ndarray:
         image = Image.fromarray(frame, mode="RGB")
         source_width, source_height = image.size
         if source_width == target_width and source_height == target_height:
-            output.append(np.asarray(image))
-            continue
-        source_aspect = source_height / source_width
-        target_aspect = target_height / target_width
-        if source_aspect < target_aspect:
-            crop_width = int(source_height / target_height * target_width)
-            left = (source_width - crop_width) // 2
-            image = image.crop((left, 0, left + crop_width, source_height))
-        else:
-            crop_height = int(source_width / target_width * target_height)
-            top = (source_height - crop_height) // 2
-            image = image.crop((0, top, source_width, top + crop_height))
+            return np.asarray(image)
+        box = _crop_box(source_width, source_height, target_width, target_height, pixel_aspect)
+        if box is not None:
+            image = image.crop(box)
         image = image.resize((target_width, target_height), resample=resample)
-        output.append(np.asarray(image))
+        return np.asarray(image)
+
+    if len(frames) > 1:
+        output = list(_resize_pool().map(resize, frames))
+    else:
+        output = [resize(frame) for frame in frames]
     return np.ascontiguousarray(np.stack(output))
+
+
+def high_depth_to_planes(
+    frames: list,
+    target_height: int | None,
+    target_width: int | None,
+    *,
+    resample: Image.Resampling = Image.Resampling.BICUBIC,
+    pixel_aspect: float = 1.0,
+    dtype=np.float16,
+) -> np.ndarray:
+    """uint16 ``[H,W,3]`` frames -> ``[3,F,H,W]`` array in [-1, 1].
+
+    PIL has no 16-bit RGB mode, so each channel is resized as a float32 ("F")
+    image with the same filter and crop as :func:`pil_center_crop_resize`,
+    then normalized and written straight into the channel-first output (no
+    intermediate stack or transpose copy). Values are clipped to [-1, 1] like
+    the 8-bit path, whose uint8 output clips the filter overshoot.
+    """
+    count = len(frames)
+    source_height, source_width = frames[0].shape[:2]
+    if target_height is None:
+        target_height, target_width = source_height, source_width
+    if target_height <= 0 or target_width <= 0:
+        raise ValueError("target height and width must be positive")
+    same_size = (source_width, source_height) == (target_width, target_height)
+    box = None if same_size else _crop_box(
+        source_width, source_height, target_width, target_height, pixel_aspect
+    )
+    out = np.empty((3, count, target_height, target_width), dtype=dtype)
+    scale = np.float32(2.0 / 65535.0)
+    one = np.float32(1.0)
+
+    def work(index: int) -> None:
+        frame = frames[index]
+        for channel in range(3):
+            plane = frame[..., channel].astype(np.float32)
+            if not same_size:
+                image = Image.fromarray(plane, mode="F")
+                if box is not None:
+                    image = image.crop(box)
+                plane = np.array(image.resize((target_width, target_height), resample=resample))
+            np.multiply(plane, scale, out=plane)
+            np.subtract(plane, one, out=plane)
+            np.clip(plane, -one, one, out=plane)
+            out[channel, index] = plane
+
+    if count > 1:
+        list(_resize_pool().map(work, range(count)))
+    else:
+        work(0)
+    return out
 
 
 def load_lq_video(
@@ -92,21 +389,15 @@ def load_lq_video(
             value = value[:, :, : request.max_frames]
         return value.float(), float(request.fps or 24)
 
-    capture = cv2.VideoCapture(str(Path(request.input_path).expanduser()))
-    if not capture.isOpened():
-        raise ValueError(f"Could not open input video: {request.input_path}")
-    fps = float(request.fps or capture.get(cv2.CAP_PROP_FPS) or 24)
-    frames = []
-    try:
-        while request.max_frames is None or len(frames) < request.max_frames:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-    finally:
-        capture.release()
+    path = Path(request.input_path).expanduser()
+    probe = probe_video(path)
+    fps = float(request.fps or probe.fps or 24)
+    frames = list(iter_rgb_frames(path, probe, request.max_frames, request.input_depth))
     if not frames:
         raise ValueError(f"No frames decoded from: {request.input_path}")
+    if request.input_depth == 16:
+        tensor = _frames_to_tensor(frames, request, stream=stream, pixel_aspect=probe.pixel_aspect)
+        return tensor, fps
     array = np.stack(frames)
     if request.height is not None or request.width is not None:
         if request.height is None or request.width is None:
@@ -116,6 +407,7 @@ def load_lq_video(
             request.height,
             request.width,
             resample=(Image.Resampling.BICUBIC if stream else Image.Resampling.BILINEAR),
+            pixel_aspect=probe.pixel_aspect,
         )
     tensor = torch.from_numpy(np.ascontiguousarray(array)).permute(0, 3, 1, 2).float()
     tensor = tensor.div(127.5).sub(1.0).permute(1, 0, 2, 3).unsqueeze(0)
@@ -138,6 +430,7 @@ def get_lq_video_fps(request: InferenceRequest) -> float:
 def iter_lq_video(
     request: InferenceRequest, *, chunk_frames: int, stream: bool = True,
     first_chunk_frames: int | None = None,
+    as_uint8: bool = False,
 ):
     """Yield bounded ``[1,3,F,H,W]`` CPU windows from a video file.
 
@@ -146,6 +439,9 @@ def iter_lq_video(
     temporal padding remains the runner's responsibility.
     ``first_chunk_frames`` allows the unique first frame plus one full
     look-ahead region to be read before the first decode segment.
+    ``as_uint8`` yields decoded file frames compactly (4x less RAM than
+    float32): uint8, or float16 in [-1, 1] with ``request.input_depth`` 16.
+    Convert them with :func:`lq_to`. Tensor inputs are always yielded as float.
     """
     request.validate()
     if chunk_frames <= 0:
@@ -171,39 +467,120 @@ def iter_lq_video(
             start += window_size
             window_size = chunk_frames
         return
-    capture = cv2.VideoCapture(str(Path(request.input_path).expanduser()))
-    if not capture.isOpened():
-        raise ValueError(f"Could not open input video: {request.input_path}")
+    path = Path(request.input_path).expanduser()
+    probe = probe_video(path)
+    aspect = probe.pixel_aspect
+    frames = iter_rgb_frames(path, probe, request.max_frames, request.input_depth)
     count = 0
     batch = []
     try:
-        while request.max_frames is None or count < request.max_frames:
-            ok, frame = capture.read()
-            if not ok:
-                break
+        for frame in frames:
             count += 1
-            batch.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            batch.append(frame)
             if len(batch) == window_size:
-                value = _frames_to_tensor(batch, request, stream=stream)
+                value = _frames_to_tensor(
+                    batch, request, stream=stream, as_uint8=as_uint8, pixel_aspect=aspect
+                )
                 batch.clear()
                 yield value
                 del value
                 window_size = chunk_frames
         if batch:
-            yield _frames_to_tensor(batch, request, stream=stream)
+            yield _frames_to_tensor(
+                batch, request, stream=stream, as_uint8=as_uint8, pixel_aspect=aspect
+            )
         if not count:
             raise ValueError(f"No frames decoded from: {request.input_path}")
     finally:
-        capture.release()
+        frames.close()
 
 
-def _frames_to_tensor(frames, request, *, stream):
+def _frames_to_tensor(frames, request, *, stream, as_uint8=False, pixel_aspect=1.0):
+    if request.height is not None and request.width is None:
+        raise ValueError("height and width must be provided together")
+    resample = Image.Resampling.BICUBIC if stream else Image.Resampling.BILINEAR
+    if frames[0].dtype != np.uint8:
+        # 16-bit input: float16 in [-1, 1] keeps ~11 significant bits, more
+        # than the BF16 model input. numpy-owned for the same reason as below.
+        planes = high_depth_to_planes(
+            frames, request.height, request.width, resample=resample,
+            pixel_aspect=pixel_aspect, dtype=np.float16 if as_uint8 else np.float32,
+        )
+        return torch.from_numpy(planes).unsqueeze(0)
     array = np.stack(frames)
     if request.height is not None:
-        if request.width is None:
-            raise ValueError("height and width must be provided together")
         array = pil_center_crop_resize(
-            array, request.height, request.width,
-            resample=Image.Resampling.BICUBIC if stream else Image.Resampling.BILINEAR,
+            array, request.height, request.width, resample=resample, pixel_aspect=pixel_aspect,
         )
+    if as_uint8:
+        # Transpose with numpy so the tensor wraps numpy-owned memory: these
+        # windows are produced on the prefetch thread and freed on the main
+        # thread, and torch-allocated CPU blocks freed across threads were
+        # never returned to the OS on Windows (RSS grew every chunk).
+        return torch.from_numpy(np.ascontiguousarray(array.transpose(3, 0, 1, 2))).unsqueeze(0)
     return torch.from_numpy(np.ascontiguousarray(array)).permute(0, 3, 1, 2).float().div_(127.5).sub_(1.0).permute(1, 0, 2, 3).unsqueeze(0)
+
+
+class PrefetchIterator:
+    """Run an iterator in a background thread, ``depth`` items ahead.
+
+    Input decoding and resizing then overlap GPU work. Exceptions are
+    re-raised in the consumer; ``close()`` stops the producer and closes the
+    wrapped generator on its own thread.
+    """
+
+    _DONE = object()
+
+    def __init__(self, iterable, depth: int = 1):
+        self._queue: queue.Queue = queue.Queue(maxsize=max(1, depth))
+        self._stop = threading.Event()
+        self._source = iter(iterable)
+        self._thread = threading.Thread(target=self._produce, name="lq-prefetch", daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _produce(self) -> None:
+        try:
+            for item in self._source:
+                if not self._put((True, item)):
+                    break
+            else:
+                self._put((True, self._DONE))
+        except BaseException as error:  # propagate to the consumer
+            self._put((False, error))
+        finally:
+            close = getattr(self._source, "close", None)
+            if close is not None:
+                close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._stop.is_set():
+            raise StopIteration
+        ok, item = self._queue.get()
+        if not ok:
+            self._stop.set()
+            raise item
+        if item is self._DONE:
+            self._stop.set()
+            raise StopIteration
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join()

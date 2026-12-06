@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -9,6 +10,7 @@ from inference.config import TEMPORAL_DOWNSAMPLE, InferenceConfig
 from inference.loading import ComponentFactories, ModelBundle, ModelPaths, build_model_bundle
 from inference.output import (
     IncrementalVideoWriter,
+    VideoEncoderConfig,
     mux_source_audio,
     save_tensor_video,
 )
@@ -20,9 +22,10 @@ from inference.preprocessing import (
     TemporalVideoStream,
     merge_temporal_output,
 )
+from inference.preprocessing.input import PrefetchIterator
 from inference.postprocessing import WaveletColorCorrector
 from inference.request import InferenceRequest, InferenceResult
-from inference.runners import StreamRunner
+from inference.runners import StreamRunner, TiledStreamRunner
 from inference.randomness import set_inference_seed
 
 
@@ -41,18 +44,23 @@ class FlashVSRInferencePipeline:
             else None
         )
         self.runner = StreamRunner(config, bundle)
+        self.tiled_runner = TiledStreamRunner(config, bundle)
 
     def infer(
         self,
         request: InferenceRequest | None = None,
         *,
         progress: Callable[[str], None] | None = None,
-        video_preset: str = "veryfast",
+        video_encoder: VideoEncoderConfig | None = None,
         **kwargs,
     ) -> InferenceResult:
         request = request or InferenceRequest(**kwargs)
         request.validate()
+        video_encoder = video_encoder or VideoEncoderConfig()
+        video_encoder.validate()
         set_inference_seed(self.config.seed)
+        if self.config.tiling.enabled:
+            return self._infer_tiled(request, progress=progress, video_encoder=video_encoder)
         input_stream = None
         expansion = None
         lq_video = None
@@ -104,7 +112,7 @@ class FlashVSRInferencePipeline:
         writer = None
         if incremental:
             writer = IncrementalVideoWriter(
-                encoded_path, fps, preset=video_preset
+                encoded_path, fps, encoder=video_encoder
             )
         try:
             output = self.runner.run(
@@ -114,7 +122,7 @@ class FlashVSRInferencePipeline:
             )
         except Exception:
             if writer is not None:
-                writer.close()
+                writer.close(raise_errors=False)
             if temporary_video is not None:
                 temporary_video.unlink(missing_ok=True)
             raise
@@ -156,7 +164,7 @@ class FlashVSRInferencePipeline:
                 video[0].permute(1, 0, 2, 3),
                 encoded_path,
                 fps,
-                preset=video_preset,
+                encoder=video_encoder,
             )
             if progress is not None:
                 progress("Video saved")
@@ -226,6 +234,110 @@ class FlashVSRInferencePipeline:
         }
         result_frames = video.shape[2] if video is not None else int(artifact.get("frames", 0) if artifact else 0)
         return InferenceResult(video, output_path or (str(request.output_path) if artifact else None), result_frames, fps, metadata)
+
+
+    def _infer_tiled(
+        self,
+        request: InferenceRequest,
+        *,
+        progress: Callable[[str], None] | None,
+        video_encoder: VideoEncoderConfig,
+    ) -> InferenceResult:
+        """Tiled path: full-res LQ is streamed, tiles merged in memory."""
+        if request.height is None or request.width is None:
+            raise ValueError("tiled inference requires an explicit output height and width")
+        fps = get_lq_video_fps(request)
+        compression = self.config.temporal_compression
+        chunk_frames = self.config.streaming.chunk_latents * compression
+        input_stream = TemporalVideoStream(
+            # uint8 frames (4x less RAM than float32), decoded and resized on
+            # a background thread one chunk ahead of inference.
+            PrefetchIterator(
+                iter_lq_video(
+                    request, chunk_frames=chunk_frames,
+                    first_chunk_frames=chunk_frames + 1, as_uint8=True,
+                ),
+                depth=1,
+            ),
+            compression,
+            TEMPORAL_DOWNSAMPLE,
+        )
+        destination = Path(request.output_path) if request.output_path is not None else None
+        audio_source = (
+            Path(request.input_path)
+            if destination is not None and request.input_path is not None
+            else None
+        )
+        encoded_path = destination
+        if destination is not None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if audio_source is not None:
+                fd, temporary_name = tempfile.mkstemp(
+                    prefix=f".{destination.stem}.",
+                    suffix=destination.suffix or ".mp4",
+                    dir=str(destination.parent),
+                )
+                os.close(fd)
+                encoded_path = Path(temporary_name)
+                encoded_path.unlink()
+        writer = (
+            IncrementalVideoWriter(encoded_path, fps, encoder=video_encoder)
+            if encoded_path is not None else None
+        )
+        try:
+            output = self.tiled_runner.run(
+                input_stream, request.context, progress=progress,
+                segment_writer=writer,
+            )
+        except Exception:
+            if writer is not None:
+                writer.close(raise_errors=False)
+            if encoded_path is not None and encoded_path != destination:
+                encoded_path.unlink(missing_ok=True)
+            raise
+        finally:
+            input_stream.close()
+        artifact = None
+        timings = dict(output.metadata.get("timings", {}))
+        if writer is not None:
+            finalize_started = time.perf_counter()
+            writer.close()
+            artifact = writer.verify()
+            timings["encode_finalize"] = time.perf_counter() - finalize_started
+            if progress is not None:
+                progress("Video saved")
+        output_path = None
+        if destination is not None:
+            if audio_source is not None:
+                mux_started = time.perf_counter()
+                mux_source_audio(encoded_path, audio_source, destination)
+                encoded_path.unlink(missing_ok=True)
+                timings["mux"] = time.perf_counter() - mux_started
+                artifact["path"] = str(destination)
+            output_path = str(destination)
+        video = output.video
+        frames = video.shape[2] if video is not None else int(artifact["frames"])
+        color_config = self.config.color_correction
+        metadata = {
+            **output.metadata,
+            "timings": timings,
+            "stream": True,
+            "tiled": True,
+            "decoder": self.config.decoder.kind,
+            "attn_kernel": self.config.attn_kernel,
+            "is_hybrid_sliding": self.config.is_hybrid_sliding,
+            "source_fps": fps,
+            "temporal_compression": self.config.temporal_compression,
+            "temporal_merge": self.config.temporal_merge,
+            "color_correction": {
+                "enabled": color_config.enabled,
+                "method": "wavelet",
+                "levels": color_config.levels,
+                "applied": "after_tile_merge",
+            },
+            "artifact": artifact,
+        }
+        return InferenceResult(video, output_path, frames, fps, metadata)
 
 
 def build_inference_pipeline(

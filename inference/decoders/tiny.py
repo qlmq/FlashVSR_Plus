@@ -4,6 +4,8 @@ from typing import Any
 
 import torch
 
+from inference.preprocessing.input import lq_to
+
 from .base import DecodeResult
 
 
@@ -97,6 +99,7 @@ class TinyDecoder:
         dtype: torch.dtype,
         use_parallel: bool,
         first: bool = True,
+        output_device: torch.device | str = "cpu",
     ) -> torch.Tensor:
         # Decode in bounded temporal segments. The decoder still uses its
         # internal four-latent temporal microsteps for correct memory updates.
@@ -113,8 +116,9 @@ class TinyDecoder:
             else:
                 frame_start = 4 * latent_start - (3 if first else 0)
                 frame_count = 4 * (latent_stop - latent_start)
-            current_lq = lq_video[:, :, frame_start : frame_start + frame_count].to(
-                device=device, dtype=dtype
+            current_lq = lq_to(
+                lq_video[:, :, frame_start : frame_start + frame_count],
+                device=device, dtype=dtype,
             )
             current = self.module.decode_video(
                 current_latents.transpose(1, 2),
@@ -122,15 +126,25 @@ class TinyDecoder:
                 show_progress_bar=False,
                 cond=current_lq,
             ).transpose(1, 2)
-            outputs.append(current.detach().to("cpu"))
+            outputs.append(current.detach().to(output_device))
             del current_latents, current_lq, current
         value = torch.cat(outputs, dim=2)
         outputs.clear()
         return value
 
     @torch.inference_mode()
-    def decode_stream_segment(self, latents, lq_video, *, first: bool = False):
-        """Decode one contiguous segment while retaining TinyDecoder memory."""
+    def decode_stream_segment(
+        self, latents, lq_video, *, first: bool = False, keep_on_device: bool = False,
+        memory_stash=None,
+    ):
+        """Decode one contiguous segment while retaining TinyDecoder memory.
+
+        ``keep_on_device`` returns the decoded video on the decoder's device
+        instead of copying it to the CPU. ``memory_stash(index, tensor)``, if
+        given, parks each temporal-memory tensor in a caller-owned reusable
+        (page-locked) host buffer with a stream-ordered asynchronous copy,
+        instead of a fresh pageable copy.
+        """
         if first:
             self.reset()
             self.last_auto_fallbacks = 0
@@ -144,14 +158,19 @@ class TinyDecoder:
         else:
             candidates = [("serial", False)]
         # Snapshot the incoming history so an OOM retry cannot lose preceding
-        # segments or reuse partially updated temporal memory.
-        saved = [None if x is None else x.detach().cpu().clone() for x in self.module.mem]
+        # segments or reuse partially updated temporal memory. With a single
+        # candidate there is no retry, and the host copies are only read.
+        if len(candidates) > 1:
+            saved = [None if x is None else x.detach().cpu().clone() for x in self.module.mem]
+        else:
+            saved = list(self.module.mem)
         for name, use_parallel in candidates:
             self.module.mem = [None if x is None else x.to(device) for x in saved]
             try:
                 value = self._decode_chunks(
                     latents, lq_video, device=device, dtype=dtype,
                     use_parallel=use_parallel, first=first,
+                    output_device=device if keep_on_device else "cpu",
                 )
             except torch.cuda.OutOfMemoryError:
                 self.module.mem = saved
@@ -163,8 +182,21 @@ class TinyDecoder:
                 continue
             self.last_execution_mode = name
             # No decoder activations remain on GPU while DiT resumes.
-            self.module.mem = [None if x is None else x.detach().cpu().clone()
-                               for x in self.module.mem]
+            # A device->host copy already owns new storage; clone only CPU
+            # tensors so the snapshot never aliases the live memory.
+            if memory_stash is not None:
+                # The previous contents of each stash buffer were consumed by
+                # the synchronous host->device copies above.
+                self.module.mem = [
+                    x if not isinstance(x, torch.Tensor) else memory_stash(index, x.detach())
+                    for index, x in enumerate(self.module.mem)
+                ]
+            else:
+                self.module.mem = [
+                    None if x is None
+                    else (x.detach().clone() if x.device.type == "cpu" else x.detach().to("cpu"))
+                    for x in self.module.mem
+                ]
             return DecodeResult(value.mul_(2).sub_(1), None)
         raise RuntimeError("Tiny Decoder produced no output")
 

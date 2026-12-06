@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .config import AttentionConfig
-from .embeddings import apply_rope_3d
+from .embeddings import apply_rope_3d, apply_rope_3d_windows
 from .attention_backends import (
     build_sparse_layout,
     build_temporal_local_sparse_layout,
@@ -16,6 +16,7 @@ from .attention_backends import (
 )
 from .attention_backends.sparse import partition_heads, reverse_heads
 from .attention_backends.sparse import build_stream_sparse_layout
+from .attention_backends.sol import stream_sol_attention
 
 try:
     from flashvsr_attn import stream_block_sparse_attention
@@ -133,6 +134,29 @@ class DenseSelfAttention(nn.Module):
         return self.o(output), next_cache
 
 
+def _cat_cache(cache: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
+    """Concatenate a (possibly host-resident) cache with current blocks on dim 2.
+
+    Equivalent to ``torch.cat([cache.to(current), current], dim=2)`` but copies
+    the cache straight into the result, avoiding a separate GPU staging copy.
+    The copy is synchronous, as before, so a reused host buffer may be
+    overwritten as soon as this returns.
+    """
+    shape = list(current.shape)
+    cached = cache.shape[2]
+    shape[2] += cached
+    output = current.new_empty(shape)
+    # output[:, :, :cached] is strided across (batch, head); a host->device
+    # copy into a strided target would be staged through a temporary GPU
+    # tensor. Copy each (batch, head) slab, which is contiguous on both sides.
+    leading = output.view(-1, *shape[2:])
+    source = cache.reshape(-1, *cache.shape[2:])
+    for index in range(leading.shape[0]):
+        leading[index, :cached].copy_(source[index])
+    output[:, :, cached:].copy_(current)
+    return output
+
+
 class BlockSparseSelfAttention(DenseSelfAttention):
     """Wan-style 3D-window draft mask with selectable sparse kernel."""
 
@@ -197,28 +221,30 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             raise ValueError(
                 f"stream token shape {runtime.token_shape} must be divisible by {window}"
             )
-        q = apply_rope_3d(
+        # RoPE writes Q/K straight into the window-partitioned layout (one
+        # pass instead of rotate + permute copy; bit-identical).
+        q_windows = apply_rope_3d_windows(
             self._heads(self.norm_q(self.q(x))),
             runtime.token_shape,
+            window,
             temporal_offset=runtime.temporal_offset,
         )
-        k = apply_rope_3d(
+        k_windows = apply_rope_3d_windows(
             self._heads(self.norm_k(self.k(x))),
             runtime.token_shape,
+            window,
             temporal_offset=runtime.temporal_offset,
         )
         v = self._heads(self.v(x))
-        q_windows, padded_shape, grid_shape = partition_heads(q, runtime.token_shape, window)
-        k_windows, _, _ = partition_heads(k, runtime.token_shape, window)
-        v_windows, _, _ = partition_heads(v, runtime.token_shape, window)
+        v_windows, padded_shape, grid_shape = partition_heads(v, runtime.token_shape, window)
         if runtime.stream_release_workspaces:
-            # Window partition has its own storage. The unpartitioned Q/K/V
-            # are no longer consumed by this inference-only path.
-            del q, k, v
+            # Window partition has its own storage; the unpartitioned V is
+            # no longer consumed by this inference-only path.
+            del v
         if use_cache and runtime.stream_cache is not None:
             cache_k, cache_v = runtime.stream_cache
-            k_windows = torch.cat([cache_k.to(k_windows), k_windows], dim=2)
-            v_windows = torch.cat([cache_v.to(v_windows), v_windows], dim=2)
+            k_windows = _cat_cache(cache_k, k_windows)
+            v_windows = _cat_cache(cache_v, v_windows)
         spatial = grid_shape[1] * grid_shape[2]
         ratio = self.config.sparse.topk_ratio or 2.0
         topk = runtime.stream_topk
@@ -245,7 +271,10 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         # ``block_sparse`` uses the BSA extension through run_attention(),
         # while ``triton_block_sparse`` uses the dedicated Triton kernel.
         use_triton_stream = self.config.kernel == "triton_block_sparse"
-        if use_triton_stream:
+        if self.config.kernel == "sol_attn":
+            # Experimental: comfy-kitchen Sol-Attn routes key blocks itself.
+            output = stream_sol_attention(q_windows, k_windows, v_windows, layout.block_mask)
+        elif use_triton_stream:
             if stream_block_sparse_attention is None:
                 raise ImportError(
                     "kernel='triton_block_sparse' requires the optional "

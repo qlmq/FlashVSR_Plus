@@ -5,8 +5,10 @@ from .config import (
     HYBRID_B25_REPLACEMENT_LAYERS,
     InferenceConfig,
     StreamConfig,
+    TilingConfig,
 )
 from .loading import ComponentFactories, ModelBundle, ModelPaths
+from .output import VideoEncoderConfig
 from .pipeline import FlashVSRInferencePipeline, build_inference_pipeline
 from .hardware import HardwareCapabilities, detect_hardware, select_kernels
 from .presets import (
@@ -24,6 +26,6 @@ __all__ = [
     "HYBRID_B25_ORIGINAL_LAYERS", "HYBRID_B25_REPLACEMENT_LAYERS",
     "INFERENCE_MODES",
     "InferenceConfig", "InferenceRequest", "InferenceResult", "ModelBundle",
-    "ModelPaths", "StreamConfig", "build_inference_pipeline", "checkpoint_dir",
-    "model_paths_for_mode", "stream_config_for_mode",
+    "ModelPaths", "StreamConfig", "TilingConfig", "build_inference_pipeline", "checkpoint_dir",
+    "model_paths_for_mode", "stream_config_for_mode", "VideoEncoderConfig",
 ]

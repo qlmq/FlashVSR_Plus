@@ -94,6 +94,74 @@ class ColorCorrectionConfig:
 
 
 @dataclass
+class TilingConfig:
+    """Spatial tiling for outputs that do not fit in VRAM (e.g. 4K on 16 GB).
+
+    The full-resolution LQ frame is split into overlapping tiles. All tiles
+    advance through the stream in lockstep, chunk by chunk, each with its own
+    KV / LQ-projection / decoder state, which is parked in host memory while
+    other tiles run. Decoded tiles are feather-blended in memory (no
+    intermediate files) and color correction runs on the merged frame.
+    """
+
+    enabled: bool = False
+    # Process the whole frame as one tile (padded to a multiple of 128 and
+    # cropped back). tile_height / tile_width / min_overlap are ignored.
+    full_frame: bool = False
+    tile_height: int = 1152
+    tile_width: int = 2048
+    # Minimum overlap between neighbouring tiles in output pixels.
+    min_overlap: int = 32
+    # Frames moved to the GPU at once for post-merge color correction.
+    color_batch_frames: int = 4
+    # Use page-locked host buffers for parked tile caches (faster swaps).
+    pin_memory: bool = True
+    # Copy the next DiT layer's host KV cache to the GPU on a side stream while
+    # the current layer computes (needs pin_memory; numerically identical).
+    kv_prefetch: bool = False
+    # Keep the KV cache of the first N DiT layers on the GPU for every tile
+    # instead of offloading it to host memory (costs VRAM per tile, saves RAM
+    # and the synchronous H2D copy of those layers; numerically identical).
+    kv_resident_layers: int = 0
+    # The TinyDecoder needs several GB per full-resolution activation, so a
+    # DiT tile larger than this is decoded in overlapping sub-tiles, each with
+    # its own temporal memory, and feather-blended. The decoder is purely
+    # convolutional (local receptive field), so with enough overlap the seams
+    # are invisible. 0 disables decoder sub-tiling.
+    decoder_tile_height: int = 1152
+    decoder_tile_width: int = 2048
+    decoder_min_overlap: int = 128
+
+    def validate(self) -> None:
+        for name in ("tile_height", "tile_width"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0 or value % INPUT_MULTIPLE:
+                raise ValueError(f"tiling.{name} must be a positive multiple of {INPUT_MULTIPLE}")
+        if type(self.min_overlap) is not int or self.min_overlap < 0 or self.min_overlap % 8:
+            raise ValueError("tiling.min_overlap must be a non-negative multiple of 8")
+        if self.min_overlap * 2 >= min(self.tile_height, self.tile_width):
+            raise ValueError("tiling.min_overlap must be smaller than half the tile size")
+        if self.color_batch_frames <= 0:
+            raise ValueError("tiling.color_batch_frames must be positive")
+        if type(self.kv_resident_layers) is not int or self.kv_resident_layers < 0:
+            raise ValueError("tiling.kv_resident_layers must be a non-negative integer")
+        for name in ("decoder_tile_height", "decoder_tile_width"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0 or value % INPUT_MULTIPLE:
+                raise ValueError(
+                    f"tiling.{name} must be 0 or a positive multiple of {INPUT_MULTIPLE}"
+                )
+        if (self.decoder_tile_height == 0) != (self.decoder_tile_width == 0):
+            raise ValueError("decoder_tile_height and decoder_tile_width must both be 0 or both set")
+        if self.decoder_tile_height:
+            overlap = self.decoder_min_overlap
+            if type(overlap) is not int or overlap < 0 or overlap % 8:
+                raise ValueError("tiling.decoder_min_overlap must be a non-negative multiple of 8")
+            if overlap * 2 >= min(self.decoder_tile_height, self.decoder_tile_width):
+                raise ValueError("tiling.decoder_min_overlap must be smaller than half the decoder tile")
+
+
+@dataclass
 class InferenceConfig:
     is_causal: bool = True
     is_sparse: bool = False
@@ -118,6 +186,7 @@ class InferenceConfig:
         default_factory=ColorCorrectionConfig
     )
     streaming: StreamConfig = field(default_factory=StreamConfig)
+    tiling: TilingConfig | dict[str, object] = field(default_factory=TilingConfig)
     num_inference_steps: int = 1
     sigma_shift: float = 5.0
     seed: int = DEFAULT_INFERENCE_SEED
@@ -160,6 +229,13 @@ class InferenceConfig:
         if isinstance(self.color_correction, dict):
             self.color_correction = ColorCorrectionConfig(**self.color_correction)
         self.color_correction.validate()
+        if isinstance(self.tiling, dict):
+            self.tiling = TilingConfig(**self.tiling)
+        self.tiling.validate()
+        if self.tiling.full_frame:
+            self.tiling.enabled = True
+        if self.tiling.enabled and self.decoder.kind != "tiny":
+            raise ValueError("tiled inference requires the tiny decoder")
         self.streaming.validate()
         self.replacement_layers = tuple(int(layer) for layer in self.replacement_layers)
         if any(layer < 0 for layer in self.replacement_layers):

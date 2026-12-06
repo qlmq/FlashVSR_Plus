@@ -1,30 +1,54 @@
 from __future__ import annotations
 
 import argparse
+import time
+from datetime import datetime
 from pathlib import Path
 
 import torch
 
 from inference import (
     InferenceRequest,
+    TilingConfig,
     build_inference_pipeline,
 )
-from inference.console import print_banner, print_stage
+from inference.console import Console, format_bytes, format_clock
+from inference.timing import ChunkProgress
+from inference.output import add_video_encoder_args, video_encoder_from_args
 from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_config_for_mode
 
 
-def parse_args() -> argparse.Namespace:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a FlashVSR+ stream inference checkpoint"
     )
     parser.add_argument("--input", required=True)
-    parser.add_argument("--output", required=True)
-    parser.add_argument("--height", type=int, required=True)
-    parser.add_argument("--width", type=int, required=True)
+    parser.add_argument(
+        "--output", default=None,
+        help="output file path; overrides --output-dir / --output-name",
+    )
+    parser.add_argument(
+        "--output-dir", default=None,
+        help="output folder (default: the input file's folder)",
+    )
+    parser.add_argument(
+        "--output-name", default=None,
+        help="output file name; .mp4 is added when it has no extension "
+             "(default: <input name>-flashvsrp.mp4)",
+    )
+    parser.add_argument(
+        "--height", type=int, default=None,
+        help="output height; when omitted it follows the input's display aspect ratio "
+             "(rounded to a multiple of 8 with --tile / --full-frame, else 128)",
+    )
+    parser.add_argument(
+        "--width", type=int, default=None,
+        help="output width; when omitted it follows the input's display aspect ratio",
+    )
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--decode-every", default="auto",
-                        help="auto loads the full input; a positive multiple of 4 enables incremental reading and decoding")
+                        help="auto loads the full input; a positive multiple of 4 enables incremental reading and decoding (ignored with --tile / --full-frame)")
     parser.add_argument(
         "--hardware-profile",
         choices=["auto", "generic"],
@@ -33,9 +57,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--attn-kernel",
-        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse"],
+        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn"],
         default="auto",
-        help="override the causal/sparse stream attention backend",
+        help="override the causal/sparse stream attention backend "
+        "(sol_attn: experimental comfy-kitchen Sol-Attn, approximates the learned mask)",
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
@@ -120,27 +145,275 @@ def parse_args() -> argparse.Namespace:
         help="Gaussian sigma used by --temporal-merge gaussian",
     )
     parser.add_argument(
-        "--video-preset",
-        choices=[
-            "ultrafast",
-            "superfast",
-            "veryfast",
-            "faster",
-            "fast",
-            "medium",
-            "slow",
-        ],
-        default="veryfast",
-        help="x264 encoding preset for output video speed/size tradeoff",
+        "--tile",
+        action="store_true",
+        help="split each frame into overlapping spatial tiles (for 4K output on 16 GB GPUs); "
+             "tiles are blended in memory and --cf color correction runs on the merged frame",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--full-frame",
+        action="store_true",
+        help="process the whole frame without tiling (4K on 16 GB GPUs): every layer's KV "
+             "cache is kept in host RAM between chunks; the frame is padded to a multiple "
+             "of 128 internally and cropped back",
+    )
+    parser.add_argument(
+        "--ffn-chunk-tokens",
+        type=int,
+        default=32768,
+        help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables "
+             "(default: 32768, numerically identical)",
+    )
+    parser.add_argument("--tile-height", type=int, default=1152,
+                        help="tile height in output pixels, multiple of 128 (default: 1152)")
+    parser.add_argument("--tile-width", type=int, default=2048,
+                        help="tile width in output pixels, multiple of 128 (default: 2048)")
+    parser.add_argument("--tile-overlap", type=int, default=32,
+                        help="minimum overlap between tiles in pixels, multiple of 8 (default: 32)")
+    parser.add_argument("--decoder-tile-height", type=int, default=1152,
+                        help="decode regions taller/wider than this in overlapping sub-tiles to "
+                             "bound decoder VRAM; multiple of 128, 0 disables (default: 1152)")
+    parser.add_argument("--decoder-tile-width", type=int, default=2048,
+                        help="decoder sub-tile width, multiple of 128, 0 disables (default: 2048)")
+    parser.add_argument("--decoder-tile-overlap", type=int, default=128,
+                        help="minimum decoder sub-tile overlap in pixels, multiple of 8 (default: 128)")
+    parser.add_argument("--tile-color-batch", type=int, default=4,
+                        help="frames per GPU batch for post-merge color correction (default: 4)")
+    parser.add_argument(
+        "--tile-pin-memory",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="park inactive tile caches in page-locked host memory (default: true)",
+    )
+    parser.add_argument(
+        "--kv-resident-layers",
+        type=int,
+        default=0,
+        metavar="N",
+        help="with --tile / --full-frame, keep the KV cache of the first N DiT layers "
+             "(of 30) on the GPU for every tile instead of host memory: less RAM and "
+             "fewer transfers for more VRAM (default: 0, numerically identical)",
+    )
+    parser.add_argument(
+        "--kv-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="with --tile / --full-frame, copy the next layer's KV cache to the GPU while "
+             "the current layer computes; needs ~1 GiB extra VRAM: ~3%% faster with "
+             "768x3840 tiles and --int8, slower when VRAM is tight "
+             "(default: false, numerically identical)",
+    )
+    parser.add_argument(
+        "--input-depth",
+        choices=("auto", "8", "16"),
+        default="auto",
+        help="precision of the decoded input: 8 = 8-bit RGB (original behavior); 16 = "
+             "16-bit RGB resized in float, keeping the gradations of 10/12-bit sources "
+             "(about 7%% slower); auto = 16 for sources above 8 bits, else 8 (default: auto)",
+    )
+    parser.add_argument(
+        "--fast-norm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the DiT RMSNorm as a fused Triton kernel (about 6%% faster; rare 1-ulp "
+             "BF16 differences, so not bit-identical; --no-fast-norm for the exact "
+             "original numerics) (default: true)",
+    )
+    parser.add_argument(
+        "--fp8",
+        action="store_true",
+        help="run the DiT's large Linear layers as FP8 (e4m3) GEMMs (Ada or newer): "
+             "about 1.2 GiB less VRAM and ~7%% faster (with comfy-kitchen), with visible "
+             "quality loss (PSNR about 46 dB); experimental (default: false)",
+    )
+    parser.add_argument(
+        "--int8",
+        action="store_true",
+        help="run the DiT's large Linear layers as comfy-kitchen INT8 GEMMs "
+             "(needs comfy-kitchen; ConvRot, per-channel weights); experimental "
+             "(default: false)",
+    )
+    parser.add_argument(
+        "--progress-json",
+        action="store_true",
+        help="also print machine-readable progress lines ('@@progress {json}') for "
+             "front ends such as the GUI (default: false)",
+    )
+    add_video_encoder_args(parser)
+    return parser
+
+
+def parse_args() -> argparse.Namespace:
+    return build_parser().parse_args()
+
+
+PROGRESS_PREFIX = "@@progress "
+
+
+def _emit(enabled: bool, event: str, **fields) -> None:
+    """Print one machine-readable progress line (see --progress-json)."""
+    if enabled:
+        import json
+
+        print(PROGRESS_PREFIX + json.dumps({"event": event, **fields}, ensure_ascii=False),
+              flush=True)
+
+
+def _peak_process_ram_gib() -> float | None:
+    """Peak resident memory of this process, if the platform exposes it."""
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        info = psutil.Process().memory_info()
+        peak = getattr(info, "peak_wset", None)  # Windows
+        if peak:
+            return peak / 1024**3
+    try:
+        import resource
+    except ImportError:
+        return None
+    import sys
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # ru_maxrss is bytes on macOS and KiB on Linux.
+    return peak / 1024**3 if sys.platform == "darwin" else peak / 1024**2
+
+
+def _report_input(console: Console, path: str, input_depth: str):
+    """Show the input and how it will be decoded, warn about interlaced
+    sources, and return (decode depth 8 or 16, probe or None)."""
+    from inference.preprocessing.input import probe_video
+
+    console.row("Input", console.bold(str(Path(path).expanduser())))
+    try:
+        probe = probe_video(Path(path).expanduser())
+    except ValueError as error:
+        console.warn(f"could not probe input ({error})")
+        return (16 if input_depth == "16" else 8), None
+    if input_depth == "auto":
+        depth = 16 if probe.bit_depth > 8 else 8
+    else:
+        depth = int(input_depth)
+    matrix = probe.color_matrix.upper().replace("BT", "BT.")
+    source = "" if probe.matrix_tagged else " (assumed)"
+    parts = [f"{probe.width}×{probe.height}"]
+    if probe.fps:
+        parts.append(f"{probe.fps:g} fps")
+    frames = _input_frame_count(path, probe)
+    if frames is not None:
+        parts.append(f"{frames[0]} frames" if frames[1] else f"≈{frames[0]} frames")
+    parts.append(f"{matrix} {probe.color_range}{source}")
+    if abs(probe.pixel_aspect - 1.0) > 1e-3:
+        parts.append(f"SAR {probe.pixel_aspect:.4g}")
+    decode = console.paint(f"→ {depth}-bit RGB", "36")
+    console.cont(f"{' · '.join(parts)} · {probe.pixel_format or '?'} {decode}")
+    if probe.field_order is not None:
+        console.warn(
+            f"flagged as interlaced ({probe.field_order}); combing would be enlarged. "
+            "Deinterlace / IVTC beforehand if the content is really interlaced."
+        )
+    if probe.bit_depth > 8 and depth == 8:
+        console.note(
+            f"the source is {probe.bit_depth}-bit but is decoded as 8-bit; "
+            "--input-depth 16 keeps its gradations"
+        )
+    return depth, probe
+
+
+def _input_frame_count(path: str, probe) -> tuple[int, bool] | None:
+    """(frame count, exact?) of the input: counted when possible, else
+    estimated from duration x fps. Cached so the progress bar reuses it."""
+    from inference.preprocessing.input import count_video_frames
+
+    key = str(Path(path).expanduser())
+    if key not in _FRAME_COUNTS:
+        count, _ = count_video_frames(key)
+        if count is not None:
+            _FRAME_COUNTS[key] = (count, True)
+        elif probe is not None and probe.estimated_frames:
+            _FRAME_COUNTS[key] = (probe.estimated_frames, False)
+        else:
+            _FRAME_COUNTS[key] = None
+    return _FRAME_COUNTS[key]
+
+
+_FRAME_COUNTS: dict[str, tuple[int, bool] | None] = {}
+
+
+def _encoder_summary(encoder) -> str:
+    quality = "cq" if encoder.codec == "hevc_nvenc" else "crf"
+    parts = [encoder.codec, encoder.resolved_preset]
+    if encoder.resolved_tune not in ("none", ""):
+        parts.append(encoder.resolved_tune)
+    parts.append(f"{quality} {encoder.resolved_quality:g}")
+    parts.append(encoder.resolved_pixel_format)
+    return " · ".join(parts)
+
+
+def _total_ram_gib() -> float | None:
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return psutil.virtual_memory().total / 1024**3
+
+
+OUTPUT_SUFFIX = "-flashvsrp"
+
+
+def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
+    """Return (height, width); a missing side follows the input's display
+    aspect ratio (SAR applied), rounded to the size multiple of the mode."""
+    from inference.config import INPUT_MULTIPLE
+    from inference.preprocessing.input import probe_video
+    from inference.tiling import TILE_ALIGN
+
+    if args.height is None and args.width is None:
+        raise SystemExit("Specify --width and/or --height")
+    if args.height is not None and args.width is not None:
+        return args.height, args.width
+    probe = probe_video(Path(args.input).expanduser())
+    aspect = probe.width * probe.pixel_aspect / probe.height  # display width / height
+    multiple = TILE_ALIGN if (args.tile or args.full_frame) else INPUT_MULTIPLE
+
+    def snap(value: float) -> int:
+        return max(multiple, int(round(value / multiple)) * multiple)
+
+    if args.width is None:
+        return args.height, snap(args.height * aspect)
+    return snap(args.width / aspect), args.width
+
+
+def resolve_output_path(args: argparse.Namespace) -> Path:
+    """--output wins; otherwise --output-dir / --output-name with defaults
+    next to the input as ``<input stem>-flashvsrp.mp4``."""
+    source = Path(args.input).expanduser().resolve()
+    if args.output:
+        output = Path(args.output).expanduser().resolve()
+    else:
+        folder = Path(args.output_dir).expanduser() if args.output_dir else source.parent
+        name = args.output_name or f"{source.stem}{OUTPUT_SUFFIX}.mp4"
+        if not Path(name).suffix:
+            name += ".mp4"
+        output = (folder / name).resolve()
+    if output == source:
+        raise SystemExit(f"Output would overwrite the input file: {output}")
+    return output
 
 
 def main() -> None:
+    from inference.project_env import load_project_env
+
+    load_project_env()  # .env (TEMP etc.) before anything creates temp files
+    started_at = datetime.now()
+    started = time.perf_counter()
     args = parse_args()
     root = Path(__file__).resolve().parents[1]
-    output = Path(args.output).expanduser().resolve()
+    output = resolve_output_path(args)
     output.parent.mkdir(parents=True, exist_ok=True)
+    given = (args.height, args.width)
+    args.height, args.width = resolve_output_size(args)
 
     tiny_decoder_mode = (
         "serial" if args.serial_tiny_decoder else args.tiny_decoder_mode
@@ -162,8 +435,37 @@ def main() -> None:
         color_correction=args.color_correction,
         color_correction_levels=args.color_correction_levels,
         color_correction_chunk_size=args.color_correction_chunk_size,
+        ffn_chunk_tokens=args.ffn_chunk_tokens,
+        tiling=TilingConfig(
+            enabled=args.tile or args.full_frame,
+            full_frame=args.full_frame,
+            tile_height=args.tile_height,
+            tile_width=args.tile_width,
+            min_overlap=args.tile_overlap,
+            color_batch_frames=args.tile_color_batch,
+            pin_memory=args.tile_pin_memory,
+            kv_prefetch=args.kv_prefetch,
+            kv_resident_layers=args.kv_resident_layers,
+            decoder_tile_height=args.decoder_tile_height,
+            decoder_tile_width=args.decoder_tile_width,
+            decoder_min_overlap=args.decoder_tile_overlap,
+        ),
     )
     paths = model_paths_for_mode(root, args.mode, args.ckpt_dir)
+    warnings = []
+    if (args.tile or args.full_frame) and (
+        args.cache_offload_mode != "auto" or args.offload_original_cache
+    ):
+        warnings.append(
+            "--cache-offload-mode / --offload-original-cache are ignored with "
+            "--tile / --full-frame (every layer's KV cache is kept in host RAM)"
+        )
+    if (args.tile or args.full_frame) and str(args.decode_every) != "auto":
+        warnings.append(
+            "--decode-every is ignored with --tile / --full-frame (input is always "
+            "read in segments and decoded every 4-latent stream chunk)"
+        )
+    video_encoder = video_encoder_from_args(args)
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available; run this command with host GPU access")
@@ -171,36 +473,153 @@ def main() -> None:
     torch.cuda.set_device(device)
     torch.cuda.reset_peak_memory_stats(device)
 
-    print_banner()
-    print_stage("Loading model weights...")
+    console = Console()
+    console.header(started_at)
+
+    # Setup ------------------------------------------------------------------
+    console.section("Setup")
+    console.live(f"  {console.dim('Model'.ljust(10))} {console.dim('loading weights…')}")
+    load_started = time.perf_counter()
     pipeline = build_inference_pipeline(config, paths)
+    kernels = []
+    if args.fast_norm:
+        from models.fast_paths import enable_fast_rmsnorm
+
+        enable_fast_rmsnorm()
+        kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
+    else:
+        kernels.append("RMSNorm standard")
+    if args.fp8 and args.int8:
+        raise SystemExit("--fp8 and --int8 cannot be combined")
+    if args.int8:
+        from models.fast_paths import convert_dit_linears_to_int8
+
+        converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
+        kernels.append(console.paint(f"INT8 {converted} DiT Linear layers (experimental)", "33"))
+    if args.fp8:
+        from models.fast_paths import convert_dit_linears_to_fp8
+
+        converted = convert_dit_linears_to_fp8(pipeline.bundle.denoiser)
+        kernels.append(console.paint(f"FP8 {converted} DiT Linear layers (experimental)", "33"))
     torch.cuda.synchronize(device)
-    print_stage("Model loading complete", done=True)
-    print_stage(
-        "Attention mode: TURBO / HYBRID-B25"
-        if config.is_hybrid_sliding
-        else "Attention mode: BASE"
+    console.live(None)
+    console.row(
+        "Model",
+        f"{console.paint(args.mode, '1;37')} · {config.attn_kernel} · {config.dtype} · "
+        f"{config.device} · decoder {config.decoder.kind}",
+        f"{console.ok()} {console.dim(f'{time.perf_counter() - load_started:.1f}s')}",
     )
-    print_stage(
-        f"Configuration: {args.mode} · {config.attn_kernel} · "
-        f"{config.dtype} · {config.device} · decoder={config.decoder.kind}"
+    console.row(
+        "Attention",
+        "TURBO / HYBRID-B25" if config.is_hybrid_sliding else "BASE",
     )
+    console.row("Kernels", " · ".join(kernels))
     torch.cuda.reset_peak_memory_stats(device)
-    print_stage("Running inference...")
-    result = pipeline.infer(
-        InferenceRequest(
-            input_path=args.input,
-            output_path=output,
-            height=args.height,
-            width=args.width,
-            max_frames=args.max_frames,
-        ),
-        progress=lambda message: print_stage(message, done=True),
-        video_preset=args.video_preset,
+
+    # Job --------------------------------------------------------------------
+    console.section("Job")
+    input_depth, probe = _report_input(console, args.input, args.input_depth)
+    console.row("Output", console.bold(str(output)))
+    size = console.bold(f"{args.width}×{args.height}")
+    if None in given:
+        derived = "height" if given[0] is None else "width"
+        size += " " + console.dim(f"({derived} from aspect)")
+    console.cont(f"{size} · {_encoder_summary(video_encoder)}")
+    for warning in warnings:
+        console.warn(warning)
+
+    # Inference --------------------------------------------------------------
+    console.section("Inference")
+    counted = _input_frame_count(args.input, probe)
+    total_frames = counted[0] if counted else None
+    if args.max_frames:
+        total_frames = min(total_frames or args.max_frames, args.max_frames)
+    bar = console.progress(total_frames)
+    emit = args.progress_json
+    _emit(emit, "start", input=str(Path(args.input).expanduser()), output=str(output),
+          width=args.width, height=args.height, total_frames=total_frames)
+
+    def on_progress(event) -> None:
+        if isinstance(event, ChunkProgress):
+            bar.update(event)
+            _emit(emit, "chunk", index=event.index, frames=event.frames,
+                  produced=event.produced, seconds=round(event.seconds, 3),
+                  total_frames=total_frames)
+        elif str(event) != "Video saved":  # the Done section reports the file
+            console.info(str(event))
+
+    inference_started = time.perf_counter()
+    finished_ok = False
+    try:
+        result = pipeline.infer(
+            InferenceRequest(
+                input_path=args.input,
+                output_path=output,
+                height=args.height,
+                width=args.width,
+                max_frames=args.max_frames,
+                input_depth=input_depth,
+            ),
+            progress=on_progress,
+            video_encoder=video_encoder,
+        )
+        torch.cuda.synchronize(device)
+        finished_ok = True
+        bar.produced = max(bar.produced, result.frames)  # runners without chunk events
+    finally:
+        bar.close(finished=finished_ok)
+    finished = time.perf_counter()
+    finished_at = datetime.now()
+
+    # Done -------------------------------------------------------------------
+    console.section("Done")
+    saved = Path(result.output_path)
+    size_note = console.dim(format_bytes(saved.stat().st_size)) if saved.exists() else ""
+    console.row("Saved", console.paint(str(saved), "1;32"), size_note)
+    inference_seconds = finished - inference_started
+    total_seconds = finished - started
+    fps = result.frames / inference_seconds if inference_seconds > 0 else 0.0
+    end_format = "%H:%M:%S" if finished_at.date() == started_at.date() else "%Y-%m-%d %H:%M:%S"
+    console.row(
+        "Time",
+        f"{started_at:%H:%M:%S} → {finished_at:{end_format}} · "
+        f"{console.bold(format_clock(total_seconds))} total · "
+        f"{console.bold(format_clock(inference_seconds))} inference",
     )
-    print_stage("Inference complete", done=True)
-    torch.cuda.synchronize(device)
-    print_stage(f"Saved to {result.output_path}", done=True)
+    console.row(
+        "Speed",
+        f"{console.paint(f'{fps:.3f} fps', '1;32')} {console.dim(f'({result.frames} frames)')}",
+    )
+    peak_allocated = torch.cuda.max_memory_allocated(device) / 1024**3
+    peak_reserved = torch.cuda.max_memory_reserved(device) / 1024**3
+    vram_total = torch.cuda.get_device_properties(device).total_memory / 1024**3
+    console.row(
+        "VRAM",
+        f"peak {console.bold(f'{peak_allocated:.2f} GiB')} "
+        + console.dim(f"· {peak_reserved:.2f} GiB reserved / {vram_total:.0f} GiB"),
+    )
+    pinned = result.metadata.get("pinned_host_peak_mib")
+    ram_peak = _peak_process_ram_gib()
+    if ram_peak is not None or pinned is not None:
+        value = f"peak {console.bold(f'{ram_peak:.2f} GiB')}" if ram_peak is not None else ""
+        details = []
+        if pinned is not None:
+            details.append(f"pinned KV/state {pinned / 1024:.2f} GiB")
+        ram_total = _total_ram_gib()
+        tail = f" / {ram_total:.0f} GiB" if ram_total else ""
+        console.row("RAM", f"{value} {console.dim('· ' + ' · '.join(details) + tail if details else tail)}".strip())
+    timings = result.metadata.get("timings")
+    if timings:
+        console.stage_chart(timings)
+    console.rule()
+    console.write()
+    _emit(
+        emit, "done", output=str(saved), frames=result.frames, fps=round(fps, 4),
+        total_seconds=round(total_seconds, 1), inference_seconds=round(inference_seconds, 1),
+        vram_peak_gib=round(peak_allocated, 2),
+        ram_peak_gib=round(ram_peak, 2) if ram_peak is not None else None,
+        size_bytes=saved.stat().st_size if saved.exists() else None,
+    )
 
 
 if __name__ == "__main__":
