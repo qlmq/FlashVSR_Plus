@@ -62,8 +62,9 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
 - **4K without a 24 GB GPU:** `--tile` (overlapping tiles blended in memory) or
   `--full-frame` (whole frame, every layer's KV cache parked in host RAM).
   No intermediate files; `--cf` color correction runs on the merged frame.
-- **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm` (default),
-  experimental `--int8` / `--fp8` DiT layers, KV prefetch. About 0.86 fps for
+- **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm` and
+  `--decoder-fusion` (default), experimental `--int8` / `--fp8` DiT layers,
+  KV prefetch. About 0.9 fps for
   1080p to 4K with the fastest settings, against 0.48 fps for the first tiled
   version.
 - **Correct input colors:** input decoded with ffmpeg/zimg using the stream's
@@ -512,6 +513,16 @@ bit-identical (PSNR about 53 dB on raw frames, about 46 dB after the HEVC
 encode, which turns the tiny differences into different coding decisions;
 the gap stays constant over the video instead of accumulating).
 
+`--decoder-fusion` (on by default; `--no-decoder-fusion` disables it) runs the
+Tiny Decoder's conv + ReLU and conv + residual add + ReLU pairs as single fused
+cuDNN calls, which removes the separate ReLU and add passes over the full-size
+feature maps: the decoder is about 13% faster (15.4 s to 13.3 s for 45 frames,
+0.864 to 0.897 fps overall with the fastest settings). The convolutions
+themselves already run near the GPU's BF16 peak (about 78 TFLOPS). cuDNN picks
+other algorithms for the fused calls and the residual is added before
+rounding, so the output is not bit-identical, but it is slightly closer to an
+FP32 decode than the unfused path (59.4 vs 58.9 dB).
+
 `--fp8` and `--int8` (experimental, off) run the DiT's 240 large Linear
 layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--int8` needs
 `comfy-kitchen`: INT8 weights with per-channel scales, activations rotated
@@ -607,6 +618,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
 | `--input-depth {8,16,auto}` | `auto` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
 | `--fast-norm/--no-fast-norm` | on | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
+| `--decoder-fusion/--no-decoder-fusion` | on | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
 | `--attn-kernel NAME` | `auto` | Adds `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |

@@ -238,6 +238,14 @@ def build_parser() -> argparse.ArgumentParser:
              "original numerics) (default: true)",
     )
     parser.add_argument(
+        "--decoder-fusion",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the Tiny Decoder's conv + ReLU and conv + residual + ReLU as fused "
+             "cuDNN calls (about 13%% faster decoding; not bit-identical, slightly "
+             "closer to FP32) (default: true)",
+    )
+    parser.add_argument(
         "--fp8",
         action="store_true",
         help="run the DiT's large Linear layers as FP8 (e4m3) GEMMs (Ada or newer): "
@@ -510,6 +518,13 @@ def main() -> None:
         kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
     else:
         kernels.append("RMSNorm standard")
+    from inference.decoders import tiny_model
+
+    tiny_model.FUSE_CONV_RELU = args.decoder_fusion
+    kernels.append(
+        f"decoder conv {console.paint('fused (cuDNN)', '32')}"
+        if args.decoder_fusion else "decoder conv standard"
+    )
     if args.fp8 and args.int8:
         raise SystemExit("--fp8 and --int8 cannot be combined")
     if args.int8:

@@ -107,6 +107,8 @@ OPTIONS: tuple[Option, ...] = (
            choice_labels={"auto": "auto（10bit以上なら16）", "8": "8-bit", "16": "16-bit"}),
     Option("fast_norm", "fast-norm（Triton RMSNorm）", "処理方式", "bool", True, "--fast-norm",
            negatable=True, help="約6%高速。ビット単位では一致しません"),
+    Option("decoder_fusion", "デコーダー融合（cuDNN）", "処理方式", "bool", True, "--decoder-fusion",
+           negatable=True, help="デコーダーが約13%高速。ビット単位では一致しません"),
     Option("fp8", "FP8（実験的）", "処理方式", "bool", False, "--fp8",
            help="VRAM 約1.2GiB 減、画質低下あり。INT8 とは排他", excludes=("int8",)),
     Option("int8", "INT8（実験的）", "処理方式", "bool", False, "--int8",
