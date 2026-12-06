@@ -166,6 +166,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables "
              "(default: 32768, numerically identical)",
     )
+    # Attention reach (trades quality for speed; the defaults are the released model's).
+    parser.add_argument(
+        "--sparse-topk-ratio", type=float, default=2.5,
+        help="top-k budget of the sparse (original) layers, in spatial-grid units; "
+             "smaller attends to fewer key blocks (default: 2.5)",
+    )
+    parser.add_argument(
+        "--kv-cache-blocks", type=int, default=3,
+        help="temporal KV cache length of the sparse (original) layers, in 2-frame "
+             "latent blocks; smaller is faster and uses less RAM (default: 3)",
+    )
+    parser.add_argument(
+        "--sliding-local-range", type=int, default=3,
+        help="spatial window range of the sliding (turbo replacement) layers "
+             "(default: 3)",
+    )
     parser.add_argument("--tile-height", type=int, default=1152,
                         help="tile height in output pixels, multiple of 128 (default: 1152)")
     parser.add_argument("--tile-width", type=int, default=2048,
@@ -438,6 +454,9 @@ def main() -> None:
         color_correction_levels=args.color_correction_levels,
         color_correction_chunk_size=args.color_correction_chunk_size,
         ffn_chunk_tokens=args.ffn_chunk_tokens,
+        sparse_topk_ratio=args.sparse_topk_ratio,
+        sparse_kv_ratio=float(args.kv_cache_blocks),
+        sliding_local_range=args.sliding_local_range,
         tiling=TilingConfig(
             enabled=args.tile or args.full_frame,
             full_frame=args.full_frame,

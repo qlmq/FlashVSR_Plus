@@ -60,6 +60,9 @@ def stream_config_for_mode(
     color_correction_chunk_size: int = 16,
     tiling: TilingConfig | None = None,
     ffn_chunk_tokens: int | None = 32768,
+    sparse_topk_ratio: float = 2.5,
+    sparse_kv_ratio: float = 3.0,
+    sliding_local_range: int = 3,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -77,13 +80,14 @@ def stream_config_for_mode(
         is_causal=True,
         block_size=2,
         is_sparse=True,
-        sparse_topk_ratio=2.5,
+        sparse_topk_ratio=sparse_topk_ratio,
+        sparse_kv_ratio=sparse_kv_ratio,
         sparse_local_range=11,
         sparse_window_size=(2, 8, 8),
         is_hybrid_sliding=use_turbo,
         attn_kernel=selected_attn,
         replacement_layers=HYBRID_B25_REPLACEMENT_LAYERS if use_turbo else (),
-        sliding_local_range=3,
+        sliding_local_range=sliding_local_range,
         sliding_spatial_mode="local",
         sliding_temporal_block_size=2,
         sliding_temporal_mode="short_causal",

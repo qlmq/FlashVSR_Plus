@@ -602,6 +602,9 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
 | `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
+| `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
+| `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
+| `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
 | `--input-depth {8,16,auto}` | `auto` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
 | `--fast-norm/--no-fast-norm` | on | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
