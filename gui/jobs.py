@@ -104,19 +104,13 @@ class Job:
 # ---------------------------------------------------------------------------
 
 BUILTIN_PRESETS = {
-    "4K tile": {"height": 2160, "split": "tile", "color_correction": True},
-    "4K full-frame": {"height": 2160, "split": "full_frame", "color_correction": True},
-    # comfy-kitchen INT8 DiT Linear layers: ~17% faster, PSNR-Y ~47 dB vs bf16.
-    "4K tile INT8": {"height": 2160, "split": "tile", "color_correction": True, "int8": True},
-    "4K full-frame INT8": {"height": 2160, "split": "full_frame", "color_correction": True,
-                           "int8": True},
     # Fastest measured (RTX 4070 Ti Super): 3 full-width 768-row tiles + INT8
     # (0.863 fps against 0.839 for 2x2 tiles + INT8); KV prefetch fits in VRAM
     # with these tiles and adds ~3% (0.850-0.878 fps). 4 GPU-resident KV layers
     # trade ~2 GiB VRAM for ~2.4 GiB less pinned RAM (VRAM peak 10.7 GiB).
-    "4K 最速": {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
-                "color_correction": True, "int8": True, "kv_prefetch": True,
-                "kv_resident_layers": 4},
+    "4K": {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
+           "color_correction": True, "int8": True, "kv_prefetch": True,
+           "kv_resident_layers": 4},
 }
 
 
@@ -124,7 +118,7 @@ class PresetStore:
     def __init__(self, path: Path = STATE_DIR / "presets.json"):
         self.path = path
         self.presets: dict[str, dict] = dict(BUILTIN_PRESETS)
-        self.default = "4K tile"
+        self.default = "4K"
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             self.presets.update(data.get("presets", {}))
