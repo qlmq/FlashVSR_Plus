@@ -62,14 +62,18 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
 - **4K without a 24 GB GPU:** `--tile` (overlapping tiles blended in memory) or
   `--full-frame` (whole frame, every layer's KV cache parked in host RAM).
   No intermediate files; `--cf` color correction runs on the merged frame.
-- **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm` and
-  `--decoder-fusion` (default), experimental `--int8` / `--fp8` DiT layers,
+- **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm`,
+  `--decoder-fusion`, experimental `--int8` / `--fp8` DiT layers,
   KV prefetch. About 0.9 fps for
   1080p to 4K with the fastest settings, against 0.48 fps for the first tiled
   version.
 - **Correct input colors:** input decoded with ffmpeg/zimg using the stream's
   own YUV matrix, range and chroma siting; anamorphic DVDs keep their display
   aspect; 10/12-bit sources can be read at 16 bits.
+- **Original behavior by default:** options of this fork that change the
+  output (`--fast-norm`, `--decoder-fusion`, `--decoder-dtype fp16`,
+  `--input-depth auto`, `--int8` / `--fp8`, ...) are off unless given; the
+  Batch GUI's `Faster` presets turn them on.
 - **HEVC 10-bit output:** `hevc_nvenc` by default (`libx265` optional), with
   every encoder parameter available on the command line.
 - **Easier CLI:** output path and size can be derived from the input, a
@@ -381,10 +385,14 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 0.86 fps): three full-width tiles, INT8
-# DiT layers (needs comfy-kitchen), KV prefetch
+# Fastest measured settings (about 0.9 fps, the GUI's 4K: Faster preset): three
+# full-width tiles, INT8 DiT layers (needs comfy-kitchen), KV prefetch, fused
+# kernels, FP16 decoder through TensorRT (needs tensorrt), 16-bit input for
+# 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
-    --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch
+    --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch \
+    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
+    --input-depth auto
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -451,8 +459,8 @@ BT.709 HD sources with the BT.601 matrix, shifting their colors.
 `--input-depth 16` decodes the input as 16-bit RGB and resizes it in float, so 10/12-bit
 sources reach the model without rounding to 8 bits (window stored as float16,
 twice the RAM of uint8). It is about 7% slower than the default 8-bit path
-(0.65 vs 0.70 fps, 1080p 10-bit to 4K `--tile`). `auto` (the default) picks 16
-for sources above 8 bits. The startup report shows the source pixel format and chosen depth.
+(0.65 vs 0.70 fps, 1080p 10-bit to 4K `--tile`). `auto` picks 16
+for sources above 8 bits; the default is 8 (the original behavior). The startup report shows the source pixel format and chosen depth.
 
 The total frame count is read exactly (the container's frame count, or a
 packet count without decoding) so the progress bar and ETA are correct.
@@ -506,7 +514,7 @@ unfused code. Measured 1080p to 4K: `--full-frame` about 0.70 fps, `--tile`
 about 0.75 fps (the first tiled version ran at 0.48 fps). Host memory stays
 constant over long videos.
 
-`--fast-norm` (on by default; `--no-fast-norm` disables it) fuses the DiT
+`--fast-norm` (off by default) fuses the DiT
 RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from
 PyTorch, so rare values differ by one BF16 ulp and the output is not
@@ -514,7 +522,7 @@ bit-identical (PSNR about 53 dB on raw frames, about 46 dB after the HEVC
 encode, which turns the tiny differences into different coding decisions;
 the gap stays constant over the video instead of accumulating).
 
-`--decoder-fusion` (on by default; `--no-decoder-fusion` disables it) runs the
+`--decoder-fusion` (off by default) runs the
 Tiny Decoder's conv + ReLU and conv + residual add + ReLU pairs as single fused
 cuDNN calls, which removes the separate ReLU and add passes over the full-size
 feature maps: the decoder is about 13% faster (15.4 s to 13.3 s for 45 frames,
@@ -524,8 +532,8 @@ other algorithms for the fused calls and the residual is added before
 rounding, so the output is not bit-identical, but it is slightly closer to an
 FP32 decode than the unfused path (59.4 vs 58.9 dB).
 
-The Tiny Decoder runs in FP16 by default (`--decoder-dtype`; the original
-used the model's BF16). Its activations stay below 4, far from the FP16
+`--decoder-dtype fp16` runs the Tiny Decoder in FP16 instead of the model's
+BF16 (the default, as in the original). Its activations stay below 4, far from the FP16
 limit, and the extra mantissa bits bring it much closer to an FP32 decode at
 the same speed (PSNR 77.3 vs 59.3 dB, max error 1.8 vs 12.8 of 255, measured
 on real decoder inputs).
@@ -638,10 +646,10 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
 | `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
-| `--input-depth {8,16,auto}` | `auto` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
-| `--fast-norm/--no-fast-norm` | on | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
-| `--decoder-fusion/--no-decoder-fusion` | on | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
-| `--decoder-dtype {fp16,bf16}` | `fp16` | Tiny Decoder precision (the original ran it in the model dtype, bf16). FP16 is as fast and much closer to FP32. |
+| `--input-depth {8,16,auto}` | `8` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
+| `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
+| `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
+| `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
@@ -671,7 +679,10 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 
 - Left: the job list (drag & drop files or folders). Right: settings, the selected job's log and input info. Bottom: the overall log.
 - Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(混在)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
-- Built-in preset: `4K` (the fastest measured settings: `--height 2160 --tile`, 768x3840 tiles, `--int8 --cf --kv-prefetch --decoder-tensorrt`; without the `tensorrt` package the decoder runs in PyTorch). Your own presets are stored as differences from the CLI defaults.
+- Built-in presets (without the `tensorrt` package the decoder runs in PyTorch). Your own presets are stored as differences from the CLI defaults.
+  - `4K: Quality`: `--height 2160 --tile`, 768x3840 tiles, `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
+  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt`.
+  - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
 - `python -m gui.check_options` checks that the GUI option table matches the CLI parser.

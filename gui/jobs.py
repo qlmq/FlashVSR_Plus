@@ -103,16 +103,27 @@ class Job:
 # Presets: stored as differences from the CLI defaults.
 # ---------------------------------------------------------------------------
 
+# The CLI defaults match the original FlashVSR+. "Quality" presets add only
+# what never degrades the output: 4K tiling, KV prefetch (bit-identical), the
+# fused / FP16 Tiny Decoder (closer to an FP32 decode than the original BF16
+# one) and 16-bit input for 10/12-bit sources. "Faster" presets add the
+# options that trade a little accuracy for speed: fast-norm, INT8 DiT layers
+# and the TensorRT decoder (falls back to PyTorch without tensorrt).
+_LOSSLESS = {"color_correction": True, "input_depth": "auto",
+             "decoder_fusion": True, "decoder_dtype": "fp16"}
+_FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True}
+# 3 full-width 768-row tiles were the fastest 4K layout (RTX 4070 Ti Super),
+# and KV prefetch fits in VRAM with them (~2-3% faster). No GPU-resident KV
+# layers: 4 of them ran out of VRAM on long videos.
+_TILES_4K = {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
+             "kv_prefetch": True}
+_FHD = {"height": 1152}
+
 BUILTIN_PRESETS = {
-    # Fastest measured (RTX 4070 Ti Super): 3 full-width 768-row tiles + INT8
-    # (0.863 fps against 0.839 for 2x2 tiles + INT8); KV prefetch fits in VRAM
-    # with these tiles and adds ~3% (0.850-0.878 fps). No GPU-resident KV layers:
-    # 4 of them ran out of VRAM on long videos. The TensorRT decoder (falls back
-    # to PyTorch when tensorrt is not installed) avoided that OOM and was ~10%
-    # faster on long videos.
-    "4K": {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
-           "color_correction": True, "int8": True, "kv_prefetch": True,
-           "decoder_tensorrt": True},
+    "4K: Quality": {**_TILES_4K, **_LOSSLESS},
+    "4K: Faster": {**_TILES_4K, **_LOSSLESS, **_FASTER},
+    "FHD: Quality": {**_FHD, **_LOSSLESS},
+    "FHD: Faster": {**_FHD, **_LOSSLESS, **_FASTER},
 }
 
 
@@ -120,7 +131,7 @@ class PresetStore:
     def __init__(self, path: Path = STATE_DIR / "presets.json"):
         self.path = path
         self.presets: dict[str, dict] = dict(BUILTIN_PRESETS)
-        self.default = "4K"
+        self.default = "4K: Faster"
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             self.presets.update(data.get("presets", {}))

@@ -42,11 +42,11 @@ def main() -> int:
             problems.append(f"GUI option {option.flag} is not in the CLI parser")
     # Every non-default value must round-trip through the real parser.
     values = default_values()
-    values.update(height=2160, split="tile", color_correction=True, fast_norm=False,
+    values.update(height=2160, split="tile", color_correction=True, fast_norm=True,
                   video_codec="libx265", video_preset="slow", video_quality=14.0,
                   x265_params="aq-mode=3", output_dir="C:/out dir", seed=7)
     parsed = parser.parse_args(to_args(values, "in.mp4"))
-    expected = {"height": 2160, "tile": True, "color_correction": True, "fast_norm": False,
+    expected = {"height": 2160, "tile": True, "color_correction": True, "fast_norm": True,
                 "video_codec": "libx265", "video_preset": "slow", "video_quality": 14.0,
                 "x265_params": "aq-mode=3", "output_dir": "C:/out dir", "seed": 7}
     for key, value in expected.items():

@@ -224,33 +224,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input-depth",
         choices=("auto", "8", "16"),
-        default="auto",
+        default="8",
         help="precision of the decoded input: 8 = 8-bit RGB (original behavior); 16 = "
              "16-bit RGB resized in float, keeping the gradations of 10/12-bit sources "
-             "(about 7%% slower); auto = 16 for sources above 8 bits, else 8 (default: auto)",
+             "(about 7%% slower); auto = 16 for sources above 8 bits, else 8 (default: 8)",
     )
     parser.add_argument(
         "--fast-norm",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="run the DiT RMSNorm as a fused Triton kernel (about 6%% faster; rare 1-ulp "
              "BF16 differences, so not bit-identical; --no-fast-norm for the exact "
-             "original numerics) (default: true)",
+             "original numerics) (default: false)",
     )
     parser.add_argument(
         "--decoder-fusion",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="run the Tiny Decoder's conv + ReLU and conv + residual + ReLU as fused "
              "cuDNN calls (about 13%% faster decoding; not bit-identical, slightly "
-             "closer to FP32) (default: true)",
+             "closer to FP32) (default: false)",
     )
     parser.add_argument(
         "--decoder-dtype",
         choices=("fp16", "bf16"),
-        default="fp16",
-        help="Tiny Decoder precision; fp16 is as fast as bf16 and much closer to an FP32 "
-             "decode (default: fp16)",
+        default="bf16",
+        help="Tiny Decoder precision; bf16 is the original (the model dtype); fp16 is as "
+             "fast and much closer to an FP32 decode; --decoder-tensorrt always uses fp16 "
+             "(default: bf16)",
     )
     parser.add_argument(
         "--decoder-tensorrt",

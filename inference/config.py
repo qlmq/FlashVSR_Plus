@@ -51,7 +51,7 @@ class DecoderConfig:
     tiny_decoder_channels_last: bool = True
     # Tiny Decoder precision. FP16 is as fast as BF16 and much closer to FP32
     # (activations stay below 4, far from the FP16 limit).
-    tiny_dtype: str = "fp16"
+    tiny_dtype: str = "bf16"
     # Run the serial Tiny Decoder through a cached TensorRT FP16 engine.
     tensorrt: bool = False
     decode_every: int | str = "auto"

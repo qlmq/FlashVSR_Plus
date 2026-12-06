@@ -41,8 +41,8 @@ def conv(n_in, n_out, **kwargs):
 # BF16/FP16 CUDA path: about 13% faster decoding. Not bit-identical: cuDNN picks
 # other convolution algorithms for the fused calls, and the residual is added
 # before rounding. Against an FP32 decode the result is slightly closer than the
-# unfused BF16 path (59.4 vs 58.9 dB). run_stream --no-decoder-fusion disables it.
-FUSE_CONV_RELU = True
+# unfused BF16 path (59.4 vs 58.9 dB). Off by default; run_stream --decoder-fusion enables it.
+FUSE_CONV_RELU = False
 
 
 def _fusable(x, conv) -> bool:
