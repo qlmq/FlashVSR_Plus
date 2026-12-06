@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.jobs import BUILTIN_PRESETS, Job, PresetStore
-from gui.options import GROUPS, OPTIONS, Option, sanitize, validate
+from gui.options import GROUPS, OPTION_BY_KEY, OPTIONS, Option, sanitize, validate
 from gui.runner import command_for
 
 MIXED = object()        # several jobs with different values
@@ -329,10 +329,14 @@ class SettingsPanel(QWidget):
 
     # -- edits ----------------------------------------------------------------
     def _edited(self, key: str, value) -> None:
+        # Switching on an option turns off the ones it excludes (FP8 / INT8), like radio buttons.
+        updates = {key: value}
+        if value is True:
+            updates.update({other: False for other in OPTION_BY_KEY[key].excludes})
         changed = []
         for job in self.jobs:
-            if job.editable and job.values.get(key) != value:
-                job.values[key] = value
+            if job.editable and any(job.values.get(k) != v for k, v in updates.items()):
+                job.values.update(updates)
                 sanitize(job.values)
                 changed.append(job)
         if changed:

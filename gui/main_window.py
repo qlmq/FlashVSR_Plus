@@ -7,16 +7,16 @@ import time
 from datetime import datetime
 
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QHeaderView, QLabel, QMainWindow,
-    QMessageBox, QPlainTextEdit, QSizePolicy, QSplitter, QStyle, QStyledItemDelegate,
-    QStyleOptionProgressBar, QTableView, QTabWidget, QTextBrowser, QToolBar, QWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QSizePolicy, QSplitter, QStyle, QStyledItemDelegate,
+    QStyleOptionProgressBar, QTableView, QTabWidget, QTextBrowser, QToolBar, QToolButton, QWidget,
 )
 
 from gui import probe
 from gui.jobs import (
-    DONE, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS, Job, JobModel, PresetStore,
+    CANCELED, COLUMNS, DONE, FAILED, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS, Job, JobModel, PresetStore,
     format_clock, format_size,
 )
 from gui.runner import QueueRunner, environment_note
@@ -59,31 +59,86 @@ class ProgressDelegate(QStyledItemDelegate):
 
 
 class JobTable(QTableView):
+    """Job list: accepts dropped files and reorders the selected rows by drag and drop."""
+
     files_dropped = Signal(list)
+    rows_dropped = Signal(int)  # move the selected jobs to before this row
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        # The drop position is drawn here as a line between rows; the view's own
+        # indicator would also offer "onto a row", which has no meaning for a queue.
+        self.setDropIndicatorShown(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.verticalHeader().setVisible(False)
         self.setAlternatingRowColors(True)
         self.setShowGrid(False)
+        self._drop_row: int | None = None
+
+    def _internal(self, event) -> bool:
+        return event.source() is self
+
+    def _row_at(self, pos) -> int:
+        index = self.indexAt(pos)
+        if not index.isValid():
+            return self.model().rowCount()
+        rect = self.visualRect(index)
+        return index.row() + (1 if pos.y() > rect.center().y() else 0)
+
+    def _set_drop_row(self, row: int | None) -> None:
+        if row != self._drop_row:
+            self._drop_row = row
+            self.viewport().update()
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        if self._internal(event) or event.mimeData().hasUrls():
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        if self._internal(event):
+            self._set_drop_row(self._row_at(event.position().toPoint()))
+        elif not event.mimeData().hasUrls():
+            return
+        # Never MoveAction: the view would then delete the dragged rows itself.
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_row(None)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
-        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-        if paths:
+        self._set_drop_row(None)
+        if self._internal(event):
+            self.rows_dropped.emit(self._row_at(event.position().toPoint()))
+        else:
+            paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+            if not paths:
+                return
             self.files_dropped.emit(paths)
-            event.acceptProposedAction()
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_row is None:
+            return
+        rows = self.model().rowCount()
+        if rows == 0:
+            return
+        if self._drop_row < rows:
+            y = self.rowViewportPosition(self._drop_row)
+        else:
+            y = self.rowViewportPosition(rows - 1) + self.rowHeight(rows - 1)
+        painter = QPainter(self.viewport())
+        painter.setPen(QPen(self.palette().highlight().color(), 2))
+        painter.drawLine(0, y, self.viewport().width(), y)
+        painter.end()
 
 
 class MainWindow(QMainWindow):
@@ -107,6 +162,7 @@ class MainWindow(QMainWindow):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(column, width)
         self.table.files_dropped.connect(self.add_files)
+        self.table.rows_dropped.connect(self._move_selected_to)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
 
         self.settings_panel = SettingsPanel(self.presets, self)
@@ -183,9 +239,22 @@ class MainWindow(QMainWindow):
         self.start_action = action("▶ 開始", self.runner.start)
         self.stop_action = action("■ 停止", self._stop)
         bar.addSeparator()
-        action("✕ 削除", self._remove_selected, QKeySequence.StandardKey.Delete)
-        action("↑", lambda: self._move(-1), "Ctrl+Up")
-        action("↓", lambda: self._move(1), "Ctrl+Down")
+        # Delete: the button removes the selected jobs, its menu removes by status.
+        remove_selected = QAction("✕ 削除", self)
+        remove_selected.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
+        remove_selected.triggered.connect(self._remove_selected)
+        remove_button = QToolButton(self)
+        remove_button.setDefaultAction(remove_selected)
+        remove_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = QMenu(remove_button)
+        menu.addAction("選択したジョブを削除", self._remove_selected)
+        menu.addSeparator()
+        menu.addAction("完了したジョブを削除", lambda: self._remove_by_status((DONE,), "完了した"))
+        menu.addAction("失敗・中止したジョブを削除",
+                       lambda: self._remove_by_status((FAILED, CANCELED), "失敗・中止した"))
+        menu.addAction("すべてのジョブを削除", lambda: self._remove_by_status(None, "すべての"))
+        remove_button.setMenu(menu)
+        bar.addWidget(remove_button)
         action("待機に戻す", self._requeue)
         bar.addSeparator()
         bar.addWidget(QLabel(" 追加時のプリセット ", self))
@@ -271,18 +340,36 @@ class MainWindow(QMainWindow):
                 selection.select(self.model.index(row, 0),
                                  selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
 
-    def _remove_selected(self) -> None:
-        jobs = [job for job in self.selected_jobs() if job.status != RUNNING]
+    def _remove(self, jobs: list[Job]) -> None:
+        jobs = [job for job in jobs if job.status != RUNNING]  # a running job is never removed
         if not jobs:
             return
         self.model.remove(jobs)
         self._selection_changed()
+        self._update_queue_label()
         self._schedule_save()
 
-    def _move(self, step: int) -> None:
+    def _remove_selected(self) -> None:
+        self._remove(self.selected_jobs())
+
+    def _remove_by_status(self, statuses: tuple[str, ...] | None, label: str) -> None:
+        """Remove every job in ``statuses`` (all but the running one for None), after asking."""
+        jobs = [job for job in self.model.jobs
+                if job.status != RUNNING and (statuses is None or job.status in statuses)]
+        if not jobs:
+            self.log_event("info", f"{label}ジョブはありません")
+            return
+        if QMessageBox.question(
+                self, "ジョブの削除", f"{label}ジョブ {len(jobs)}件を一覧から削除しますか？"
+                "（出力ファイルは削除しません）") != QMessageBox.StandardButton.Yes:
+            return
+        self._remove(jobs)
+        self.log_event("info", f"{label}ジョブ {len(jobs)}件を削除しました")
+
+    def _move_selected_to(self, row: int) -> None:
         jobs = self.selected_jobs()
         if jobs:
-            self.model.move(jobs, step)
+            self.model.move_to(jobs, row)
             self._reselect(jobs)
             self._schedule_save()
 
@@ -423,6 +510,11 @@ class MainWindow(QMainWindow):
                 splitter.restoreState(settings.value(key))
             else:
                 splitter.setSizes([560, 840] if splitter is self.top_split else [680, 220])
+        # Job list column widths; skipped if the columns changed since they were saved.
+        header = self.table.horizontalHeader()
+        columns = settings.value("job_columns")
+        if columns and settings.value("job_column_names") == "|".join(COLUMNS):
+            header.restoreState(columns)
 
     def closeEvent(self, event) -> None:
         if self.runner.busy:
@@ -439,5 +531,7 @@ class MainWindow(QMainWindow):
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("top_split", self.top_split.saveState())
         settings.setValue("main_split", self.main_split.saveState())
+        settings.setValue("job_columns", self.table.horizontalHeader().saveState())
+        settings.setValue("job_column_names", "|".join(COLUMNS))
         self.model.save()
         event.accept()

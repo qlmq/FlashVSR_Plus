@@ -41,6 +41,7 @@ class Option:
     negatable: bool = False     # BooleanOptionalAction: --x / --no-x
     help: str = ""
     enabled: Callable[[dict], bool] | None = None
+    excludes: tuple = ()        # bool options switched off when this one is switched on
 
     def choices_for(self, values: dict) -> tuple:
         return self.choices(values) if callable(self.choices) else self.choices
@@ -107,9 +108,9 @@ OPTIONS: tuple[Option, ...] = (
     Option("fast_norm", "fast-norm（Triton RMSNorm）", "処理方式", "bool", True, "--fast-norm",
            negatable=True, help="約6%高速。ビット単位では一致しません"),
     Option("fp8", "FP8（実験的）", "処理方式", "bool", False, "--fp8",
-           help="VRAM 約1.2GiB 減、画質低下あり"),
+           help="VRAM 約1.2GiB 減、画質低下あり。INT8 とは排他", excludes=("int8",)),
     Option("int8", "INT8（実験的）", "処理方式", "bool", False, "--int8",
-           help="comfy-kitchen の INT8 GEMM。FP8 とは併用不可"),
+           help="comfy-kitchen の INT8 GEMM。FP8 とは排他", excludes=("fp8",)),
     Option("seed", "シード", "処理方式", "int", 1, "--seed"),
     # -- color correction -----------------------------------------------------
     Option("color_correction", "色補正（--cf）", "色補正", "bool", False, "--cf", negatable=True),

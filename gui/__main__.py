@@ -22,7 +22,7 @@ def _load_project_env() -> None:
     if not path.is_file():
         return
     for key, value in dotenv_values(path, encoding="utf-8-sig").items():
-        if value is not None and key not in os.environ:
+        if value is not None:  # the file wins, as TEMP / TMP are always set
             os.environ[key] = os.path.expandvars(value)
 
 

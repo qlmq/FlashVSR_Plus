@@ -233,14 +233,22 @@ class JobModel(QAbstractTableModel):
         self.jobs = [job for job in self.jobs if job not in jobs]
         self.endResetModel()
 
-    def move(self, jobs: list[Job], step: int) -> None:
-        """Move the given jobs up (-1) or down (+1) one place, as a block."""
-        order = self.jobs[:]
-        indices = sorted((order.index(j) for j in jobs), reverse=step > 0)
-        for i in indices:
-            j = i + step
-            if 0 <= j < len(order) and order[j] not in jobs:
-                order[i], order[j] = order[j], order[i]
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.isValid():
+            flags |= Qt.ItemFlag.ItemIsDragEnabled
+        return flags
+
+    def move_to(self, jobs: list[Job], row: int) -> None:
+        """Move the given jobs, keeping their order, to before list row ``row``."""
+        moving = [job for job in self.jobs if job in jobs]
+        if not moving:
+            return
+        rest = [job for job in self.jobs if job not in jobs]
+        at = sum(1 for job in self.jobs[:row] if job not in jobs)
+        order = rest[:at] + moving + rest[at:]
+        if order == self.jobs:
+            return
         self.beginResetModel()
         self.jobs = order
         self.endResetModel()

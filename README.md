@@ -570,8 +570,9 @@ TMP=%TEMP%
 ```
 
 `inference.run_stream`, `inference.cli` and the GUI load it with python-dotenv
-when they start (the GUI's jobs inherit the variables). Variables already set
-in the environment win, and `${VAR}` / `%VAR%` are expanded. Importing the
+when they start (the GUI's jobs inherit the variables). Values in `.env`
+override the environment (Windows always sets `TEMP` and `TMP`), and `${VAR}` /
+`%VAR%` are expanded in file order. Importing the
 `inference` package does not read it, so host applications are unaffected.
 
 ### Options added or changed
