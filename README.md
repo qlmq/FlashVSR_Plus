@@ -678,6 +678,15 @@ override the environment (Windows always sets `TEMP` and `TMP`), and `${VAR}` /
 `%VAR%` are expanded in file order. Importing the
 `inference` package does not read it, so host applications are unaffected.
 
+The video is first encoded without audio to a temporary file
+(`.<output name>.<random><ext>`), and the source audio is then muxed into the
+output. That file goes next to the output unless `FLASHVSR_TEMP_VIDEO_DIR`
+names another folder (created when missing), for example:
+
+```text
+FLASHVSR_TEMP_VIDEO_DIR=D:\Temp\flashvsr
+```
+
 ### Options added or changed
 
 These rows supersede the corresponding rows of [CLI Options](#cli-options).

@@ -6,11 +6,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import queue
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any
 
@@ -678,6 +680,31 @@ def save_tensor_video(
     finally:
         writer.close()
     return writer.verify()
+
+
+# Folder for the video-only file encoded before the source audio is muxed in
+# (set it in .env, e.g. on a fast or roomy drive); unset: the output folder.
+TEMP_VIDEO_DIR_ENV = "FLASHVSR_TEMP_VIDEO_DIR"
+
+
+def temporary_video_path(destination: str | Path) -> Path:
+    """Unused path for the video-only encode of ``destination``.
+
+    The file is named ``.<output name>.<random><ext>`` and goes in the folder
+    given by the FLASHVSR_TEMP_VIDEO_DIR environment variable (created if
+    missing), or next to the output when it is unset or empty.
+    """
+    destination = Path(destination)
+    folder = os.environ.get(TEMP_VIDEO_DIR_ENV, "").strip()
+    folder = Path(folder).expanduser() if folder else destination.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        prefix=f".{destination.stem}.", suffix=destination.suffix or ".mp4", dir=str(folder),
+    )
+    os.close(fd)
+    path = Path(name)
+    path.unlink()
+    return path
 
 
 def mux_source_audio(

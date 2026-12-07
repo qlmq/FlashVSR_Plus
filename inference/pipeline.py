@@ -2,8 +2,6 @@
 #   configuration.
 from __future__ import annotations
 
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -15,6 +13,7 @@ from inference.output import (
     VideoEncoderConfig,
     mux_source_audio,
     save_tensor_video,
+    temporary_video_path,
 )
 from inference.preprocessing import (
     expand_for_temporal_compression,
@@ -95,14 +94,7 @@ class FlashVSRInferencePipeline:
         temporary_video = None
         if destination is not None and audio_source is not None:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            fd, temporary_name = tempfile.mkstemp(
-                prefix=f".{destination.stem}.",
-                suffix=destination.suffix or ".mp4",
-                dir=str(destination.parent),
-            )
-            os.close(fd)
-            temporary_video = Path(temporary_name)
-            temporary_video.unlink()
+            temporary_video = temporary_video_path(destination)
             encoded_path = temporary_video
         if progress is not None:
             progress("Iterative input ready" if input_stream is not None else "Input preprocessing complete")
@@ -275,14 +267,7 @@ class FlashVSRInferencePipeline:
         if destination is not None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             if audio_source is not None:
-                fd, temporary_name = tempfile.mkstemp(
-                    prefix=f".{destination.stem}.",
-                    suffix=destination.suffix or ".mp4",
-                    dir=str(destination.parent),
-                )
-                os.close(fd)
-                encoded_path = Path(temporary_name)
-                encoded_path.unlink()
+                encoded_path = temporary_video_path(destination)
         writer = (
             IncrementalVideoWriter(encoded_path, fps, encoder=video_encoder)
             if encoded_path is not None else None
