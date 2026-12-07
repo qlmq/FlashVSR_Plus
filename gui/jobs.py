@@ -135,11 +135,13 @@ BUILTIN_PRESETS = {
 
 BUILTIN_ENCODE_PRESETS = {
     # Each codec at its CLI defaults (HEVC NVENC: p7 / uhq / CQ 16 / 10-bit;
-    # H.264: 8-bit 4:2:0; FFV1: lossless 10-bit 4:2:0 in .mkv).
+    # H.264: 8-bit 4:2:0; AV1 NVENC: p7 / uhq / CQ 20 / 10-bit, RTX 40 and newer;
+    # FFV1: lossless 10-bit 4:2:0 in .mkv).
     "HEVC NVENC": {},
     "HEVC x265": {"video_codec": "libx265"},
     "H.264 NVENC": {"video_codec": "h264_nvenc"},
     "H.264 x264": {"video_codec": "libx264"},
+    "AV1 NVENC": {"video_codec": "av1_nvenc"},
     "FFV1": {"video_codec": "ffv1"},
 }
 

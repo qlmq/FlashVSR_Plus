@@ -39,6 +39,10 @@ CODECS = {
                    "pixel_formats": ("yuv420p", "yuv444p", "yuv420p10le", "p010le"),
                    "preset": "p7", "quality": 16.0, "tune": "hq",
                    "pixel_format": "yuv420p", "extension": ".mp4", "threads": None},
+    "av1_nvenc": {"family": "nvenc", "presets": NVENC_PRESETS, "tunes": NVENC_TUNES,
+                  "pixel_formats": ("yuv420p10le", "p010le", "yuv420p"),
+                  "preset": "p7", "quality": 20.0, "tune": "uhq",
+                  "pixel_format": "yuv420p10le", "extension": ".mp4", "threads": None},
     "libx264": {"family": "x264", "presets": X26X_PRESETS, "tunes": X264_TUNES,
                 "pixel_formats": _X26X_FORMATS + ("yuv444p",),
                 "preset": "slow", "quality": 16.0, "tune": "film",
@@ -51,6 +55,7 @@ CODECS = {
 CODEC_LABELS = {
     "hevc_nvenc": "hevc_nvenc（HEVC・GPU）", "libx265": "libx265（HEVC・CPU）",
     "h264_nvenc": "h264_nvenc（H.264・GPU）", "libx264": "libx264（H.264・CPU）",
+    "av1_nvenc": "av1_nvenc（AV1・GPU、RTX 40 以降）",
     "ffv1": "ffv1（ロスレス・.mkv）",
 }
 SPLIT_LABELS = {"none": "なし", "tile": "tile（タイル分割）", "full_frame": "full-frame（分割なし4K）"}
@@ -100,11 +105,16 @@ def _family(values: dict) -> str:
 
 def _codec_default(key: str) -> Callable[[dict], str]:
     def text(values: dict) -> str:
-        value = _spec(values)[key]
+        spec = _spec(values)
+        value = spec[key]
         if value is None:
-            return "（ロスレスのため不要）"
+            if spec["family"] == "ffv1":
+                return "（ロスレスのため不要）"
+            if spec["family"] == "nvenc":
+                return "（GPU エンコードのため不要）"
+            return "（このコーデックでは不要）"
         if key == "threads" and value == 0:
-            return "既定（自動）"
+            return "既定（0 = 自動）"
         return f"既定（{value:g}）" if isinstance(value, float) else f"既定（{value}）"
     return text
 
@@ -218,7 +228,8 @@ OPTIONS: tuple[Option, ...] = (
            choices=lambda v: _spec(v)["presets"],
            enabled=lambda v: _family(v) != "ffv1"),
     Option("video_quality", "品質（CQ/CRF）", "エンコード", "float", None, "--video-quality",
-           nullable=True, placeholder=_codec_default("quality"), help="小さいほど高画質",
+           nullable=True, placeholder=_codec_default("quality"),
+           help="小さいほど高画質。NVENC は 0〜51（av1_nvenc は 0〜63）",
            enabled=lambda v: _family(v) != "ffv1"),
     Option("video_tune", "tune", "エンコード", "choice", None, "--video-tune",
            nullable=True, placeholder=_codec_default("tune"),

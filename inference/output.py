@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): HEVC / H.264 (NVENC, x265, x264) and FFV1
+# Modified from the original FlashVSR+ (2026): HEVC / H.264 / AV1 (NVENC, x265, x264) and FFV1
 #   encoder settings, 10-bit and BT.709 output, threaded writer.
 """Inference output serialization helpers."""
 
@@ -33,6 +33,13 @@ X264_TUNES = (
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
 NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
 H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")  # uhq is HEVC / AV1 only
+AV1_CQ_DEFAULT = 20.0
+# Without an explicit -maxrate, hevc_nvenc (ffmpeg 9, multipass + uhq) caps a
+# 4K encode near 21 Mbps and ignores CQ (CQ 12-24 gave identical files). An
+# explicit ceiling lets CQ work below it; 80 Mbps leaves CQ 16 nearly unrestricted
+# at 4K 30 fps.
+# h264_nvenc and av1_nvenc show no such cap and get no limit.
+HEVC_NVENC_RATE_LIMIT = ("-maxrate", "80M", "-bufsize", "160M")
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,8 @@ class CodecSpec:
     extension: str                   # default output container
     hevc: bool = False               # needs the "hvc1" tag in MP4/MOV
     threads: int | None = None       # x265 pool / x264, FFV1 threads; 0 = ffmpeg's auto
+    max_quality: int = 51            # upper bound of CQ / CRF
+    nvenc_extra: tuple[str, ...] = ()  # codec-specific NVENC options (before --nvenc-options)
 
     @property
     def lossless(self) -> bool:
@@ -64,6 +73,8 @@ _NVENC_HEVC_FORMATS = {"yuv420p10le": "p010le", "p010le": "p010le", "yuv420p": "
 _NVENC_H264_FORMATS = {
     "yuv420p": "yuv420p", "yuv444p": "yuv444p", "yuv420p10le": "p010le", "p010le": "p010le",
 }
+# AV1 NVENC (RTX 40 series and newer) encodes 4:2:0 only.
+_NVENC_AV1_FORMATS = _NVENC_HEVC_FORMATS
 _X26X_FORMATS = {
     "yuv420p10le": "yuv420p10le", "p010le": "yuv420p10le", "yuv420p": "yuv420p",
     "yuv422p10le": "yuv422p10le", "yuv444p10le": "yuv444p10le",
@@ -75,11 +86,15 @@ _FFV1_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
 # H.264 defaults to 8-bit 4:2:0, the format every player decodes.
 CODECS: dict[str, CodecSpec] = {
     "hevc_nvenc": CodecSpec("nvenc", NVENC_PRESETS, NVENC_TUNES, _NVENC_HEVC_FORMATS,
-                            "yuv420p10le", "p7", 16.0, "uhq", ".mp4", hevc=True),
+                            "yuv420p10le", "p7", 16.0, "uhq", ".mp4", hevc=True,
+                            nvenc_extra=HEVC_NVENC_RATE_LIMIT),
     "libx265": CodecSpec("x265", X26X_PRESETS, X265_TUNES, _X26X_FORMATS,
                          "yuv420p10le", "slow", 16.0, "none", ".mp4", hevc=True, threads=32),
     "h264_nvenc": CodecSpec("nvenc", NVENC_PRESETS, H264_NVENC_TUNES, _NVENC_H264_FORMATS,
                             "yuv420p", "p7", 16.0, "hq", ".mp4"),
+    # AV1 CQ runs 0-63; AV1_CQ_DEFAULT matches hevc_nvenc CQ 16 (see below).
+    "av1_nvenc": CodecSpec("nvenc", NVENC_PRESETS, NVENC_TUNES, _NVENC_AV1_FORMATS,
+                           "yuv420p10le", "p7", AV1_CQ_DEFAULT, "uhq", ".mp4", max_quality=63),
     "libx264": CodecSpec("x264", X26X_PRESETS, X264_TUNES, _X264_FORMATS,
                          "yuv420p", "slow", 16.0, "film", ".mp4", threads=32),
     # Lossless intra-only archive / editing format; MP4 players rarely know it.
@@ -273,8 +288,9 @@ class VideoEncoderConfig:
                 raise ValueError(
                     f"{self.codec} tune must be one of {spec.tunes}, got {self.resolved_tune!r}"
                 )
-            if not 0 <= self.resolved_quality <= 51:
-                raise ValueError(f"quality must be in [0, 51], got {self.resolved_quality}")
+            if not 0 <= self.resolved_quality <= spec.max_quality:
+                raise ValueError(f"{self.codec} quality must be in [0, {spec.max_quality}], "
+                                 f"got {self.resolved_quality}")
         if self._resolved("pixel_format") not in spec.pixel_formats:
             raise ValueError(
                 f"{self.codec} pixel format must be one of {tuple(spec.pixel_formats)}, "
@@ -300,7 +316,7 @@ class VideoEncoderConfig:
         if help_text is None:
             # Cannot inspect this ffmpeg; use the primary spellings as-is.
             args = [a for names, value in DEFAULT_NVENC_OPTIONS for a in (f"-{names[0]}", value)]
-            return args + list(GENERIC_NVENC_OPTIONS)
+            return args + list(GENERIC_NVENC_OPTIONS) + list(self.spec.nvenc_extra)
         available = _encoder_option_names(help_text)
         args: list[str] = []
         for names, value in DEFAULT_NVENC_OPTIONS:
@@ -310,9 +326,11 @@ class VideoEncoderConfig:
                     _warn(f"{self.codec}: this ffmpeg has no '-{names[0]}' option; skipped")
                 continue
             args += [f"-{name}", value]
-        return args + list(GENERIC_NVENC_OPTIONS)
+        return args + list(GENERIC_NVENC_OPTIONS) + list(self.spec.nvenc_extra)
 
-    def _nvenc_profile(self) -> str:
+    def _nvenc_profile(self) -> str | None:
+        if self.codec == "av1_nvenc":
+            return None  # av1_nvenc has no -profile; main (8/10-bit 4:2:0) is implied
         if self.spec.hevc:
             return "main10" if self.resolved_pixel_format == "p010le" else "main"
         return {"p010le": "high10", "yuv444p": "high444p"}.get(self.resolved_pixel_format, "high")
@@ -359,9 +377,10 @@ class VideoEncoderConfig:
         if family == "ffv1":
             params += [*FFV1_OPTIONS, "-threads", str(self.resolved_threads)]
         elif family == "nvenc":
+            profile = self._nvenc_profile()
             params += [
                 "-preset", self.resolved_preset,
-                "-profile:v", self._nvenc_profile(),
+                *(["-profile:v", profile] if profile else []),
                 "-cq", f"{self.resolved_quality:g}",
                 *self._nvenc_default_args(),
                 *shlex.split(self.nvenc_options),
@@ -709,7 +728,8 @@ def add_video_encoder_args(parser) -> None:
     group = parser.add_argument_group("output video encoding")
     group.add_argument(
         "--video-codec", choices=VIDEO_CODECS, default=defaults.codec,
-        help="encoder: GPU hevc_nvenc / h264_nvenc, CPU libx265 / libx264, or lossless "
+        help="encoder: GPU hevc_nvenc / h264_nvenc / av1_nvenc (RTX 40 series and newer), "
+             "CPU libx265 / libx264, or lossless "
              f"ffv1 (written as .mkv by default) (default: {defaults.codec})",
     )
     group.add_argument(
@@ -719,13 +739,14 @@ def add_video_encoder_args(parser) -> None:
     )
     group.add_argument(
         "--video-quality", "--video-crf", dest="video_quality", type=float, default=None,
-        help=f"CQ for NVENC, CRF for x264 / x265; lower is higher quality; not for ffv1 "
+        help=f"CQ for NVENC (0-51, av1_nvenc 0-63), CRF for x264 / x265; lower is higher "
+             f"quality; not for ffv1 "
              f"(default: {per_codec('quality')})",
     )
     group.add_argument(
         "--video-tune",
         choices=tuple(dict.fromkeys(NVENC_TUNES + X265_TUNES + X264_TUNES)), default=None,
-        help=f"encoder tune; hq/uhq/... for NVENC (uhq: HEVC only), film/grain/... for "
+        help=f"encoder tune; hq/uhq/... for NVENC (uhq: HEVC / AV1 only), film/grain/... for "
              f"x264, grain/... for x265; not for ffv1 (default: {per_codec('tune')})",
     )
     group.add_argument(
@@ -751,9 +772,9 @@ def add_video_encoder_args(parser) -> None:
     )
     group.add_argument(
         "--nvenc-options", default=defaults.nvenc_options,
-        help="extra raw ffmpeg options for hevc_nvenc / h264_nvenc, e.g. "
+        help="extra raw ffmpeg options for the NVENC encoders, e.g. "
              "\"-bf 3 -rc-lookahead 32\", overriding the built-in options "
-             f"({_default_nvenc_summary()})",
+             f"({_default_nvenc_summary()}; hevc_nvenc also {' '.join(HEVC_NVENC_RATE_LIMIT)})",
     )
 
 
