@@ -3,7 +3,8 @@
 With several jobs selected, a field shows the shared value or "(混在)" when
 they differ; changing a field writes only that option to every selected,
 editable job. Labels marked ● differ from the job's preset (right-click to
-restore the preset value).
+restore the preset value). Processing and encoding presets are chosen,
+applied and saved separately; each covers only its own options.
 """
 
 from __future__ import annotations
@@ -15,16 +16,31 @@ from PySide6.QtGui import QDoubleValidator, QIntValidator
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-    QToolButton, QVBoxLayout, QWidget,
+    QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from gui.jobs import BUILTIN_PRESETS, Job, PresetStore
-from gui.options import GROUPS, OPTION_BY_KEY, OPTIONS, Option, sanitize, validate
+from gui.jobs import Job, PresetStore
+from gui.options import (
+    ENCODE_GROUP, GROUPS, OPTION_BY_KEY, OPTIONS, PRESET_KINDS, Option, preset_kind, sanitize,
+    validate,
+)
 from gui.runner import command_for
 
 MIXED = object()        # several jobs with different values
 MIXED_TEXT = "(混在)"
 MARK_COLOR = "#e67e22"
+PRESET_LABELS = {"process": "処理", "encode": "エンコード"}
+
+
+def job_preset(job: Job, kind: str) -> str:
+    return job.preset if kind == "process" else job.encode_preset
+
+
+def set_job_preset(job: Job, kind: str, name: str) -> None:
+    if kind == "process":
+        job.preset = name
+    else:
+        job.encode_preset = name
 
 
 def _placeholder(option: Option, context: dict) -> str:
@@ -150,7 +166,7 @@ class Field(QObject):
             path = QFileDialog.getExistingDirectory(self.widget, self.option.label, start)
         else:
             path, _ = QFileDialog.getSaveFileName(
-                self.widget, self.option.label, start, "MP4 (*.mp4);;すべて (*)")
+                self.widget, self.option.label, start, "動画 (*.mp4 *.mkv *.mov);;すべて (*)")
         if path:
             self.edit.setText(path.replace("/", "\\"))
             self._text_finished()
@@ -189,9 +205,9 @@ class SettingsPanel(QWidget):
     jobs_edited = Signal(list)       # jobs whose values changed
     presets_changed = Signal()
 
-    def __init__(self, presets: PresetStore, parent: QWidget | None = None):
+    def __init__(self, stores: dict[str, PresetStore], parent: QWidget | None = None):
         super().__init__(parent)
-        self.presets = presets
+        self.stores = stores
         self.jobs: list[Job] = []
         self.fields: dict[str, Field] = {}
         self.labels: dict[str, QLabel] = {}
@@ -199,24 +215,8 @@ class SettingsPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
 
-        top = QHBoxLayout()
         self.selection_label = QLabel(self)
-        top.addWidget(self.selection_label)
-        top.addStretch(1)
-        top.addWidget(QLabel("プリセット", self))
-        self.preset_combo = QComboBox(self)
-        self.preset_combo.setMinimumWidth(140)
-        top.addWidget(self.preset_combo)
-        self.apply_button = QPushButton("適用", self)
-        self.apply_button.setToolTip("選択中のジョブの設定をこのプリセットで上書きします")
-        self.apply_button.clicked.connect(self._apply_preset)
-        top.addWidget(self.apply_button)
-        for text, slot in (("保存…", self._save_preset), ("削除", self._delete_preset)):
-            button = QPushButton(text, self)
-            button.clicked.connect(slot)
-            top.addWidget(button)
-        layout.addLayout(top)
-
+        layout.addWidget(self.selection_label)
         self.notice = QLabel(self)
         self.notice.setWordWrap(True)
         self.notice.setStyleSheet("color: #c62828;")
@@ -226,17 +226,48 @@ class SettingsPanel(QWidget):
         legend.setStyleSheet("color: gray;")
         layout.addWidget(legend)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        content = QWidget(scroll)
-        content_layout = QVBoxLayout(content)
-        content_layout.setSpacing(4)
-        groups = {title: _Group(title, collapsed, content) for title, collapsed in GROUPS}
-        for group in groups.values():
-            content_layout.addWidget(group)
-        content_layout.addStretch(1)
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
+        # One tab per preset kind: its preset row above its option groups.
+        self.kind_tabs = QTabWidget(self)
+        layout.addWidget(self.kind_tabs, 1)
+        self.preset_combos: dict[str, QComboBox] = {}
+        groups: dict[str, _Group] = {}
+        for kind in PRESET_KINDS:
+            page = QWidget(self.kind_tabs)
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(6, 6, 6, 6)
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"{PRESET_LABELS[kind]}プリセット", page))
+            combo = QComboBox(page)
+            combo.setMinimumWidth(160)
+            combo.setToolTip(
+                f"選ぶと選択中のジョブの{PRESET_LABELS[kind]}設定をこのプリセットで上書きします")
+            # activated: user choices only (also re-choosing the current one),
+            # not the programmatic updates in refresh().
+            combo.activated.connect(lambda _index, k=kind: self._apply_preset(k))
+            row.addWidget(combo)
+            self.preset_combos[kind] = combo
+            for text, slot in (("保存…", self._save_preset), ("削除", self._delete_preset)):
+                button = QPushButton(text, page)
+                button.clicked.connect(lambda _=False, k=kind, f=slot: f(k))
+                row.addWidget(button)
+            row.addStretch(1)
+            page_layout.addLayout(row)
+
+            scroll = QScrollArea(page)
+            scroll.setWidgetResizable(True)
+            content = QWidget(scroll)
+            content_layout = QVBoxLayout(content)
+            content_layout.setSpacing(4)
+            for title, collapsed in GROUPS:
+                if (title == ENCODE_GROUP) != (kind == "encode"):
+                    continue
+                # The encoding tab holds a single group: show it expanded.
+                groups[title] = _Group(title, collapsed and kind != "encode", content)
+                content_layout.addWidget(groups[title])
+            content_layout.addStretch(1)
+            scroll.setWidget(content)
+            page_layout.addWidget(scroll, 1)
+            self.kind_tabs.addTab(page, PRESET_LABELS[kind])
 
         for option in OPTIONS:
             group = groups[option.group]
@@ -271,13 +302,15 @@ class SettingsPanel(QWidget):
 
     # -- public ---------------------------------------------------------------
     def reload_presets(self) -> None:
-        current = self.preset_combo.currentText()
-        self.preset_combo.blockSignals(True)
-        self.preset_combo.clear()
-        self.preset_combo.addItems(self.presets.names())
-        if current in self.presets.names():
-            self.preset_combo.setCurrentText(current)
-        self.preset_combo.blockSignals(False)
+        for kind, combo in self.preset_combos.items():
+            names = self.stores[kind].names()
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(names)
+            if current in names:
+                combo.setCurrentText(current)
+            combo.blockSignals(False)
 
     def set_jobs(self, jobs: list[Job]) -> None:
         self.jobs = jobs
@@ -293,9 +326,9 @@ class SettingsPanel(QWidget):
             if len(editable) < len(jobs):
                 text += f"（うち {len(jobs) - len(editable)}件は実行中・完了のため変更されません）"
             self.selection_label.setText(text)
-        self.apply_button.setEnabled(bool(editable))
         context = jobs[0].values if jobs else sanitize({})
         contexts = [job.values for job in jobs] or [context]
+        marked: set[str] = set()
         for option in OPTIONS:
             field, label = self.fields[option.key], self.labels[option.key]
             values = [job.values.get(option.key, option.default) for job in jobs]
@@ -313,10 +346,16 @@ class SettingsPanel(QWidget):
                           for job in jobs)
             label.setText(f"<span style='color:{MARK_COLOR}'>●</span> {option.label}"
                           if differs else option.label)
-        # Preset combo: the selection's common preset.
-        names = {job.preset for job in jobs}
-        if len(names) == 1 and next(iter(names)) in self.presets.names():
-            self.preset_combo.setCurrentText(next(iter(names)))
+            if differs:
+                marked.add(preset_kind(option.key))
+        for index, kind in enumerate(PRESET_KINDS):
+            self.kind_tabs.setTabText(
+                index, PRESET_LABELS[kind] + (" ●" if kind in marked else ""))
+        # Preset combos: the selection's common presets.
+        for kind, combo in self.preset_combos.items():
+            names = {job_preset(job, kind) for job in jobs}
+            if len(names) == 1 and next(iter(names)) in self.stores[kind].names():
+                combo.setCurrentText(next(iter(names)))
         problems = sorted({p for job in editable for p in validate(job.values)})
         self.notice.setText(" / ".join(problems))
         self.notice.setVisible(bool(problems))
@@ -333,8 +372,12 @@ class SettingsPanel(QWidget):
         updates = {key: value}
         if value is True:
             updates.update({other: False for other in OPTION_BY_KEY[key].excludes})
+        # Changing e.g. the codec puts its dependent options back to their defaults.
+        resets = {other: OPTION_BY_KEY[other].default for other in OPTION_BY_KEY[key].resets}
         changed = []
         for job in self.jobs:
+            if job.editable and job.values.get(key) != value:
+                job.values.update(resets)
             if job.editable and any(job.values.get(k) != v for k, v in updates.items()):
                 job.values.update(updates)
                 sanitize(job.values)
@@ -344,17 +387,21 @@ class SettingsPanel(QWidget):
         self.refresh()
 
     def _preset_value(self, job: Job, key: str):
-        values = self.presets.values(job.preset) if job.preset else None
+        kind = preset_kind(key)
+        name = job_preset(job, kind)
+        values = self.stores[kind].values(name) if name else None
         return _NONE if values is None else values.get(key)
 
     def _label_menu(self, key: str, label: QLabel, pos) -> None:
+        kind = preset_kind(key)
         menu = QMenu(self)
         action = menu.addAction("プリセットの値に戻す")
-        action.setEnabled(any(job.editable and job.preset for job in self.jobs))
+        action.setEnabled(any(job.editable and job_preset(job, kind) for job in self.jobs))
         if menu.exec(label.mapToGlobal(pos)) is action:
             changed = []
             for job in self.jobs:
-                preset = self.presets.values(job.preset) if job.preset else None
+                name = job_preset(job, kind)
+                preset = self.stores[kind].values(name) if name else None
                 if job.editable and preset is not None and job.values.get(key) != preset[key]:
                     job.values[key] = preset[key]
                     sanitize(job.values)
@@ -364,52 +411,69 @@ class SettingsPanel(QWidget):
             self.refresh()
 
     # -- presets --------------------------------------------------------------
-    def _apply_preset(self) -> None:
-        name = self.preset_combo.currentText()
-        values = self.presets.values(name)
-        if values is None:
+    def _apply_preset(self, kind: str) -> None:
+        store = self.stores[kind]
+        name = self.preset_combos[kind].currentText()
+        if name not in store.names():
             return
-        changed = [job for job in self.jobs if job.editable]
-        for job in changed:
-            job.values, job.preset = dict(values), name
+        editable = [job for job in self.jobs if job.editable]
+        # Ask only when the switch would discard values edited away from a preset.
+        edited = [job for job in editable if job_preset(job, kind) in store.names()
+                  and not store.matches(job_preset(job, kind), job.values)]
+        if edited and QMessageBox.question(
+                self, f"{PRESET_LABELS[kind]}プリセットの適用",
+                f"{len(edited)}件のジョブでプリセットから変更した{PRESET_LABELS[kind]}設定が"
+                f"あります。「{name}」で上書きしますか？") != QMessageBox.StandardButton.Yes:
+            self.refresh()  # put the combo back to the jobs' preset
+            return
+        changed = []
+        for job in editable:
+            before = (dict(job.values), job_preset(job, kind))
+            store.apply(name, job.values)
+            set_job_preset(job, kind, name)
+            if (job.values, name) != before:
+                changed.append(job)
         if changed:
             self.jobs_edited.emit(changed)
         self.refresh()
 
-    def _save_preset(self) -> None:
+    def _save_preset(self, kind: str) -> None:
         if not self.jobs:
             return
+        store, combo = self.stores[kind], self.preset_combos[kind]
+        title = f"{PRESET_LABELS[kind]}プリセットの保存"
         source = self.jobs[0]
         if len(self.jobs) > 1:
-            QMessageBox.information(self, "プリセットの保存",
+            QMessageBox.information(self, title,
                                     f"複数選択中のため、1件目（{source.name}）の設定を保存します。")
-        name, ok = QInputDialog.getText(self, "プリセットの保存", "名前:",
-                                        text=self.preset_combo.currentText())
+        name, ok = QInputDialog.getText(self, title, "名前:", text=combo.currentText())
         name = name.strip()
         if not ok or not name:
             return
-        if name in self.presets.names() and QMessageBox.question(
-                self, "プリセットの保存", f"「{name}」を上書きしますか？") != QMessageBox.StandardButton.Yes:
+        if name in store.names() and QMessageBox.question(
+                self, title, f"「{name}」を上書きしますか？") != QMessageBox.StandardButton.Yes:
             return
-        self.presets.put(name, source.values)
+        store.put(name, source.values)
         for job in self.jobs:
-            if job.editable and job.values == source.values:
-                job.preset = name
+            if job.editable and store.matches(name, job.values):
+                set_job_preset(job, kind, name)
         self.reload_presets()
-        self.preset_combo.setCurrentText(name)
+        combo.setCurrentText(name)
         self.presets_changed.emit()
         self.jobs_edited.emit([job for job in self.jobs if job.editable])
         self.refresh()
 
-    def _delete_preset(self) -> None:
-        name = self.preset_combo.currentText()
-        if name in BUILTIN_PRESETS:
-            QMessageBox.information(self, "プリセットの削除", "組み込みのプリセットは削除できません。")
+    def _delete_preset(self, kind: str) -> None:
+        store = self.stores[kind]
+        name = self.preset_combos[kind].currentText()
+        title = f"{PRESET_LABELS[kind]}プリセットの削除"
+        if name in store.builtin:
+            QMessageBox.information(self, title, "組み込みのプリセットは削除できません。")
             return
-        if QMessageBox.question(self, "プリセットの削除",
+        if QMessageBox.question(self, title,
                                 f"「{name}」を削除しますか？") != QMessageBox.StandardButton.Yes:
             return
-        self.presets.remove(name)
+        store.remove(name)
         self.reload_presets()
         self.presets_changed.emit()
         self.refresh()

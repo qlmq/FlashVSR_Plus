@@ -16,7 +16,7 @@ from inference import (
 )
 from inference.console import Console, format_bytes, format_clock
 from inference.timing import ChunkProgress
-from inference.output import add_video_encoder_args, video_encoder_from_args
+from inference.output import CODECS, add_video_encoder_args, video_encoder_from_args
 from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_config_for_mode
 
 
@@ -35,8 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-name", default=None,
-        help="output file name; .mp4 is added when it has no extension "
-             "(default: <input name>-flashvsrp.mp4)",
+        help="output file name; the codec's extension (.mp4, .mkv for ffv1) is added "
+             "when it has none "
+             "(default: <input name>-flashvsrp.mp4 / .mkv)",
     )
     parser.add_argument(
         "--height", type=int, default=None,
@@ -384,13 +385,7 @@ _FRAME_COUNTS: dict[str, tuple[int, bool] | None] = {}
 
 
 def _encoder_summary(encoder) -> str:
-    quality = "cq" if encoder.codec == "hevc_nvenc" else "crf"
-    parts = [encoder.codec, encoder.resolved_preset]
-    if encoder.resolved_tune not in ("none", ""):
-        parts.append(encoder.resolved_tune)
-    parts.append(f"{quality} {encoder.resolved_quality:g}")
-    parts.append(encoder.resolved_pixel_format)
-    return " · ".join(parts)
+    return encoder.summary()
 
 
 def _total_ram_gib() -> float | None:
@@ -429,15 +424,17 @@ def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
 
 def resolve_output_path(args: argparse.Namespace) -> Path:
     """--output wins; otherwise --output-dir / --output-name with defaults
-    next to the input as ``<input stem>-flashvsrp.mp4``."""
+    next to the input as ``<input stem>-flashvsrp<ext>``, where the extension
+    follows the codec (.mp4, or .mkv for ffv1)."""
     source = Path(args.input).expanduser().resolve()
     if args.output:
         output = Path(args.output).expanduser().resolve()
     else:
         folder = Path(args.output_dir).expanduser() if args.output_dir else source.parent
-        name = args.output_name or f"{source.stem}{OUTPUT_SUFFIX}.mp4"
+        extension = CODECS[args.video_codec].extension
+        name = args.output_name or f"{source.stem}{OUTPUT_SUFFIX}{extension}"
         if not Path(name).suffix:
-            name += ".mp4"
+            name += extension
         output = (folder / name).resolve()
     if output == source:
         raise SystemExit(f"Output would overwrite the input file: {output}")

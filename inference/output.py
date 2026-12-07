@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): HEVC NVENC / x265 encoder settings, 10-bit and
-#   BT.709 output, threaded writer.
+# Modified from the original FlashVSR+ (2026): HEVC / H.264 (NVENC, x265, x264) and FFV1
+#   encoder settings, 10-bit and BT.709 output, threaded writer.
 """Inference output serialization helpers."""
 
 from __future__ import annotations
@@ -20,31 +20,82 @@ import numpy as np
 import torch
 
 
-VIDEO_CODECS = ("hevc_nvenc", "libx265")
-DEFAULT_VIDEO_CODEC = "hevc_nvenc"
-# Containers that understand the "hvc1" sample entry (needed by Apple players).
-HVC1_CONTAINERS = (".mp4", ".mov", ".m4v")
-
-X265_PRESETS = (
+X26X_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
 )
+X265_PRESETS = X26X_PRESETS  # x264 uses the same names
 X265_TUNES = ("none", "grain", "psnr", "ssim", "fastdecode", "zerolatency", "animation")
+X264_TUNES = (
+    "none", "film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode",
+    "zerolatency",
+)
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
 NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
-# 10-bit is spelled differently per encoder: x265 takes planar yuv420p10le,
-# NVENC takes semi-planar p010le. Both are accepted on the CLI and mapped.
-PIXEL_FORMATS = ("yuv420p10le", "p010le", "yuv420p", "yuv422p10le", "yuv444p10le")
-_NVENC_PIXEL_FORMATS = {"yuv420p10le": "p010le", "p010le": "p010le", "yuv420p": "yuv420p"}
-_X265_PIXEL_FORMATS = {
+H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")  # uhq is HEVC / AV1 only
+
+
+@dataclass(frozen=True)
+class CodecSpec:
+    """What one ``--video-codec`` accepts and defaults to."""
+
+    family: str                      # nvenc | x264 | x265 | ffv1
+    presets: tuple[str, ...]
+    tunes: tuple[str, ...]
+    # Accepted --video-pix-fmt names -> the encoder's own pixel format.
+    # 10-bit is spelled differently per encoder (NVENC: semi-planar p010le).
+    pixel_formats: dict[str, str]
+    pixel_format: str                # default (an accepted name)
+    preset: str | None               # None: not applicable (lossless FFV1)
+    quality: float | None
+    tune: str | None
+    extension: str                   # default output container
+    hevc: bool = False               # needs the "hvc1" tag in MP4/MOV
+    threads: int | None = None       # x265 pool / x264, FFV1 threads; 0 = ffmpeg's auto
+
+    @property
+    def lossless(self) -> bool:
+        return self.family == "ffv1"
+
+
+_NVENC_HEVC_FORMATS = {"yuv420p10le": "p010le", "p010le": "p010le", "yuv420p": "yuv420p"}
+# 10-bit H.264 NVENC needs an RTX 50 series GPU; the preflight test encode
+# reports it on older GPUs.
+_NVENC_H264_FORMATS = {
+    "yuv420p": "yuv420p", "yuv444p": "yuv444p", "yuv420p10le": "p010le", "p010le": "p010le",
+}
+_X26X_FORMATS = {
     "yuv420p10le": "yuv420p10le", "p010le": "yuv420p10le", "yuv420p": "yuv420p",
     "yuv422p10le": "yuv422p10le", "yuv444p10le": "yuv444p10le",
 }
+_X264_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
+_FFV1_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
 
 # Per-codec defaults, aimed at maximum practical quality for live action.
+# H.264 defaults to 8-bit 4:2:0, the format every player decodes.
+CODECS: dict[str, CodecSpec] = {
+    "hevc_nvenc": CodecSpec("nvenc", NVENC_PRESETS, NVENC_TUNES, _NVENC_HEVC_FORMATS,
+                            "yuv420p10le", "p7", 16.0, "uhq", ".mp4", hevc=True),
+    "libx265": CodecSpec("x265", X26X_PRESETS, X265_TUNES, _X26X_FORMATS,
+                         "yuv420p10le", "slow", 16.0, "none", ".mp4", hevc=True, threads=32),
+    "h264_nvenc": CodecSpec("nvenc", NVENC_PRESETS, H264_NVENC_TUNES, _NVENC_H264_FORMATS,
+                            "yuv420p", "p7", 16.0, "hq", ".mp4"),
+    "libx264": CodecSpec("x264", X26X_PRESETS, X264_TUNES, _X264_FORMATS,
+                         "yuv420p", "slow", 16.0, "film", ".mp4", threads=32),
+    # Lossless intra-only archive / editing format; MP4 players rarely know it.
+    "ffv1": CodecSpec("ffv1", (), (), _FFV1_FORMATS,
+                      "yuv420p10le", None, None, None, ".mkv", threads=0),
+}
+VIDEO_CODECS = tuple(CODECS)
+DEFAULT_VIDEO_CODEC = "hevc_nvenc"
+# Containers that understand the "hvc1" sample entry (needed by Apple players).
+HVC1_CONTAINERS = (".mp4", ".mov", ".m4v")
+PIXEL_FORMATS = tuple(dict.fromkeys(f for spec in CODECS.values() for f in spec.pixel_formats))
 CODEC_DEFAULTS = {
-    "hevc_nvenc": {"preset": "p7", "quality": 16.0, "tune": "hq"},
-    "libx265": {"preset": "slow", "quality": 16.0, "tune": "none"},
+    codec: {"preset": spec.preset, "quality": spec.quality, "tune": spec.tune,
+            "pixel_format": spec.pixel_format, "extension": spec.extension,
+            "threads": spec.threads}
+    for codec, spec in CODECS.items()
 }
 
 # Live-action oriented x265 tuning applied on top of the preset:
@@ -64,11 +115,26 @@ DEFAULT_X265_TUNING = (
     "bframes=8",
 )
 
+# x264 counterpart (on top of the preset and the default "film" tune, which
+# already lowers deblocking and keeps psy-rd for grain).
+DEFAULT_X264_TUNING = (
+    "aq-mode=3",
+    "rc-lookahead=60",
+    "bframes=8",
+)
+
+# FFV1 version 3: range coder with the large context model (smaller files),
+# every frame a keyframe, 24 slices encoded in parallel, each with a CRC.
+FFV1_OPTIONS = (
+    "-level", "3", "-coder", "1", "-context", "1", "-g", "1", "-slices", "24",
+    "-slicecrc", "1",
+)
+
 # NVENC options applied on top of the preset (constant-quality VBR):
 # - multipass fullres: full-resolution second pass for better bit allocation
 # - spatial/temporal AQ: protect flat areas and static detail
 # - rc-lookahead 20: modest lookahead, a few hundred MB of VRAM at 4K
-# - bf 4: B-frames (supported for HEVC on Turing and newer)
+# - bf 4: B-frames (supported for H.264 and, on Turing and newer, HEVC)
 # Each entry lists the accepted spellings of a private hevc_nvenc option; they
 # differ between ffmpeg builds, so the one this ffmpeg knows is picked at run
 # time and unsupported options are skipped with a warning.
@@ -128,38 +194,47 @@ _COLOR_FILTER = (
 
 @dataclass(frozen=True)
 class VideoEncoderConfig:
-    """HEVC settings for the final output video.
+    """Settings for the final output video.
 
-    ``preset``, ``quality`` and ``tune`` default per codec (see
-    CODEC_DEFAULTS) when left as None. ``quality`` is CRF for libx265 and CQ
-    for hevc_nvenc. ``x265_params`` is appended after the built-in x265
-    tuning; ``nvenc_options`` (raw ffmpeg options, e.g. "-bf 3") is appended
-    after the built-in NVENC options. In both cases the later value wins.
+    ``preset``, ``quality``, ``tune`` and ``pixel_format`` default per codec
+    (see CODECS) when left as None. ``quality`` is CQ for the NVENC encoders
+    and CRF for x264 / x265; FFV1 is lossless and takes none of the three.
+    ``x265_params`` / ``x264_params`` are appended after the built-in tuning,
+    ``nvenc_options`` (raw ffmpeg options, e.g. "-bf 3") after the built-in
+    NVENC options; in every case the later value wins. ``threads`` sizes the
+    x265 pool and the x264 / FFV1 threads (None: the codec's default, 32 for
+    x264 / x265 on a 16C/32T CPU and 0 = ffmpeg's automatic count for FFV1).
     """
 
     codec: str = DEFAULT_VIDEO_CODEC
     preset: str | None = None
     quality: float | None = None
     tune: str | None = None
-    pixel_format: str = "yuv420p10le"
-    threads: int = 32
+    pixel_format: str | None = None
+    threads: int | None = None
     x265_params: str = ""
+    x264_params: str = ""
     nvenc_options: str = ""
+
+    @property
+    def spec(self) -> CodecSpec:
+        return CODECS[self.codec]
 
     def _resolved(self, key: str):
         value = getattr(self, key)
-        return CODEC_DEFAULTS[self.codec][key] if value is None else value
+        return getattr(self.spec, key) if value is None else value
 
     @property
-    def resolved_preset(self) -> str:
+    def resolved_preset(self) -> str | None:
         return self._resolved("preset")
 
     @property
-    def resolved_quality(self) -> float:
-        return float(self._resolved("quality"))
+    def resolved_quality(self) -> float | None:
+        value = self._resolved("quality")
+        return None if value is None else float(value)
 
     @property
-    def resolved_tune(self) -> str:
+    def resolved_tune(self) -> str | None:
         return self._resolved("tune")
 
     @property
@@ -169,37 +244,55 @@ class VideoEncoderConfig:
 
     @property
     def resolved_pixel_format(self) -> str:
-        table = _NVENC_PIXEL_FORMATS if self.codec == "hevc_nvenc" else _X265_PIXEL_FORMATS
-        return table[self.pixel_format]
+        return self.spec.pixel_formats[self._resolved("pixel_format")]
+
+    @property
+    def resolved_threads(self) -> int | None:
+        return self._resolved("threads")
+
+    @property
+    def extension(self) -> str:
+        return self.spec.extension
 
     def validate(self) -> None:
-        if self.codec not in VIDEO_CODECS:
+        if self.codec not in CODECS:
             raise ValueError(f"codec must be one of {VIDEO_CODECS}, got {self.codec!r}")
-        nvenc = self.codec == "hevc_nvenc"
-        presets = NVENC_PRESETS if nvenc else X265_PRESETS
-        tunes = NVENC_TUNES if nvenc else X265_TUNES
-        formats = _NVENC_PIXEL_FORMATS if nvenc else _X265_PIXEL_FORMATS
-        if self.resolved_preset not in presets:
+        spec = self.spec
+        if spec.lossless:
+            given = [name for name, value in (("preset", self.preset), ("quality", self.quality),
+                                              ("tune", self.tune)) if value is not None]
+            if given:
+                raise ValueError(f"{self.codec} is lossless; {', '.join(given)} does not apply")
+        else:
+            if self.resolved_preset not in spec.presets:
+                raise ValueError(
+                    f"{self.codec} preset must be one of {spec.presets}, "
+                    f"got {self.resolved_preset!r}"
+                )
+            if self.resolved_tune not in spec.tunes:
+                raise ValueError(
+                    f"{self.codec} tune must be one of {spec.tunes}, got {self.resolved_tune!r}"
+                )
+            if not 0 <= self.resolved_quality <= 51:
+                raise ValueError(f"quality must be in [0, 51], got {self.resolved_quality}")
+        if self._resolved("pixel_format") not in spec.pixel_formats:
             raise ValueError(
-                f"{self.codec} preset must be one of {presets}, got {self.resolved_preset!r}"
-            )
-        if self.resolved_tune not in tunes:
-            raise ValueError(
-                f"{self.codec} tune must be one of {tunes}, got {self.resolved_tune!r}"
-            )
-        if self.pixel_format not in formats:
-            raise ValueError(
-                f"{self.codec} pixel format must be one of {tuple(formats)}, "
+                f"{self.codec} pixel format must be one of {tuple(spec.pixel_formats)}, "
                 f"got {self.pixel_format!r}"
             )
-        if not 0 <= self.resolved_quality <= 51:
-            raise ValueError(f"quality must be in [0, 51], got {self.resolved_quality}")
-        if self.threads < 1:
-            raise ValueError(f"threads must be >= 1, got {self.threads}")
+        if self.resolved_threads is not None and self.resolved_threads < (
+                1 if spec.family == "x265" else 0):
+            raise ValueError(f"threads must be >= 1 for x265, >= 0 (0 = auto) otherwise, "
+                             f"got {self.resolved_threads}")
 
     def x265_param_string(self) -> str:
-        params = [f"pools={self.threads}", *DEFAULT_X265_TUNING]
+        params = [f"pools={self.resolved_threads}", *DEFAULT_X265_TUNING]
         params += [p.strip() for p in self.x265_params.split(":") if p.strip()]
+        return ":".join(params)
+
+    def x264_param_string(self) -> str:
+        params = [f"threads={self.resolved_threads}", *DEFAULT_X264_TUNING]
+        params += [p.strip() for p in self.x264_params.split(":") if p.strip()]
         return ":".join(params)
 
     def _nvenc_default_args(self) -> list[str]:
@@ -213,19 +306,24 @@ class VideoEncoderConfig:
         for names, value in DEFAULT_NVENC_OPTIONS:
             name = next((n for n in names if n in available), None)
             if name is None:
-                if not self._warned(names[0]):
+                if not self._warned(f"{self.codec}:{names[0]}"):
                     _warn(f"{self.codec}: this ffmpeg has no '-{names[0]}' option; skipped")
                 continue
             args += [f"-{name}", value]
         return args + list(GENERIC_NVENC_OPTIONS)
 
+    def _nvenc_profile(self) -> str:
+        if self.spec.hevc:
+            return "main10" if self.resolved_pixel_format == "p010le" else "main"
+        return {"p010le": "high10", "yuv444p": "high444p"}.get(self.resolved_pixel_format, "high")
+
     def _tune_supported(self) -> bool:
-        if self.codec != "hevc_nvenc":
+        if self.spec.family != "nvenc":
             return True
         help_text = _encoder_help(self.codec)
         if help_text is None or "tune" in _encoder_option_names(help_text):
             return True
-        if not self._warned("tune"):
+        if not self._warned(f"{self.codec}:tune"):
             _warn(f"{self.codec}: this ffmpeg has no '-tune' option; skipped")
         return False
 
@@ -243,7 +341,7 @@ class VideoEncoderConfig:
             imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=1",
             "-c:v", self.codec, "-pix_fmt", self.resolved_pixel_format,
-            *self.output_params(Path("preflight.mkv")),
+            *self.output_params(Path("preflight" + self.extension)),
             "-f", "null", "-",
         ]
         completed = subprocess.run(
@@ -256,41 +354,65 @@ class VideoEncoderConfig:
             )
 
     def output_params(self, destination: Path) -> list[str]:
-        params = ["-vf", _COLOR_FILTER, "-preset", self.resolved_preset]
-        if self.codec == "hevc_nvenc":
-            profile = "main10" if self.resolved_pixel_format == "p010le" else "main"
+        params = ["-vf", _COLOR_FILTER]
+        family = self.spec.family
+        if family == "ffv1":
+            params += [*FFV1_OPTIONS, "-threads", str(self.resolved_threads)]
+        elif family == "nvenc":
             params += [
-                "-profile:v", profile,
+                "-preset", self.resolved_preset,
+                "-profile:v", self._nvenc_profile(),
                 "-cq", f"{self.resolved_quality:g}",
                 *self._nvenc_default_args(),
                 *shlex.split(self.nvenc_options),
             ]
-        else:
+        elif family == "x265":
             params += [
+                "-preset", self.resolved_preset,
                 "-crf", f"{self.resolved_quality:g}",
                 "-x265-params", self.x265_param_string(),
             ]
-        if self.resolved_tune != "none" and self._tune_supported():
-            params += ["-tune", self.resolved_tune]
-        if destination.suffix.lower() in HVC1_CONTAINERS:
+        else:
+            params += [
+                "-preset", self.resolved_preset,
+                "-crf", f"{self.resolved_quality:g}",
+                "-x264-params", self.x264_param_string(),
+            ]
+        tune = self.resolved_tune
+        if tune not in (None, "none") and self._tune_supported():
+            params += ["-tune", tune]
+        if self.spec.hevc and destination.suffix.lower() in HVC1_CONTAINERS:
             params += ["-tag:v", "hvc1"]
         return params
 
     def describe(self) -> dict[str, Any]:
-        info = {
-            "codec": self.codec,
-            "pixel_format": self.resolved_pixel_format,
-            "preset": self.resolved_preset,
-            "quality": self.resolved_quality,
-            "tune": self.resolved_tune,
-        }
-        if self.codec == "hevc_nvenc":
+        info = {"codec": self.codec, "pixel_format": self.resolved_pixel_format}
+        family = self.spec.family
+        if family == "ffv1":
+            info["lossless"] = True
+            return info
+        info.update(preset=self.resolved_preset, quality=self.resolved_quality,
+                    tune=self.resolved_tune)
+        if family == "nvenc":
             info["nvenc_options"] = " ".join(
                 [*self._nvenc_default_args(), *shlex.split(self.nvenc_options)]
             )
-        else:
+        elif family == "x265":
             info["x265_params"] = self.x265_param_string()
+        else:
+            info["x264_params"] = self.x264_param_string()
         return info
+
+    def summary(self) -> str:
+        """One line for the console, e.g. 'hevc_nvenc · p7 · uhq · cq 16 · p010le'."""
+        if self.spec.lossless:
+            return f"{self.codec} · lossless · {self.resolved_pixel_format}"
+        parts = [self.codec, self.resolved_preset]
+        if self.resolved_tune not in (None, "none"):
+            parts.append(self.resolved_tune)
+        quality = "cq" if self.spec.family == "nvenc" else "crf"
+        parts += [f"{quality} {self.resolved_quality:g}", self.resolved_pixel_format]
+        return " · ".join(parts)
 
 
 def tensor_to_uint8_frame(
@@ -539,6 +661,8 @@ def mux_source_audio(
     video_path: str | Path,
     source_path: str | Path,
     destination: str | Path,
+    *,
+    codec: str = DEFAULT_VIDEO_CODEC,
 ) -> None:
     """Copy the source audio stream when one exists, otherwise keep video-only."""
     video_path = Path(video_path)
@@ -558,8 +682,10 @@ def mux_source_audio(
         "-shortest",
     ]
     if destination.suffix.lower() in HVC1_CONTAINERS:
-        # Stream copy does not keep the codec tag; set hvc1 again here.
-        command += ["-tag:v", "hvc1", "-movflags", "+faststart"]
+        if CODECS[codec].hevc:
+            # Stream copy does not keep the codec tag; set hvc1 again here.
+            command += ["-tag:v", "hvc1"]
+        command += ["-movflags", "+faststart"]
     command.append(str(destination))
     completed = subprocess.run(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -574,35 +700,44 @@ def mux_source_audio(
 def add_video_encoder_args(parser) -> None:
     """Register the output video encoding options on an argparse parser."""
     defaults = VideoEncoderConfig()
-    nv, x = CODEC_DEFAULTS["hevc_nvenc"], CODEC_DEFAULTS["libx265"]
-    group = parser.add_argument_group("output video encoding (HEVC)")
+
+    def per_codec(key: str) -> str:
+        values = ((codec, getattr(spec, key)) for codec, spec in CODECS.items())
+        return ", ".join(f"{codec} {value:g}" if isinstance(value, float) else f"{codec} {value}"
+                         for codec, value in values if value is not None)
+
+    group = parser.add_argument_group("output video encoding")
     group.add_argument(
         "--video-codec", choices=VIDEO_CODECS, default=defaults.codec,
-        help=f"HEVC encoder: GPU hevc_nvenc or CPU libx265 (default: {defaults.codec})",
+        help="encoder: GPU hevc_nvenc / h264_nvenc, CPU libx265 / libx264, or lossless "
+             f"ffv1 (written as .mkv by default) (default: {defaults.codec})",
     )
     group.add_argument(
-        "--video-preset", choices=NVENC_PRESETS + X265_PRESETS, default=None,
-        help=f"encoder preset; p1-p7 for hevc_nvenc, ultrafast-placebo for libx265 "
-             f"(default: {nv['preset']} / {x['preset']})",
+        "--video-preset", choices=NVENC_PRESETS + X26X_PRESETS, default=None,
+        help=f"encoder preset; p1-p7 for NVENC, ultrafast-placebo for x264 / x265; "
+             f"not for ffv1 (default: {per_codec('preset')})",
     )
     group.add_argument(
         "--video-quality", "--video-crf", dest="video_quality", type=float, default=None,
-        help=f"CQ for hevc_nvenc, CRF for libx265; lower is higher quality "
-             f"(default: {nv['quality']:g} / {x['quality']:g})",
+        help=f"CQ for NVENC, CRF for x264 / x265; lower is higher quality; not for ffv1 "
+             f"(default: {per_codec('quality')})",
     )
     group.add_argument(
-        "--video-tune", choices=tuple(dict.fromkeys(NVENC_TUNES + X265_TUNES)), default=None,
-        help=f"encoder tune; hq/uhq/... for hevc_nvenc, grain/... for libx265 "
-             f"(default: {nv['tune']} / {x['tune']})",
+        "--video-tune",
+        choices=tuple(dict.fromkeys(NVENC_TUNES + X265_TUNES + X264_TUNES)), default=None,
+        help=f"encoder tune; hq/uhq/... for NVENC (uhq: HEVC only), film/grain/... for "
+             f"x264, grain/... for x265; not for ffv1 (default: {per_codec('tune')})",
     )
     group.add_argument(
-        "--video-pix-fmt", choices=PIXEL_FORMATS, default=defaults.pixel_format,
-        help="output pixel format; 10-bit reduces banding, mapped to p010le for "
-             f"hevc_nvenc (default: {defaults.pixel_format})",
+        "--video-pix-fmt", choices=PIXEL_FORMATS, default=None,
+        help="output pixel format; 10-bit reduces banding, mapped to p010le for NVENC; "
+             "10-bit H.264 NVENC needs an RTX 50 series GPU "
+             f"(default: {per_codec('pixel_format')})",
     )
     group.add_argument(
-        "--video-threads", type=int, default=defaults.threads,
-        help=f"libx265 thread pool size (default: {defaults.threads} for 16C/32T)",
+        "--video-threads", type=int, default=None,
+        help="libx265 thread pool size, libx264 / ffv1 threads; 0 = automatic "
+             f"(not for libx265) (default: {per_codec('threads')})",
     )
     group.add_argument(
         "--x265-params", default=defaults.x265_params,
@@ -610,9 +745,15 @@ def add_video_encoder_args(parser) -> None:
              f"tuning ({':'.join(DEFAULT_X265_TUNING)})",
     )
     group.add_argument(
+        "--x264-params", default=defaults.x264_params,
+        help="extra libx264 parameters 'key=value:key=value', overriding the built-in "
+             f"tuning ({':'.join(DEFAULT_X264_TUNING)})",
+    )
+    group.add_argument(
         "--nvenc-options", default=defaults.nvenc_options,
-        help="extra raw ffmpeg options for hevc_nvenc, e.g. \"-bf 3 -rc-lookahead 32\", "
-             f"overriding the built-in options ({_default_nvenc_summary()})",
+        help="extra raw ffmpeg options for hevc_nvenc / h264_nvenc, e.g. "
+             "\"-bf 3 -rc-lookahead 32\", overriding the built-in options "
+             f"({_default_nvenc_summary()})",
     )
 
 
@@ -625,6 +766,7 @@ def video_encoder_from_args(args) -> VideoEncoderConfig:
         pixel_format=args.video_pix_fmt,
         threads=args.video_threads,
         x265_params=args.x265_params,
+        x264_params=getattr(args, "x264_params", ""),
         nvenc_options=args.nvenc_options,
     )
     encoder.validate()

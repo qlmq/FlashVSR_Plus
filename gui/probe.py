@@ -122,9 +122,13 @@ def output_path(input_path: str, values: dict) -> Path:
     if values.get("output"):
         return Path(values["output"])
     folder = Path(values["output_dir"]) if values.get("output_dir") else source.parent
-    name = values.get("output_name") or f"{source.stem}{OUTPUT_SUFFIX}.mp4"
+    from gui.options import CODECS
+
+    codec = values.get("video_codec") or "hevc_nvenc"
+    extension = CODECS.get(codec, CODECS["hevc_nvenc"])["extension"]
+    name = values.get("output_name") or f"{source.stem}{OUTPUT_SUFFIX}{extension}"
     if not Path(name).suffix:
-        name += ".mp4"
+        name += extension
     return folder / name
 
 

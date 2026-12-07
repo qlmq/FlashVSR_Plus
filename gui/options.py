@@ -13,15 +13,45 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
-X265_PRESETS = (
+X26X_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
 )
 NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
+H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")
 X265_TUNES = ("none", "grain", "psnr", "ssim", "fastdecode", "zerolatency", "animation")
-CODEC_DEFAULTS = {
-    "hevc_nvenc": {"preset": "p7", "quality": 16.0, "tune": "hq"},
-    "libx265": {"preset": "slow", "quality": 16.0, "tune": "none"},
+X264_TUNES = (
+    "none", "film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode",
+    "zerolatency",
+)
+_X26X_FORMATS = ("yuv420p10le", "p010le", "yuv420p", "yuv422p10le", "yuv444p10le")
+# Mirrors inference.output.CODECS (check_options compares them).
+CODECS = {
+    "hevc_nvenc": {"family": "nvenc", "presets": NVENC_PRESETS, "tunes": NVENC_TUNES,
+                   "pixel_formats": ("yuv420p10le", "p010le", "yuv420p"),
+                   "preset": "p7", "quality": 16.0, "tune": "uhq",
+                   "pixel_format": "yuv420p10le", "extension": ".mp4", "threads": None},
+    "libx265": {"family": "x265", "presets": X26X_PRESETS, "tunes": X265_TUNES,
+                "pixel_formats": _X26X_FORMATS,
+                "preset": "slow", "quality": 16.0, "tune": "none",
+                "pixel_format": "yuv420p10le", "extension": ".mp4", "threads": 32},
+    "h264_nvenc": {"family": "nvenc", "presets": NVENC_PRESETS, "tunes": H264_NVENC_TUNES,
+                   "pixel_formats": ("yuv420p", "yuv444p", "yuv420p10le", "p010le"),
+                   "preset": "p7", "quality": 16.0, "tune": "hq",
+                   "pixel_format": "yuv420p", "extension": ".mp4", "threads": None},
+    "libx264": {"family": "x264", "presets": X26X_PRESETS, "tunes": X264_TUNES,
+                "pixel_formats": _X26X_FORMATS + ("yuv444p",),
+                "preset": "slow", "quality": 16.0, "tune": "film",
+                "pixel_format": "yuv420p", "extension": ".mp4", "threads": 32},
+    "ffv1": {"family": "ffv1", "presets": (), "tunes": (),
+             "pixel_formats": _X26X_FORMATS + ("yuv444p",),
+             "preset": None, "quality": None, "tune": None,
+             "pixel_format": "yuv420p10le", "extension": ".mkv", "threads": 0},
+}
+CODEC_LABELS = {
+    "hevc_nvenc": "hevc_nvenc（HEVC・GPU）", "libx265": "libx265（HEVC・CPU）",
+    "h264_nvenc": "h264_nvenc（H.264・GPU）", "libx264": "libx264（H.264・CPU）",
+    "ffv1": "ffv1（ロスレス・.mkv）",
 }
 SPLIT_LABELS = {"none": "なし", "tile": "tile（タイル分割）", "full_frame": "full-frame（分割なし4K）"}
 
@@ -42,6 +72,7 @@ class Option:
     help: str = ""
     enabled: Callable[[dict], bool] | None = None
     excludes: tuple = ()        # bool options switched off when this one is switched on
+    resets: tuple = ()          # options put back to their default when this one changes
 
     def choices_for(self, values: dict) -> tuple:
         return self.choices(values) if callable(self.choices) else self.choices
@@ -55,14 +86,31 @@ def _split(values: dict) -> str:
 
 
 def _codec(values: dict) -> str:
-    return values.get("video_codec", "hevc_nvenc")
+    codec = values.get("video_codec") or "hevc_nvenc"
+    return codec if codec in CODECS else "hevc_nvenc"
+
+
+def _spec(values: dict) -> dict:
+    return CODECS[_codec(values)]
+
+
+def _family(values: dict) -> str:
+    return _spec(values)["family"]
 
 
 def _codec_default(key: str) -> Callable[[dict], str]:
     def text(values: dict) -> str:
-        return f"既定（{CODEC_DEFAULTS[_codec(values)][key]:g}）" if key == "quality" else \
-            f"既定（{CODEC_DEFAULTS[_codec(values)][key]}）"
+        value = _spec(values)[key]
+        if value is None:
+            return "（ロスレスのため不要）"
+        if key == "threads" and value == 0:
+            return "既定（自動）"
+        return f"既定（{value:g}）" if isinstance(value, float) else f"既定（{value}）"
     return text
+
+
+def _output_name_placeholder(values: dict) -> str:
+    return f"（入力名-flashvsrp{_spec(values)['extension']}）"
 
 
 # (group title, collapsed by default)
@@ -82,8 +130,8 @@ OPTIONS: tuple[Option, ...] = (
            placeholder="（入力と同じフォルダ）",
            enabled=lambda v: not v.get("output")),
     Option("output_name", "ファイル名", "出力", "str", None, "--output-name", nullable=True,
-           placeholder="（入力名-flashvsrp.mp4）",
-           help="拡張子がなければ .mp4 を付けます",
+           placeholder=_output_name_placeholder,
+           help="拡張子がなければコーデックの既定（.mp4、ffv1 は .mkv）を付けます",
            enabled=lambda v: not v.get("output")),
     Option("output", "出力パス（直接指定）", "出力", "file", None, "--output", nullable=True,
            placeholder="（指定するとフォルダ・ファイル名より優先）"),
@@ -162,26 +210,36 @@ OPTIONS: tuple[Option, ...] = (
            and v.get("temporal_merge", "gaussian") == "gaussian"),
     # -- encoding -------------------------------------------------------------
     Option("video_codec", "コーデック", "エンコード", "choice", "hevc_nvenc", "--video-codec",
-           choices=("hevc_nvenc", "libx265")),
+           choices=tuple(CODECS), choice_labels=CODEC_LABELS,
+           # Settings of one codec rarely suit another (CQ vs CRF, 10-bit H.264).
+           resets=("video_preset", "video_quality", "video_tune", "video_pix_fmt")),
     Option("video_preset", "preset", "エンコード", "choice", None, "--video-preset",
            nullable=True, placeholder=_codec_default("preset"),
-           choices=lambda v: NVENC_PRESETS if _codec(v) == "hevc_nvenc" else X265_PRESETS),
+           choices=lambda v: _spec(v)["presets"],
+           enabled=lambda v: _family(v) != "ffv1"),
     Option("video_quality", "品質（CQ/CRF）", "エンコード", "float", None, "--video-quality",
-           nullable=True, placeholder=_codec_default("quality"), help="小さいほど高画質"),
+           nullable=True, placeholder=_codec_default("quality"), help="小さいほど高画質",
+           enabled=lambda v: _family(v) != "ffv1"),
     Option("video_tune", "tune", "エンコード", "choice", None, "--video-tune",
            nullable=True, placeholder=_codec_default("tune"),
-           choices=lambda v: NVENC_TUNES if _codec(v) == "hevc_nvenc" else X265_TUNES),
-    Option("video_pix_fmt", "ピクセル形式", "エンコード", "choice", "yuv420p10le",
-           "--video-pix-fmt",
-           choices=("yuv420p10le", "p010le", "yuv420p", "yuv422p10le", "yuv444p10le")),
-    Option("video_threads", "スレッド", "エンコード", "int", 32, "--video-threads",
-           enabled=lambda v: _codec(v) == "libx265"),
+           choices=lambda v: _spec(v)["tunes"],
+           enabled=lambda v: _family(v) != "ffv1"),
+    Option("video_pix_fmt", "ピクセル形式", "エンコード", "choice", None, "--video-pix-fmt",
+           nullable=True, placeholder=_codec_default("pixel_format"),
+           choices=lambda v: _spec(v)["pixel_formats"],
+           help="h264_nvenc の 10bit は RTX 50 シリーズが必要"),
+    Option("video_threads", "スレッド", "エンコード", "int", None, "--video-threads",
+           nullable=True, placeholder=_codec_default("threads"),
+           help="0 = 自動（libx265 以外）", enabled=lambda v: _family(v) != "nvenc"),
     Option("nvenc_options", "NVENC追加オプション", "エンコード", "str", "", "--nvenc-options",
            placeholder="例: -bf 3 -rc-lookahead 32",
-           enabled=lambda v: _codec(v) == "hevc_nvenc"),
+           enabled=lambda v: _family(v) == "nvenc"),
     Option("x265_params", "x265-params", "エンコード", "str", "", "--x265-params",
            placeholder="例: aq-mode=3:psy-rd=2.0",
-           enabled=lambda v: _codec(v) == "libx265"),
+           enabled=lambda v: _family(v) == "x265"),
+    Option("x264_params", "x264-params", "エンコード", "str", "", "--x264-params",
+           placeholder="例: aq-mode=2:psy-rd=1.0,0.15",
+           enabled=lambda v: _family(v) == "x264"),
     # -- advanced -------------------------------------------------------------
     Option("device", "デバイス", "詳細", "str", "cuda:0", "--device"),
     Option("hardware_profile", "hardware-profile", "詳細", "choice", "auto",
@@ -213,6 +271,19 @@ OPTIONS: tuple[Option, ...] = (
 )
 
 OPTION_BY_KEY = {option.key: option for option in OPTIONS}
+
+# Presets come in two independent kinds: "process" (everything but the
+# encoder) and "encode" (the 'エンコード' group).
+ENCODE_GROUP = "エンコード"
+PRESET_KINDS = ("process", "encode")
+
+
+def preset_kind(key: str) -> str:
+    return "encode" if OPTION_BY_KEY[key].group == ENCODE_GROUP else "process"
+
+
+def preset_keys(kind: str) -> tuple[str, ...]:
+    return tuple(option.key for option in OPTIONS if preset_kind(option.key) == kind)
 
 
 def default_values() -> dict:

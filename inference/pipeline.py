@@ -171,7 +171,8 @@ class FlashVSRInferencePipeline:
             if progress is not None:
                 progress("Video saved")
         if destination is not None and audio_source is not None and encoded_path is not None:
-            mux_source_audio(encoded_path, audio_source, destination)
+            mux_source_audio(encoded_path, audio_source, destination,
+                             codec=video_encoder.codec)
             if temporary_video is not None:
                 temporary_video.unlink(missing_ok=True)
             if artifact is not None:
@@ -312,7 +313,8 @@ class FlashVSRInferencePipeline:
         if destination is not None:
             if audio_source is not None:
                 mux_started = time.perf_counter()
-                mux_source_audio(encoded_path, audio_source, destination)
+                mux_source_audio(encoded_path, audio_source, destination,
+                                 codec=video_encoder.codec)
                 encoded_path.unlink(missing_ok=True)
                 timings["mux"] = time.perf_counter() - mux_started
                 artifact["path"] = str(destination)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 
+from gui.options import CODECS as GUI_CODECS
 from gui.options import OPTIONS, OPTION_BY_KEY, to_args, default_values
 
 # Parser options the GUI handles specially or on purpose does not expose.
@@ -33,10 +34,28 @@ def main() -> int:
             if set(map(str, option.choices)) != set(map(str, action.choices)):
                 problems.append(f"{dest}: choices {option.choices} != CLI {tuple(action.choices)}")
         if action.choices and callable(option.choices):
-            for codec in ("hevc_nvenc", "libx265"):
+            for codec in GUI_CODECS:
                 extra = set(option.choices({"video_codec": codec})) - set(action.choices)
                 if extra:
                     problems.append(f"{dest}: {extra} not accepted by the CLI")
+    # Per-codec choices and defaults must match the encoder table exactly.
+    from inference.output import CODECS
+
+    if set(GUI_CODECS) != set(CODECS):
+        problems.append(f"codecs {tuple(GUI_CODECS)} != CLI {tuple(CODECS)}")
+    for codec, spec in CODECS.items():
+        gui = GUI_CODECS.get(codec, {})
+        expected_spec = {
+            "family": spec.family, "presets": spec.presets, "tunes": spec.tunes,
+            "pixel_formats": tuple(spec.pixel_formats), "preset": spec.preset,
+            "quality": spec.quality, "tune": spec.tune, "pixel_format": spec.pixel_format,
+            "extension": spec.extension, "threads": spec.threads,
+        }
+        for key, value in expected_spec.items():
+            mine = gui.get(key)
+            same = set(mine or ()) == set(value) if isinstance(value, tuple) else mine == value
+            if not same:
+                problems.append(f"{codec} {key}: GUI {mine!r} != CLI {value!r}")
     for option in OPTIONS:
         if option.flag and option.key not in actions:
             problems.append(f"GUI option {option.flag} is not in the CLI parser")
@@ -52,6 +71,19 @@ def main() -> int:
     for key, value in expected.items():
         if getattr(parsed, key) != value:
             problems.append(f"round trip {key}: {getattr(parsed, key)!r} != {value!r}")
+    # Built-in presets set only their own kind's options and must parse.
+    from gui.jobs import BUILTIN_ENCODE_PRESETS, BUILTIN_PRESETS
+    from gui.options import preset_keys
+
+    for kind, builtin in (("process", BUILTIN_PRESETS), ("encode", BUILTIN_ENCODE_PRESETS)):
+        keys = preset_keys(kind)
+        for name, preset in builtin.items():
+            stray = [k for k in preset if k not in keys]
+            if stray:
+                problems.append(f"{kind} preset {name!r} sets other options: {stray}")
+            values = default_values()
+            values.update(preset)
+            parser.parse_args(to_args(values, "in.mp4"))
     for line in problems:
         print("NG", line)
     print("OK" if not problems else f"{len(problems)} problem(s)")

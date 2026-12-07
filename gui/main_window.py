@@ -19,8 +19,9 @@ from gui.jobs import (
     CANCELED, COLUMNS, DONE, FAILED, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS, Job, JobModel, PresetStore,
     format_clock, format_size,
 )
+from gui.options import PRESET_KINDS, sanitize
 from gui.runner import QueueRunner, environment_note
-from gui.settings_panel import SettingsPanel
+from gui.settings_panel import PRESET_LABELS, SettingsPanel
 
 LEVEL_COLORS = {"info": "#1565c0", "ok": "#2e7d32", "warn": "#ef6c00", "error": "#c62828"}
 
@@ -145,7 +146,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("FlashVSR+")
-        self.presets = PresetStore()
+        self.stores = {kind: PresetStore(kind) for kind in PRESET_KINDS}
         self.model = JobModel()
         self.runner = QueueRunner(lambda: self.model.jobs)
         self.pool = QThreadPool(self)
@@ -165,7 +166,7 @@ class MainWindow(QMainWindow):
         self.table.rows_dropped.connect(self._move_selected_to)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
 
-        self.settings_panel = SettingsPanel(self.presets, self)
+        self.settings_panel = SettingsPanel(self.stores, self)
         self.settings_panel.jobs_edited.connect(self._jobs_edited)
         self.settings_panel.presets_changed.connect(self._reload_preset_choices)
 
@@ -258,10 +259,15 @@ class MainWindow(QMainWindow):
         action("待機に戻す", self._requeue)
         bar.addSeparator()
         bar.addWidget(QLabel(" 追加時のプリセット ", self))
-        self.new_preset = QComboBox(self)
-        self.new_preset.setMinimumWidth(140)
-        self.new_preset.currentTextChanged.connect(self._new_preset_changed)
-        bar.addWidget(self.new_preset)
+        self.new_presets: dict[str, QComboBox] = {}
+        for kind in PRESET_KINDS:
+            combo = QComboBox(self)
+            combo.setMinimumWidth(140)
+            combo.setToolTip(f"{PRESET_LABELS[kind]}プリセット")
+            combo.currentTextChanged.connect(
+                lambda name, k=kind: self._new_preset_changed(k, name))
+            bar.addWidget(combo)
+            self.new_presets[kind] = combo
         self._reload_preset_choices()
         spacer = QWidget(self)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -270,18 +276,21 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.queue_label)
 
     def _reload_preset_choices(self) -> None:
-        self.new_preset.blockSignals(True)
-        self.new_preset.clear()
-        self.new_preset.addItems(self.presets.names())
-        self.new_preset.setCurrentText(self.presets.default)
-        self.new_preset.blockSignals(False)
+        for kind, combo in self.new_presets.items():
+            store = self.stores[kind]
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(store.names())
+            combo.setCurrentText(store.default)
+            combo.blockSignals(False)
         self.settings_panel.reload_presets()
         self.settings_panel.refresh()
 
-    def _new_preset_changed(self, name: str) -> None:
-        if name and name != self.presets.default:
-            self.presets.default = name
-            self.presets.save()
+    def _new_preset_changed(self, kind: str, name: str) -> None:
+        store = self.stores[kind]
+        if name and name != store.default:
+            store.default = name
+            store.save()
 
     # -- jobs -------------------------------------------------------------------
     def _add_dialog(self) -> None:
@@ -293,15 +302,19 @@ class MainWindow(QMainWindow):
 
     def add_files(self, paths: list[str]) -> None:
         files = probe.expand_inputs(paths)
-        name = self.new_preset.currentText()
-        values = self.presets.values(name) or {}
-        jobs = [Job(input=path.replace("/", "\\"), values=dict(values), preset=name)
+        names = {kind: combo.currentText() for kind, combo in self.new_presets.items()}
+        values = sanitize({})
+        for kind, name in names.items():
+            self.stores[kind].apply(name, values)
+        jobs = [Job(input=path.replace("/", "\\"), values=dict(values),
+                    preset=names["process"], encode_preset=names["encode"])
                 for path in files]
         self.model.add(jobs)
         for job in jobs:
             self._probe(job)
         if jobs:
-            self.log_event("info", f"{len(jobs)}件追加しました（プリセット: {name}）")
+            self.log_event("info", f"{len(jobs)}件追加しました（プリセット: "
+                                   f"{names['process']} / {names['encode']}）")
             first = self.model.jobs.index(jobs[0])
             self.table.selectRow(first)
         self._schedule_save()
@@ -427,6 +440,7 @@ class MainWindow(QMainWindow):
             rows.append(("出力サイズ", f"{size[0]}×{size[1]}" if size else "（高さか幅を指定してください）"))
         rows.append(("出力先", str(probe.output_path(job.input, job.values))))
         rows.append(("プリセット", job.preset or "-"))
+        rows.append(("エンコード", job.encode_preset or "-"))
         rows.append(("状態", STATUS_LABELS.get(job.status, job.status)))
         result = job.result
         if result:

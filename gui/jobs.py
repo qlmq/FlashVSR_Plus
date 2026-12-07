@@ -11,7 +11,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
-from gui.options import OPTION_BY_KEY, default_values, diff_from_defaults, sanitize
+from gui.options import (
+    OPTION_BY_KEY, default_values, diff_from_defaults, preset_keys, sanitize,
+)
 
 # FLASHVSR_GUI_STATE overrides the folder (e.g. to test without touching the real queue).
 STATE_DIR = Path(os.environ.get("FLASHVSR_GUI_STATE") or Path(__file__).resolve().parent / "state")
@@ -41,7 +43,8 @@ def format_clock(seconds: float | None) -> str:
 class Job:
     input: str
     values: dict
-    preset: str = ""
+    preset: str = ""          # processing preset
+    encode_preset: str = ""   # encoding preset
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: str = WAITING
     produced: int = 0
@@ -90,7 +93,7 @@ class Job:
         values = default_values()
         values.update({k: v for k, v in data.get("values", {}).items() if k in OPTION_BY_KEY})
         job = cls(input=data["input"], values=sanitize(values))
-        for key in ("preset", "id", "status", "produced", "total", "started", "finished",
+        for key in ("preset", "encode_preset", "id", "status", "produced", "total", "started", "finished",
                     "result", "info", "log"):
             if key in data:
                 setattr(job, key, data[key])
@@ -100,7 +103,9 @@ class Job:
 
 
 # ---------------------------------------------------------------------------
-# Presets: stored as differences from the CLI defaults.
+# Presets: stored as differences from the CLI defaults. Processing presets
+# hold every option but the encoder's; encoding presets hold only those, so
+# the two are chosen and applied independently.
 # ---------------------------------------------------------------------------
 
 # The CLI defaults match the original FlashVSR+. "Quality" presets add only
@@ -127,30 +132,69 @@ BUILTIN_PRESETS = {
 }
 
 
+BUILTIN_ENCODE_PRESETS = {
+    # Each codec at its CLI defaults (HEVC NVENC: p7 / uhq / CQ 16 / 10-bit;
+    # H.264: 8-bit 4:2:0; FFV1: lossless 10-bit 4:2:0 in .mkv).
+    "HEVC NVENC": {},
+    "HEVC x265": {"video_codec": "libx265"},
+    "H.264 NVENC": {"video_codec": "h264_nvenc"},
+    "H.264 x264": {"video_codec": "libx264"},
+    "FFV1": {"video_codec": "ffv1"},
+}
+
+_STORES = {
+    # kind: (file name, built-in presets, default preset)
+    "process": ("presets.json", BUILTIN_PRESETS, "4K: Faster"),
+    "encode": ("encode_presets.json", BUILTIN_ENCODE_PRESETS, "HEVC NVENC"),
+}
+
+
 class PresetStore:
-    def __init__(self, path: Path = STATE_DIR / "presets.json"):
-        self.path = path
-        self.presets: dict[str, dict] = dict(BUILTIN_PRESETS)
-        self.default = "4K: Faster"
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.presets.update(data.get("presets", {}))
+    def __init__(self, kind: str = "process", path: Path | None = None):
+        file_name, builtin, default = _STORES[kind]
+        self.kind = kind
+        self.keys = preset_keys(kind)
+        self.builtin = builtin
+        self.path = path or STATE_DIR / file_name
+        self.presets: dict[str, dict] = {name: dict(values) for name, values in builtin.items()}
+        self.default = default
+        if self.path.exists():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            for name, values in data.get("presets", {}).items():
+                self.presets[name] = self._own(values)
             self.default = data.get("default", self.default)
         if self.default not in self.presets:
             self.default = next(iter(self.presets))
+
+    def _own(self, values: dict) -> dict:
+        return {k: v for k, v in values.items() if k in self.keys}
 
     def names(self) -> list[str]:
         return list(self.presets)
 
     def values(self, name: str) -> dict | None:
+        """This kind's options (and only those) as set by preset ``name``."""
         if name not in self.presets:
             return None
         values = default_values()
-        values.update({k: v for k, v in self.presets[name].items() if k in OPTION_BY_KEY})
-        return sanitize(values)
+        values.update(self.presets[name])
+        return self._own(sanitize(values))
+
+    def apply(self, name: str, values: dict) -> bool:
+        """Overwrite this kind's options in a job's ``values``."""
+        preset = self.values(name)
+        if preset is None:
+            return False
+        values.update(preset)
+        sanitize(values)
+        return True
+
+    def matches(self, name: str, values: dict) -> bool:
+        preset = self.values(name)
+        return preset is not None and all(values.get(k) == v for k, v in preset.items())
 
     def put(self, name: str, values: dict) -> None:
-        self.presets[name] = diff_from_defaults(values)
+        self.presets[name] = self._own(diff_from_defaults(values))
         self.save()
 
     def remove(self, name: str) -> None:
