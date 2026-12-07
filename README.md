@@ -65,7 +65,7 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
 - **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm`,
   `--decoder-fusion`, experimental `--int8` / `--fp8` DiT layers,
   SageAttention-style INT8 attention (`--attn-kernel sage_block_sparse`),
-  KV prefetch. About 0.98 fps for
+  KV prefetch. About 1.05 fps for
   1080p to 4K with the fastest settings, against 0.48 fps for the first tiled
   version.
 - **Correct input colors:** input decoded with ffmpeg/zimg using the stream's
@@ -388,14 +388,14 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 0.98 fps, the GUI's 4K: Faster preset): three
+# Fastest measured settings (about 1.05 fps, the GUI's 4K: Faster preset): three
 # full-width tiles, INT8 DiT layers (needs comfy-kitchen), INT8 attention, KV
 # prefetch, fused kernels, FP16 decoder through TensorRT (needs tensorrt),
 # 16-bit input for 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --input-depth auto --attn-kernel sage_block_sparse
+    --input-depth auto --attn-kernel sage_block_sparse --kv-cache-blocks 1
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -623,7 +623,15 @@ Windows.
 
 Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
 `--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
-without prefetch, `cudnn.benchmark`.
+without prefetch, `cudnn.benchmark`, fusing each DiT LayerNorm with the
+residual add before it and the modulation after it in Triton (about 0.5%
+faster, output changed by about 50 dB PSNR).
+
+The stream DiT keeps its residual tensor row-major (`patchify` returns a
+channels-first view; copying it once lets the fused element-wise kernels
+apply and saves a hidden copy before every Linear). The output is
+bit-identical and the DiT time drops by about 10% (4K: Faster settings,
+1.016-1.019 → 1.052 fps).
 
 ### Console report and progress
 

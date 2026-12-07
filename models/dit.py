@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): KV cache offload to reusable pinned buffers, H2D
-#   prefetch, GPU-resident layers.
+#   prefetch, GPU-resident layers, row-major residual stream.
 from __future__ import annotations
 
 import copy
@@ -172,6 +172,11 @@ class FlashVSRDiT(nn.Module):
         time_modulation = self.time_projection(time_embedding).unflatten(1, (6, self.dim))
         context = self.text_embedding(context)
         x, token_shape = self.patchify(x)
+        # patchify returns a channels-first view. Without this copy every
+        # residual tensor inherits that layout, so the fused Triton
+        # element-wise kernels fall back to eager and each Linear input is
+        # copied first. Same values, about 10% less DiT time.
+        x = x.contiguous()
         expected_frames = 4
         if token_shape[0] != expected_frames:
             raise ValueError(
