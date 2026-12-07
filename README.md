@@ -487,7 +487,7 @@ For 10-bit output formats the frames are piped to ffmpeg as 16-bit RGB
 8-bit formats (`--video-pix-fmt yuv420p`) use `rgb24`.
 The default encoder is `hevc_nvenc`, which keeps CPU and RAM usage low and
 needs a few hundred MB of VRAM:
-`-preset p7 -tune uhq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 20 -bf 4 -maxrate 80M -bufsize 160M`.
+`-preset p7 -tune uhq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 32 -b_ref_mode middle -bf 4 -maxrate 80M -bufsize 160M`.
 Without an explicit `-maxrate`, `hevc_nvenc` capped a 4K encode near 21 Mbps
 and ignored the CQ value (CQ 12 to 24 gave identical files, PSNR-Y 44.7 dB
 on a FlashVSR+ output). The 80 Mbps ceiling lets CQ work below it: on the
@@ -717,7 +717,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--video-threads N` | `32` / `0` | x265 thread pool size (`pools`) and x264 threads (`32`, sized for a 16-core / 32-thread CPU); FFV1 threads (`0`: chosen by ffmpeg). `0` means automatic except for x265. |
 | `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
 | `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
-| `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 32"`; they override the built-in options. |
+| `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options. |
 | `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`). |
 
 ## Batch GUI

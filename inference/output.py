@@ -148,7 +148,10 @@ FFV1_OPTIONS = (
 # NVENC options applied on top of the preset (constant-quality VBR):
 # - multipass fullres: full-resolution second pass for better bit allocation
 # - spatial/temporal AQ: protect flat areas and static detail
-# - rc-lookahead 20: modest lookahead, a few hundred MB of VRAM at 4K
+# - rc-lookahead 32: longer lookahead for rate allocation (a few hundred MB of
+#   VRAM at 4K)
+# - b_ref_mode middle: half of the B-frames (AV1: every other one) serve as
+#   references, which helps slow camera motion
 # - bf 4: B-frames (supported for H.264 and, on Turing and newer, HEVC)
 # Each entry lists the accepted spellings of a private hevc_nvenc option; they
 # differ between ffmpeg builds, so the one this ffmpeg knows is picked at run
@@ -159,7 +162,8 @@ DEFAULT_NVENC_OPTIONS = (
     (("spatial-aq", "spatial_aq"), "1"),
     (("temporal-aq", "temporal_aq"), "1"),
     (("aq-strength", "aq_strength"), "8"),
-    (("rc-lookahead", "rc_lookahead"), "20"),
+    (("rc-lookahead", "rc_lookahead"), "32"),
+    (("b_ref_mode", "b-ref-mode"), "middle"),
 )
 # Generic AVCodecContext options, valid for every encoder.
 GENERIC_NVENC_OPTIONS = ("-b:v", "0", "-bf", "4")
@@ -773,7 +777,7 @@ def add_video_encoder_args(parser) -> None:
     group.add_argument(
         "--nvenc-options", default=defaults.nvenc_options,
         help="extra raw ffmpeg options for the NVENC encoders, e.g. "
-             "\"-bf 3 -rc-lookahead 32\", overriding the built-in options "
+             "\"-bf 3 -rc-lookahead 48\", overriding the built-in options "
              f"({_default_nvenc_summary()}; hevc_nvenc also {' '.join(HEVC_NVENC_RATE_LIMIT)})",
     )
 

@@ -243,7 +243,7 @@ OPTIONS: tuple[Option, ...] = (
            nullable=True, placeholder=_codec_default("threads"),
            help="0 = 自動（libx265 以外）", enabled=lambda v: _family(v) != "nvenc"),
     Option("nvenc_options", "NVENC追加オプション", "エンコード", "str", "", "--nvenc-options",
-           placeholder="例: -bf 3 -rc-lookahead 32",
+           placeholder="例: -bf 3 -rc-lookahead 48",
            enabled=lambda v: _family(v) == "nvenc"),
     Option("x265_params", "x265-params", "エンコード", "str", "", "--x265-params",
            placeholder="例: aq-mode=3:psy-rd=2.0",
