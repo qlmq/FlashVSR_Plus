@@ -717,7 +717,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --tile`, 768x3840 tiles, `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
-  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse`.
+  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
