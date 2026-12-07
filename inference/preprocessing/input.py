@@ -127,7 +127,11 @@ def probe_video(path) -> VideoProbe:
     line = next((l for l in completed.stderr.splitlines() if " Video: " in l), None)
     if line is None:
         raise ValueError(f"Could not open input video: {path}")
-    match = re.search(r",\s*([a-z0-9_]+)(?:\(([^)]*)\))?,\s*(\d+)x(\d+)", line)
+    # The details may hold one level of nested parentheses, e.g.
+    # "yuv420p10le(tv, bt709, top coded first (swapped))".
+    match = re.search(
+        r",\s*([a-z0-9_]+)(?:\(((?:[^()]|\([^()]*\))*)\))?,\s*(\d+)x(\d+)", line
+    )
     if match is None:
         raise ValueError(f"Could not parse the video stream of {path}: {line.strip()}")
     pixel_format, details, width, height = match.group(1), match.group(2) or "", int(match.group(3)), int(match.group(4))
