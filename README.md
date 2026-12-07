@@ -389,12 +389,13 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 1.05 fps, the GUI's 4K: Faster preset): three
-# full-width tiles, INT8 DiT layers (needs comfy-kitchen), INT8 attention, KV
-# prefetch, fused kernels, FP16 decoder through TensorRT (needs tensorrt),
-# 16-bit input for 10/12-bit sources
+# Fastest measured settings (about 1.05 fps, the GUI's 4K: Faster preset): tile
+# size chosen per video (three full-width 768x3840 tiles for 16:9, three
+# 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
+# attention, KV prefetch, fused kernels, FP16 decoder through TensorRT (needs
+# tensorrt), 16-bit input for 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
-    --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch \
+    --tile-auto --int8 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
     --input-depth auto --attn-kernel sage_block_sparse --kv-cache-blocks 1
 
@@ -689,7 +690,9 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8 with `--tile` / `--full-frame`, otherwise 128. |
 | `--full-frame` | off | Process the whole frame without tiling. |
 | `--tile` | off | Enable tiled inference. |
-| `--tile-height N` / `--tile-width N` | `1152` / `2048` | Tile size, multiples of 128. |
+| `--tile-height N` / `--tile-width N` | `1152` / `2048` | Tile size, multiples of 128. When the output fits in one tile along an axis, that axis is padded to a multiple of 128 and covered by one tile (cropped after blending), so 768x3840 tiles give three full-width tiles for both 16:9 (3840x2160) and 4:3 (2880x2160, padded to 2944) output. |
+| `--tile-auto` | off | Choose the tile size per video: the fewest pixels processed by the DiT and the decoder (tile count x (tile area + decoder sub-tile area), overlaps and padding included), shortest side at least 512, ties to fewer tiles. `--tile-height` / `--tile-width` are ignored. 16:9 4K gets three 768x3840 tiles; 4:3 4K (2880x2160) gets three 1024x2176 tiles, about 10% faster than 2944x768 strips (1.39 vs 1.25 fps, 4K: Faster settings) with less VRAM (7.9 vs 9.1 GiB), because the decoder no longer splits each tile into overlapping 2048-wide sub-tiles. |
+| `--tile-max-pixels N` | `2949120` | Largest tile area (768x3840) `--tile-auto` may choose. |
 | `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
 | `--tile-color-batch N` | `4` | Frames per GPU batch for post-merge color correction. |
 | `--tile-pin-memory/--no-tile-pin-memory` | on | Store host-resident caches in page-locked RAM. |
@@ -738,7 +741,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - The settings tab has two sub-tabs, 処理 (processing) and エンコード (encoding), each with its own preset row above its options (choosing a preset applies it to the selected jobs at once, after a confirmation if that would discard edited values); a sub-tab title shows ● when one of its options differs from the preset.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
-  - `4K: Quality`: `--height 2160 --tile`, 768x3840 tiles, `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
+  - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
   - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.

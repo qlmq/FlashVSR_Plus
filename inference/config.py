@@ -119,6 +119,11 @@ class TilingConfig:
     full_frame: bool = False
     tile_height: int = 1152
     tile_width: int = 2048
+    # Choose the tile size per video (tiling.auto_tile_size): the fewest
+    # processed pixels with tiles of at most auto_max_pixels; tile_height /
+    # tile_width are then ignored.
+    auto: bool = False
+    auto_max_pixels: int = 768 * 3840
     # Minimum overlap between neighbouring tiles in output pixels.
     min_overlap: int = 32
     # Frames moved to the GPU at once for post-merge color correction.
@@ -150,6 +155,8 @@ class TilingConfig:
             raise ValueError("tiling.min_overlap must be a non-negative multiple of 8")
         if self.min_overlap * 2 >= min(self.tile_height, self.tile_width):
             raise ValueError("tiling.min_overlap must be smaller than half the tile size")
+        if type(self.auto_max_pixels) is not int or self.auto_max_pixels < 512 * 512:
+            raise ValueError("tiling.auto_max_pixels must be an integer of at least 262144 (512x512)")
         if self.color_batch_frames <= 0:
             raise ValueError("tiling.color_batch_frames must be positive")
         if type(self.kv_resident_layers) is not int or self.kv_resident_layers < 0:

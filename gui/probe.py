@@ -70,7 +70,11 @@ def probe(path: str) -> dict:
     line = next((l for l in done.stderr.splitlines() if " Video: " in l), None)
     if line is None:
         return {"error": "映像ストリームが見つかりません"}
-    match = re.search(r",\s*([a-z0-9_]+)(?:\(([^)]*)\))?,\s*(\d+)x(\d+)", line)
+    # Mirrors inference.preprocessing.input.probe_video: the details may hold
+    # one level of nested parentheses ("top coded first (swapped)").
+    match = re.search(
+        r",\s*([a-z0-9_]+)(?:\(((?:[^()]|\([^()]*\))*)\))?,\s*(\d+)x(\d+)", line
+    )
     if match is None:
         return {"error": line.strip()}
     pixel_format, details = match.group(1), match.group(2) or ""

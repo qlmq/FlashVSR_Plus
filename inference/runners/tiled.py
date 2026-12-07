@@ -28,7 +28,9 @@ from inference.preprocessing import TemporalVideoStream
 from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
 from inference.streaming.host_memory import HostBufferPool, ScopedHostBuffers
-from inference.tiling import TileRegion, plan_tiles, tile_weights
+from inference.tiling import (
+    TileRegion, auto_tile_size, padded_extent, plan_tiles, tile_weights,
+)
 from inference.timing import ChunkProgress, StageTimer
 
 from .base import RunnerOutput
@@ -210,11 +212,21 @@ class TiledStreamRunner(StreamRunner):
             regions = [TileRegion(0, 0, 0, height + pad_h, width + pad_w)]
             weights, weight_total = [None], None
         else:
-            pad_h = pad_w = 0
+            tile_height, tile_width = tiling.tile_height, tiling.tile_width
+            if tiling.auto:
+                tile_height, tile_width = auto_tile_size(
+                    height, width, tiling.min_overlap, tiling.auto_max_pixels,
+                    tiling.decoder_tile_height, tiling.decoder_tile_width,
+                    tiling.decoder_min_overlap,
+                )
+            # An axis that fits in one tile is padded to the 128-pixel grid
+            # and covered by that single tile (cropped after blending).
+            pad_h = padded_extent(height, tile_height) - height
+            pad_w = padded_extent(width, tile_width) - width
             regions = plan_tiles(
-                height, width, tiling.tile_height, tiling.tile_width, tiling.min_overlap
+                height + pad_h, width + pad_w, tile_height, tile_width, tiling.min_overlap,
             )
-            weights, weight_total = tile_weights(regions, height, width)
+            weights, weight_total = tile_weights(regions, height + pad_h, width + pad_w)
             # Blending runs on the GPU; keep the feather weights there.
             weights = [w.to(self.config.device) for w in weights]
             weight_total = weight_total.to(self.config.device)
@@ -258,9 +270,11 @@ class TiledStreamRunner(StreamRunner):
                 padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
                 progress(f"Full frame: {width}x{height}{padded}, no tiling")
             else:
+                padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
                 progress(
-                    f"Tiling: {len(regions)} tiles of {tile_width}x{tile_height} "
-                    f"for {width}x{height} output"
+                    f"Tiling: {len(regions)} tiles of {tile_width}x{tile_height}"
+                    f"{' (auto)' if tiling.auto else ''} "
+                    f"for {width}x{height} output{padded}"
                 )
             if resident:
                 progress(
@@ -378,7 +392,7 @@ class TiledStreamRunner(StreamRunner):
                         else:
                             if accumulator is None:
                                 accumulator = torch.zeros(
-                                    1, 3, decoded.shape[2], height, width,
+                                    1, 3, decoded.shape[2], model_height, model_width,
                                     dtype=torch.float32, device=decoded.device,
                                 )
                             elif decoded.shape[2] != accumulator.shape[2]:
@@ -396,6 +410,8 @@ class TiledStreamRunner(StreamRunner):
                 if not single:
                     with timer.stage("blend"):
                         video = accumulator.div_(weight_total)
+                        if pad_h or pad_w:
+                            video = video[..., :height, :width].contiguous()
                         del accumulator
                 # uint8 (or float16 with 16-bit input) on the host; color
                 # correction normalizes it on device.

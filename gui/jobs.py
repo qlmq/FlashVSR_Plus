@@ -118,11 +118,14 @@ _LOSSLESS = {"color_correction": True, "input_depth": "auto",
              "decoder_fusion": True, "decoder_dtype": "fp16"}
 _FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True,
            "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
-# 3 full-width 768-row tiles were the fastest 4K layout (RTX 4070 Ti Super),
-# and KV prefetch fits in VRAM with them (~2-3% faster). No GPU-resident KV
+# Tile size chosen per video for the fewest processed pixels (at most
+# 768x3840): 3 full-width 768-row tiles for 16:9, the fastest measured layout
+# (RTX 4070 Ti Super); 3 tiles of 1024x2176 for 4:3, ~10% faster than
+# 2944x768 strips. 768x3840 stays as the fixed size when auto is switched off.
+# KV prefetch fits in VRAM with them (~2-3% faster). No GPU-resident KV
 # layers: 4 of them ran out of VRAM on long videos.
-_TILES_4K = {"height": 2160, "split": "tile", "tile_height": 768, "tile_width": 3840,
-             "kv_prefetch": True}
+_TILES_4K = {"height": 2160, "split": "tile", "tile_auto": True,
+             "tile_height": 768, "tile_width": 3840, "kv_prefetch": True}
 _FHD = {"height": 1152}
 
 BUILTIN_PRESETS = {

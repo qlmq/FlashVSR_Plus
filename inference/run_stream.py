@@ -190,6 +190,17 @@ def build_parser() -> argparse.ArgumentParser:
                         help="tile height in output pixels, multiple of 128 (default: 1152)")
     parser.add_argument("--tile-width", type=int, default=2048,
                         help="tile width in output pixels, multiple of 128 (default: 2048)")
+    parser.add_argument(
+        "--tile-auto",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="with --tile, choose the tile size per video so the DiT and decoder process "
+             "the fewest pixels (overlaps, padding and decoder sub-tiles included); "
+             "--tile-height / --tile-width are ignored (default: false)",
+    )
+    parser.add_argument("--tile-max-pixels", type=int, default=768 * 3840,
+                        help="largest tile area --tile-auto may choose, in output pixels "
+                             "(default: 2949120 = 768x3840, fits 16 GB with --kv-prefetch)")
     parser.add_argument("--tile-overlap", type=int, default=32,
                         help="minimum overlap between tiles in pixels, multiple of 8 (default: 32)")
     parser.add_argument("--decoder-tile-height", type=int, default=1152,
@@ -488,6 +499,8 @@ def main() -> None:
             full_frame=args.full_frame,
             tile_height=args.tile_height,
             tile_width=args.tile_width,
+            auto=args.tile_auto,
+            auto_max_pixels=args.tile_max_pixels,
             min_overlap=args.tile_overlap,
             color_batch_frames=args.tile_color_batch,
             pin_memory=args.tile_pin_memory,

@@ -45,6 +45,19 @@ def _fit_tile(size: int, extent: int) -> int:
     return fitted
 
 
+def padded_extent(extent: int, tile: int) -> int:
+    """Frame extent to tile along one axis.
+
+    When one tile spans the whole axis, the frame is padded up to the model's
+    128-pixel grid (as with --full-frame) so that a single tile covers it,
+    instead of shrinking the tile below the extent and needing two tiles
+    (e.g. 3840-wide tiles on 2880-wide 4:3 output -> one 2944-wide tile).
+    """
+    if tile >= extent:
+        return extent + (-extent % INPUT_MULTIPLE)
+    return extent
+
+
 def axis_positions(extent: int, tile: int, min_overlap: int) -> list[int]:
     """Evenly spaced tile origins covering ``[0, extent)`` with overlap."""
     if extent % TILE_ALIGN:
@@ -72,6 +85,62 @@ def plan_tiles(height: int, width: int, tile_height: int, tile_width: int, min_o
         for left in lefts:
             regions.append(TileRegion(len(regions), top, left, tile_height, tile_width))
     return regions
+
+
+def decoder_pixels(
+    tile_height: int, tile_width: int,
+    decoder_height: int, decoder_width: int, decoder_overlap: int,
+) -> int:
+    """Pixels the decoder runs on for one tile (its sub-tiles overlap)."""
+    if not decoder_height or (tile_height <= decoder_height and tile_width <= decoder_width):
+        return tile_height * tile_width
+    regions = plan_tiles(tile_height, tile_width, decoder_height, decoder_width, decoder_overlap)
+    return sum(region.height * region.width for region in regions)
+
+
+# Shortest tile side auto_tile_size considers: smaller tiles give attention
+# little context and were never measured.
+AUTO_TILE_MIN_SIDE = 512
+
+
+def auto_tile_size(
+    height: int, width: int, min_overlap: int, max_pixels: int,
+    decoder_height: int = 0, decoder_width: int = 0, decoder_overlap: int = 0,
+) -> tuple[int, int]:
+    """Tile (height, width) that processes the fewest pixels for this frame.
+
+    Every multiple of 128 from AUTO_TILE_MIN_SIDE (or the whole padded axis,
+    if shorter) up to the padded frame is tried on both axes; tiles larger
+    than ``max_pixels`` (the VRAM budget of one tile) are skipped. The cost
+    is the pixels the DiT and the decoder actually run on: tile count x
+    (tile area + decoder sub-tile area), overlaps and padding included (DiT
+    and decoder take similar time per pixel). Ties go to fewer tiles, then to
+    the wider tile.
+    """
+    def sizes(extent: int) -> range:
+        full = extent + (-extent % INPUT_MULTIPLE)
+        return range(min(AUTO_TILE_MIN_SIDE, full), full + 1, INPUT_MULTIPLE)
+
+    best = None
+    for tile_height in sizes(height):
+        for tile_width in sizes(width):
+            area = tile_height * tile_width
+            if area > max_pixels or min_overlap * 2 >= min(tile_height, tile_width):
+                continue
+            rows = len(axis_positions(padded_extent(height, tile_height), tile_height, min_overlap))
+            columns = len(axis_positions(padded_extent(width, tile_width), tile_width, min_overlap))
+            decoded = decoder_pixels(
+                tile_height, tile_width, decoder_height, decoder_width, decoder_overlap
+            )
+            key = (rows * columns * (area + decoded), rows * columns, -tile_width)
+            if best is None or key < best[0]:
+                best = (key, tile_height, tile_width)
+    if best is None:
+        raise ValueError(
+            f"no tile of at most {max_pixels} pixels fits a {width}x{height} frame "
+            f"with {min_overlap}-pixel overlap"
+        )
+    return best[1], best[2]
 
 
 def _axis_weight(start: int, size: int, previous_end: int | None, next_start: int | None) -> torch.Tensor:
@@ -116,4 +185,7 @@ def tile_weights(regions: list[TileRegion], height: int, width: int) -> tuple[li
     return weights, total
 
 
-__all__ = ["TILE_ALIGN", "TileRegion", "axis_positions", "plan_tiles", "tile_weights"]
+__all__ = [
+    "AUTO_TILE_MIN_SIDE", "TILE_ALIGN", "TileRegion", "auto_tile_size", "axis_positions",
+    "decoder_pixels", "padded_extent", "plan_tiles", "tile_weights",
+]
