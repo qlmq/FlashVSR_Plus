@@ -64,7 +64,8 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
   No intermediate files; `--cf` color correction runs on the merged frame.
 - **Faster:** fused Triton kernels, pipelined I/O, `--fast-norm`,
   `--decoder-fusion`, experimental `--int8` / `--fp8` DiT layers,
-  KV prefetch. About 0.9 fps for
+  SageAttention-style INT8 attention (`--attn-kernel sage_block_sparse`),
+  KV prefetch. About 0.98 fps for
   1080p to 4K with the fastest settings, against 0.48 fps for the first tiled
   version.
 - **Correct input colors:** input decoded with ffmpeg/zimg using the stream's
@@ -72,7 +73,8 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
   aspect; 10/12-bit sources can be read at 16 bits.
 - **Original behavior by default:** options of this fork that change the
   output (`--fast-norm`, `--decoder-fusion`, `--decoder-dtype fp16`,
-  `--input-depth auto`, `--int8` / `--fp8`, ...) are off unless given; the
+  `--input-depth auto`, `--int8` / `--fp8`, `--attn-kernel sage_block_sparse`,
+  ...) are off unless given; the
   Batch GUI's `Faster` presets turn them on.
 - **HEVC 10-bit output:** `hevc_nvenc` by default; `libx265`, H.264
   (`h264_nvenc`, `libx264`) and lossless FFV1 (`.mkv`) optional, with every
@@ -217,7 +219,7 @@ of them are optional for plain inference:
 
 | Package | Used for |
 |---|---|
-| `triton-windows` (Windows only) | Fused Triton kernels (`--fast-norm`, RoPE / modulation / residual kernels, `triton_block_sparse`). Linux PyTorch wheels already include Triton. |
+| `triton-windows` (Windows only) | Fused Triton kernels (`--fast-norm`, RoPE / modulation / residual kernels, `triton_block_sparse`, `sage_block_sparse`). Linux PyTorch wheels already include Triton. |
 | `comfy-kitchen` | `--int8`, the fused activation quantizer of `--fp8`, and `--attn-kernel sol_attn`. |
 | `psutil` | Peak RAM and installed RAM in the run summary. |
 | `PySide6-Essentials` | The [Batch GUI](#batch-gui). |
@@ -386,14 +388,14 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 0.9 fps, the GUI's 4K: Faster preset): three
-# full-width tiles, INT8 DiT layers (needs comfy-kitchen), KV prefetch, fused
-# kernels, FP16 decoder through TensorRT (needs tensorrt), 16-bit input for
-# 10/12-bit sources
+# Fastest measured settings (about 0.98 fps, the GUI's 4K: Faster preset): three
+# full-width tiles, INT8 DiT layers (needs comfy-kitchen), INT8 attention, KV
+# prefetch, fused kernels, FP16 decoder through TensorRT (needs tensorrt),
+# 16-bit input for 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-height 768 --tile-width 3840 --int8 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --input-depth auto
+    --input-depth auto --attn-kernel sage_block_sparse
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -607,6 +609,18 @@ KV cache makes the key sequence longer) and changes the output (PSNR-Y about
 40 dB). Tuning: `FLASHVSR_SOL_TAU`, `FLASHVSR_SOL_TOPK` (a fraction or
 `match`), `FLASHVSR_SOL_TAIL` (see `models/attention_backends/sol.py`).
 
+`--attn-kernel sage_block_sparse` (off by default) runs the stream attention
+through a Triton kernel in the style of SageAttention: the same learned block
+mask as `block_sparse`, but QK^T as an INT8 matrix multiply (per-block scales,
+K smoothed by its mean) and P·V in FP16 with FP16 accumulation. It needs only
+Triton. On an RTX 4070 Ti Super the attention takes 42% less time on the 5
+sparse layers and 39% less on the 25 sliding layers; with the 4K: Faster
+settings the DiT time drops by about 12% (0.910 → 0.979 fps), at FHD the run
+is about 2-3% faster. The output changes slightly (PSNR about 50 dB against
+`block_sparse`, less than `--int8`). The official SageAttention cannot take a
+block mask, and SpargeAttn's block-sparse kernel would need a source build on
+Windows.
+
 Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
 `--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
 without prefetch, `cudnn.benchmark`.
@@ -672,7 +686,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
-| `--attn-kernel NAME` | `auto` | Adds `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
+| `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
 | `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `ffv1` (lossless, `.mkv`). |
 | `--video-preset NAME` | `p7` / `slow` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265. |
 | `--video-quality N` (`--video-crf`) | `16` | CQ for NVENC, CRF for x264 / x265; lower is higher quality and larger. |
@@ -703,7 +717,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --tile`, 768x3840 tiles, `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
-  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt`.
+  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
@@ -739,6 +753,14 @@ experimental, see [Speed and memory](#speed-and-memory)):
 ```bash
 python -m inference.run_stream ... \
     --attn-kernel sol_attn
+```
+
+Use the SageAttention-style INT8 kernel with the learned sparse mask (this
+fork, faster, output changes slightly):
+
+```bash
+python -m inference.run_stream ... \
+    --attn-kernel sage_block_sparse
 ```
 
 ## Python API

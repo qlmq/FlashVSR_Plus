@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): sol_attn kernel choice.
+# Modified from the original FlashVSR+ (2026): sol_attn and sage_block_sparse kernel choices.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -123,6 +123,7 @@ class AttentionConfig:
             "block_sparse",
             "triton_block_sparse",
             "sol_attn",
+            "sage_block_sparse",
         }:
             raise ValueError(f"Unknown attention kernel: {self.kernel}")
         self.causal.validate()
@@ -175,11 +176,11 @@ class AttentionConfig:
                 f"{self.kernel} cannot represent block causal/sparse masks; "
                 "use kernel='block_sparse', 'triton_block_sparse', 'sdpa', or 'auto'"
             )
-        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn"} and not sparse_masked:
+        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn", "sage_block_sparse"} and not sparse_masked:
             raise ValueError(
                 "sparse attention kernels require draft sparse attention or local_range"
             )
-        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn"}:
+        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn", "sage_block_sparse"}:
             block_tokens = (
                 self.sparse.window_size[0]
                 * self.sparse.window_size[1]

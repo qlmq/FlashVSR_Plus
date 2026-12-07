@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): direct KV cache concatenation, RoPE into the
-#   window layout, sol_attn backend.
+#   window layout, sol_attn and sage_block_sparse backends.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,6 +19,7 @@ from .attention_backends import (
 from .attention_backends.sparse import partition_heads, reverse_heads
 from .attention_backends.sparse import build_stream_sparse_layout
 from .attention_backends.sol import stream_sol_attention
+from .attention_backends.sage import stream_sage_attention
 
 try:
     from flashvsr_attn import stream_block_sparse_attention
@@ -276,6 +277,9 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         if self.config.kernel == "sol_attn":
             # Experimental: comfy-kitchen Sol-Attn routes key blocks itself.
             output = stream_sol_attention(q_windows, k_windows, v_windows, layout.block_mask)
+        elif self.config.kernel == "sage_block_sparse":
+            # INT8 QK / FP16 P.V with the learned block mask (output changes slightly).
+            output = stream_sage_attention(q_windows, k_windows, v_windows, layout.block_mask)
         elif use_triton_stream:
             if stream_block_sparse_attention is None:
                 raise ImportError(

@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): sol_attn (comfy-kitchen) detection.
+# Modified from the original FlashVSR+ (2026): sol_attn (comfy-kitchen) and sage_block_sparse detection.
 """Hardware capability detection and inference backend selection.
 
 The selector only chooses implementations that are installed and supported by
@@ -27,6 +27,7 @@ class HardwareCapabilities:
     block_sparse: bool
     triton_block_sparse: bool
     sol_attn: bool = False
+    sage_block_sparse: bool = False
 
     @property
     def sm(self) -> int | None:
@@ -40,6 +41,7 @@ class HardwareCapabilities:
             "block_sparse": self.cuda and self.block_sparse,
             "triton_block_sparse": self.cuda and self.triton_block_sparse,
             "sol_attn": self.cuda and self.sol_attn,
+            "sage_block_sparse": self.cuda and self.sage_block_sparse,
         }.get(kernel, False)
 
 
@@ -72,6 +74,8 @@ def detect_hardware(device: str = "cuda:0") -> HardwareCapabilities:
         triton_block_sparse=_installed("flashvsr_attn"),
         # comfy-kitchen Sol-Attn needs sm_80+; the import is deferred to first use.
         sol_attn=_installed("comfy_kitchen") and capability >= (8, 0),
+        # Triton INT8 / FP16-accumulate MMA; tuned and verified on sm_89 only.
+        sage_block_sparse=_installed("triton") and capability >= (8, 0),
     )
 
 

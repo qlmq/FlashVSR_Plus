@@ -116,7 +116,8 @@ class Job:
 # and the TensorRT decoder (falls back to PyTorch without tensorrt).
 _LOSSLESS = {"color_correction": True, "input_depth": "auto",
              "decoder_fusion": True, "decoder_dtype": "fp16"}
-_FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True}
+_FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True,
+           "attn_kernel": "sage_block_sparse"}
 # 3 full-width 768-row tiles were the fastest 4K layout (RTX 4070 Ti Super),
 # and KV prefetch fits in VRAM with them (~2-3% faster). No GPU-resident KV
 # layers: 4 of them ran out of VRAM on long videos.

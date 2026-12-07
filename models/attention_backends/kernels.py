@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): sol_attn kernel registration.
+# Modified from the original FlashVSR+ (2026): sol_attn and sage_block_sparse kernel registration.
 from __future__ import annotations
 
 import importlib
@@ -16,6 +16,7 @@ SUPPORTED_KERNELS = {
     "block_sparse",
     "triton_block_sparse",
     "sol_attn",
+    "sage_block_sparse",
 }
 
 
@@ -35,6 +36,7 @@ def attention_kernel_status() -> dict[str, bool]:
         "block_sparse": _optional_module("block_sparse_attn") is not None,
         "triton_block_sparse": _optional_module("flashvsr_attn") is not None,
         "sol_attn": _optional_module("comfy_kitchen") is not None,
+        "sage_block_sparse": _optional_module("triton") is not None,
     }
 
 
@@ -208,7 +210,7 @@ def run_attention(
         # layout directly. Each entry represents one 128-token window.
         return _run_block_sparse(q, k, v, block_mask)
 
-    if kernel in {"triton_block_sparse", "sol_attn"}:
+    if kernel in {"triton_block_sparse", "sol_attn", "sage_block_sparse"}:
         raise ValueError(
             f"{kernel} accepts the unflattened stream window layout; "
             "call it through forward_stream()"

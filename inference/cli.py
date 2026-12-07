@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): video encoder options, sol_attn kernel choice,
-#   .env loading.
+# Modified from the original FlashVSR+ (2026): video encoder options, sol_attn /
+#   sage_block_sparse kernel choices, .env loading.
 from __future__ import annotations
 
 import argparse
@@ -59,6 +59,7 @@ def parse_args():
             "block_sparse",
             "triton_block_sparse",
             "sol_attn",
+            "sage_block_sparse",
             "flash_attn2",
             "flash_attn3",
         ],

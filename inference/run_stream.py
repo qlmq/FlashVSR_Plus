@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
-#   and KV options, timing report, GUI progress events.
+#   and KV options, timing report, GUI progress events, sage_block_sparse kernel choice.
 from __future__ import annotations
 
 import argparse
@@ -60,10 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-kernel",
-        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn"],
+        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn",
+                 "sage_block_sparse"],
         default="auto",
         help="override the causal/sparse stream attention backend "
-        "(sol_attn: experimental comfy-kitchen Sol-Attn, approximates the learned mask)",
+        "(sol_attn: experimental comfy-kitchen Sol-Attn, approximates the learned mask; "
+        "sage_block_sparse: SageAttention-style INT8 QK / FP16 PV Triton kernel with the "
+        "learned mask, DiT about 13%% faster, output changes slightly)",
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(

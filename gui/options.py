@@ -245,8 +245,10 @@ OPTIONS: tuple[Option, ...] = (
     Option("hardware_profile", "hardware-profile", "詳細", "choice", "auto",
            "--hardware-profile", choices=("auto", "generic")),
     Option("attn_kernel", "attn-kernel", "詳細", "choice", "auto", "--attn-kernel",
-           choices=("auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn"),
-           help="sol_attn は実験用（comfy-kitchen が必要・速度向上なし・画質が変わる）"),
+           choices=("auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn",
+                    "sage_block_sparse"),
+           help="sage_block_sparse: INT8 化した注意で DiT 約 13% 高速（画質わずかに変化）。"
+                "sol_attn は実験用（comfy-kitchen が必要・速度向上なし・画質が変わる）"),
     Option("decode_every", "decode-every", "詳細", "str", "auto", "--decode-every",
            help="auto か 4 の倍数", enabled=lambda v: _split(v) == "none"),
     Option("ffn_chunk_tokens", "ffn-chunk-tokens", "詳細", "int", 32768, "--ffn-chunk-tokens"),
