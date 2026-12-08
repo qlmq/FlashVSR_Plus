@@ -183,6 +183,10 @@ OPTIONS: tuple[Option, ...] = (
     Option("decoder_tensorrt", "デコーダー TensorRT", "処理方式", "bool", False, "--decoder-tensorrt",
            negatable=True,
            help="デコーダーが約27%高速（tensorrt が必要）。タイルの大きさごとに初回だけエンジンを作成（約1分）"),
+    Option("decoder_int8", "デコーダー INT8（TensorRT）", "処理方式", "bool", False, "--decoder-int8",
+           negatable=True, enabled=lambda v: bool(v.get("decoder_tensorrt")),
+           help="デコーダーの低解像度部分を INT8 で実行（全体で約8〜9%高速、FP16 比 PSNR 約52dB）。"
+                "最初のジョブで値の範囲を計測（そのジョブは FP16）、次のジョブから INT8 エンジンを作成して使用"),
     Option("decoder_dtype", "デコーダー精度", "処理方式", "choice", "bf16", "--decoder-dtype",
            choices=("fp16", "bf16"),
            help="bf16 がオリジナル。fp16 は同じ速度でより正確（TensorRT 使用時は常に fp16）"),

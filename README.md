@@ -392,11 +392,11 @@ python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 # Fastest measured settings (about 1.05 fps, the GUI's 4K: Faster preset): tile
 # size chosen per video (three full-width 768x3840 tiles for 16:9, three
 # 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
-# attention, KV prefetch, fused kernels, FP16 decoder through TensorRT (needs
-# tensorrt), 16-bit input for 10/12-bit sources
+# attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
+# MemBlocks (needs tensorrt), 16-bit input for 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-auto --dit-quant int8 --cf --kv-prefetch \
-    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
+    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt     --decoder-int8 \
     --lq-proj-dtype fp16 --input-depth auto --attn-kernel sage_block_sparse \
     --kv-cache-blocks 1
 
@@ -648,10 +648,28 @@ segment takes 579 ms instead of 736 ms, but in a full 4K run the gain is
 only about 1-2% (the decoder is a third of the time and other work
 overlaps), VRAM peak rises by about 1.4 GiB (10.7 to 12.1 GiB) and the result
 is less precise than the PyTorch FP16 path (65.5 vs 77.3 dB against FP32,
-still above BF16). INT8 / FP8 engines were tried and dropped: INT8 for all
-convolutions is about 2x faster than FP16 but only 32.5 dB against FP32 (the
-first convolution and the full-resolution ones carry pixel detail that 8 bits
-cannot hold), and FP8 is not faster on Ada.
+still above BF16). INT8 for all convolutions is about 2x faster than FP16
+but only 32.5 dB against FP32 (the first convolution and the full-resolution
+ones carry pixel detail that 8 bits cannot hold), and FP8 is not faster on
+Ada.
+
+`--decoder-int8` (off by default, with `--decoder-tensorrt`) runs only the
+convolutions inside the decoder's MemBlocks (its three lower-resolution
+levels, about 70% of its work) as INT8, with per-tensor activation and
+per-channel weight scales; the head and the full-resolution layers stay
+FP16. The activation ranges are calibrated once from real decoder inputs: the
+first job without `ckpts/tensorrt/tcdecoder_int8_ranges_*.json` decodes with
+the FP16 engine while recording them, and from the next job on INT8 engines
+are built (about a minute per decoder tile size) and used. At 4K the decoder
+stage drops from 21.4 to 15.9 s per 90 frames and the whole run is 8-9%
+faster (16:9 1.353 to 1.478 fps, 4:3 1.777 to 1.913 fps); the output is
+52.4 dB PSNR against the FP16 decoder (lowest frame 50.5 dB).
+
+Serialized TensorRT engines contain a long run of zero bytes (2.7 of the
+2.75 GB of an INT8 engine, about 270 of 360 MB of an FP16 one). The cache
+files store only the nonzero parts (55-92 MB) and are read back into a lazily
+zeroed buffer, which cut loading an INT8 engine from about 5 s to 0.7 s.
+Engine files written in TensorRT's own format still load.
 
 `--dit-quant fp8` and `--dit-quant int8` (experimental, off) run the DiT's 240 large Linear
 layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--dit-quant int8` needs
@@ -807,6 +825,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
 | `--lq-proj-dtype {fp16,bf16}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
+| `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
 | `--dit-quant {none,fp8,int8}` | `none` | Experimental quantized Linear layers in the DiT, both with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster) or `fp8` (about 7% faster). |
 | `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
 | `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). |
@@ -840,7 +859,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
-  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
+  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `AV1 SVT`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.

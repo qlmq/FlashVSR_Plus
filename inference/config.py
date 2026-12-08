@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): TilingConfig (tiled / full-frame 4K, KV prefetch
-#   and residency).
+#   and residency), TensorRT decoder options.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -54,6 +54,8 @@ class DecoderConfig:
     tiny_dtype: str = "bf16"
     # Run the serial Tiny Decoder through a cached TensorRT FP16 engine.
     tensorrt: bool = False
+    # With tensorrt: INT8 for the MemBlock convolutions (calibrated once).
+    tensorrt_int8: bool = False
     decode_every: int | str = "auto"
 
     def validate(self) -> None:

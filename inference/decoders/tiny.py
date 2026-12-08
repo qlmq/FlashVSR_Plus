@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): segment decoding kept on the GPU, pinned memory
-#   stash, normalized LQ transfer, optional TensorRT engine.
+#   stash, normalized LQ transfer, optional TensorRT engine (FP16 or partly INT8).
 from __future__ import annotations
 
 from typing import Any
@@ -27,6 +27,7 @@ class TinyDecoder:
         parallel_mode: str = "auto",
         channels_last: bool = True,
         tensorrt: bool = False,
+        tensorrt_int8: bool = False,
     ):
         if not hasattr(module, "decode_video"):
             raise TypeError("Tiny decoder module must expose decode_video")
@@ -56,6 +57,7 @@ class TinyDecoder:
         self.last_auto_fallbacks = 0
         # TensorRT replaces the serial executor; it is attached by prepare().
         self.tensorrt = bool(tensorrt)
+        self.tensorrt_int8 = bool(tensorrt_int8)
         self.tensorrt_runner = None
 
     def prepare(self, height: int, width: int, log=None) -> str:
@@ -75,12 +77,12 @@ class TinyDecoder:
                 if log is not None:
                     log("Warning: TensorRT is not installed; the decoder runs in PyTorch")
                 return "PyTorch"
-            self.tensorrt_runner = TensorRTDecoderRunner(self.module)
+            self.tensorrt_runner = TensorRTDecoderRunner(self.module, int8=self.tensorrt_int8)
             self.module.step_runner = self.tensorrt_runner
         if log is not None:
             self.tensorrt_runner.log = log
         self.tensorrt_runner.prepare(height // 8, width // 8)
-        return "TensorRT FP16"
+        return f"TensorRT {self.tensorrt_runner.precision}"
 
     def reset(self) -> None:
         if hasattr(self.module, "clean_mem"):

@@ -16,19 +16,30 @@ allocator for each segment and returned afterwards, so the DiT can reuse it.
 Measured on 768x2048 sub-tiles (RTX 4070 Ti SUPER): 124 ms per latent frame
 against 169 ms for the fused cuDNN BF16 path, and closer to an FP32 decode
 (PSNR 65.5 dB against 59.3 dB).
+
+INT8 (``--decoder-int8``): the convolutions inside the MemBlocks (the three
+lower-resolution levels, about 70% of the decoder's work) run as INT8 with
+per-tensor activation and per-channel weight scales; the head and the
+full-resolution layers, which carry the LQ pixels, stay FP16 (8 bits cost
+them over 20 dB). The activation ranges are calibrated once from real decoder
+inputs: the first job without a calibration file decodes with the FP16
+engine and records them, and the INT8 engines are built from the next job on.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -36,7 +47,53 @@ from . import tiny_model
 from .tiny_model import MemBlock, TGrow, TPool
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "ckpts" / "tensorrt"
+# Decoder segments (one sub-tile of one stream chunk each) observed to
+# calibrate the INT8 activation ranges; two 3-tile 4K chunks.
+INT8_CALIBRATION_SEGMENTS = 12
+# Head-room over the largest calibrated activation, for brighter content.
+INT8_RANGE_MARGIN = 1.25
 BUILD_WORKSPACE = 8 << 30  # the fused full-graph tactic needs about 4.4 GiB at 768x2048
+# Serialized engines hold a large run of zero bytes (2.7 of 2.75 GB for the
+# INT8 768x2048 engine, 270 of 361 MB for FP16). The cache stores only the
+# nonzero parts; reading them back into a lazily zeroed buffer takes 0.7 s
+# instead of 5 s for the full INT8 file.
+PLAN_MAGIC = b"FVSR-TRT-SPARSE1"
+PLAN_ZERO_RUN = 16 << 20  # smallest zero run left out of the file
+PLAN_BLOCK = 1 << 20
+
+
+def _write_plan(path: Path, blob) -> None:
+    data = np.frombuffer(blob, dtype=np.uint8)
+    blocks = len(data) // PLAN_BLOCK
+    zero = ~data[: blocks * PLAN_BLOCK].reshape(blocks, PLAN_BLOCK).any(axis=1)
+    edges = np.flatnonzero(np.diff(np.r_[0, zero.astype(np.int8), 0])).reshape(-1, 2)
+    segments, position = [], 0
+    for start, stop in edges * PLAN_BLOCK:
+        if stop - start >= PLAN_ZERO_RUN:
+            segments.append((position, int(start) - position))
+            position = int(stop)
+    segments.append((position, len(data) - position))
+    segments = [(offset, length) for offset, length in segments if length]
+    partial = path.with_suffix(".tmp")
+    with open(partial, "wb") as file:
+        file.write(PLAN_MAGIC + struct.pack("<QQ", len(data), len(segments)))
+        file.write(b"".join(struct.pack("<QQ", *segment) for segment in segments))
+        for offset, length in segments:
+            file.write(memoryview(data[offset:offset + length]))
+    partial.replace(path)
+
+
+def _read_plan(path: Path):
+    with open(path, "rb") as file:
+        if file.read(len(PLAN_MAGIC)) != PLAN_MAGIC:
+            return path.read_bytes()
+        total, count = struct.unpack("<QQ", file.read(16))
+        segments = [struct.unpack("<QQ", file.read(16)) for _ in range(count)]
+        data = np.zeros(total, dtype=np.uint8)  # untouched pages stay unallocated
+        for offset, length in segments:
+            if file.readinto(memoryview(data[offset:offset + length])) != length:
+                raise RuntimeError(f"truncated TensorRT engine file {path}")
+    return memoryview(data)
 
 
 def tensorrt_available() -> bool:
@@ -106,13 +163,152 @@ def _fingerprint(module) -> str:
     return digest.hexdigest()[:12]
 
 
+def int8_targets(module) -> dict[str, nn.Conv2d]:
+    """The decoder convolutions run in INT8: those inside MemBlocks, keyed by
+    their parameter path under ``DecoderStep`` (e.g. ``decoder.5.conv.0``)."""
+    targets = {}
+    for index, block in enumerate(module.decoder):
+        if isinstance(block, MemBlock):
+            for position, layer in enumerate(block.conv):
+                if isinstance(layer, nn.Conv2d):
+                    targets[f"decoder.{index}.conv.{position}"] = layer
+    return targets
+
+
+def _cache_dir(cache_dir=None) -> Path:
+    return Path(cache_dir or os.environ.get("FLASHVSR_TRT_CACHE") or DEFAULT_CACHE_DIR)
+
+
+def _ranges_path(module, cache_dir=None, fingerprint: str | None = None) -> Path:
+    fingerprint = fingerprint or _fingerprint(module)
+    return _cache_dir(cache_dir) / f"tcdecoder_int8_ranges_{fingerprint}.json"
+
+
+def int8_calibrated(module, cache_dir=None) -> bool:
+    """Whether the INT8 activation ranges for these decoder weights exist."""
+    return _ranges_path(module, cache_dir).exists()
+
+
+class _RangeObserver:
+    """Largest absolute input of each INT8 target, from PyTorch decoder steps."""
+
+    def __init__(self, step: DecoderStep, targets: dict[str, nn.Conv2d]):
+        self.step = step
+        self.amax = {name: 0.0 for name in targets}
+        self.segments = 0
+        self._handles = [
+            conv.register_forward_pre_hook(self._hook(name)) for name, conv in targets.items()
+        ]
+
+    def _hook(self, name):
+        def hook(_module, inputs):
+            value = float(inputs[0].detach().abs().amax())
+            if value > self.amax[name]:
+                self.amax[name] = value
+        return hook
+
+    def observe(self, x: torch.Tensor, mems: list[torch.Tensor]) -> None:
+        """x: [1, T, C, h, w] FP16 decoder input; mems: memories before it."""
+        fused = tiny_model.FUSE_CONV_RELU
+        tiny_model.FUSE_CONV_RELU = False  # fused calls bypass the hooks
+        try:
+            with torch.inference_mode():
+                mems = list(mems)
+                for t in range(x.shape[1]):
+                    outputs = self.step(x[:, t], *mems)
+                    mems = list(outputs[4:])
+        finally:
+            tiny_model.FUSE_CONV_RELU = fused
+        self.segments += 1
+
+    def close(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles = []
+
+
+def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float]) -> None:
+    """Rewrite the exported FP16 graph so the INT8 targets run quantized:
+    QuantizeLinear/DequantizeLinear on each target's input (per-tensor scale
+    from the calibrated range) and an INT8 weight with a per-output-channel
+    DequantizeLinear. TensorRT (strongly typed) turns these into INT8 convs."""
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    targets = int8_targets(module)
+    by_weight = {f"{name}.weight": name for name in targets}
+    initializers = {init.name: init for init in graph.initializer}
+    # Weights renamed by the exporter are matched by value.
+    if not all(name in initializers for name in by_weight):
+        digests = {}
+        for name, conv in targets.items():
+            data = conv.weight.detach().to("cpu", torch.float16).numpy()
+            digests[hashlib.sha1(data.tobytes()).hexdigest()] = f"{name}.weight"
+        for init in graph.initializer:
+            if init.data_type == TensorProto.FLOAT16 and len(init.dims) == 4:
+                key = hashlib.sha1(numpy_helper.to_array(init).tobytes()).hexdigest()
+                if key in digests:
+                    by_weight[init.name] = digests[key]
+                    by_weight.pop(digests[key], None)
+    missing = set(targets) - set(by_weight.values())
+    if missing:
+        raise RuntimeError(f"INT8: decoder weights not found in the ONNX graph: {sorted(missing)[:3]}")
+
+    new_initializers, weight_outputs, nodes = [], {}, []
+    for node in graph.node:
+        if node.op_type == "Conv" and node.input[1] in by_weight:
+            name = by_weight[node.input[1]]
+            weight_name = node.input[1]
+            if weight_name not in weight_outputs:
+                weight = targets[name].weight.detach().float().cpu().numpy()
+                channel_max = np.abs(weight).reshape(weight.shape[0], -1).max(axis=1)
+                scale = np.maximum(channel_max, 1e-8) / 127.0
+                quantized = np.clip(np.rint(weight / scale[:, None, None, None]), -127, 127)
+                prefix = f"{name}.int8"
+                new_initializers += [
+                    numpy_helper.from_array(quantized.astype(np.int8), f"{prefix}.w"),
+                    numpy_helper.from_array(scale.astype(np.float16), f"{prefix}.w_scale"),
+                    numpy_helper.from_array(np.zeros(len(scale), np.int8), f"{prefix}.w_zero"),
+                ]
+                nodes.append(helper.make_node(
+                    "DequantizeLinear", [f"{prefix}.w", f"{prefix}.w_scale", f"{prefix}.w_zero"],
+                    [f"{prefix}.w_dq"], name=f"{prefix}/w_dq", axis=0,
+                ))
+                weight_outputs[weight_name] = f"{prefix}.w_dq"
+            act_scale = max(amax[name] * INT8_RANGE_MARGIN, 1e-6) / 127.0
+            tag = f"{node.name or name}.int8x"
+            new_initializers += [
+                numpy_helper.from_array(np.array(act_scale, np.float16), f"{tag}.scale"),
+                numpy_helper.from_array(np.array(0, np.int8), f"{tag}.zero"),
+            ]
+            nodes += [
+                helper.make_node("QuantizeLinear", [node.input[0], f"{tag}.scale", f"{tag}.zero"],
+                                 [f"{tag}.q"], name=f"{tag}/q"),
+                helper.make_node("DequantizeLinear", [f"{tag}.q", f"{tag}.scale", f"{tag}.zero"],
+                                 [f"{tag}.dq"], name=f"{tag}/dq"),
+            ]
+            node.input[0] = f"{tag}.dq"
+            node.input[1] = weight_outputs[weight_name]
+        nodes.append(node)
+    del graph.node[:]
+    graph.node.extend(nodes)
+    used = {name for node in graph.node for name in node.input}
+    kept = [init for init in graph.initializer if init.name in used]
+    del graph.initializer[:]
+    graph.initializer.extend(kept + new_initializers)
+    onnx.save(model, str(onnx_path))
+
+
 class _Engine:
     def __init__(self, path: Path, logger):
         import tensorrt as trt
 
         self.trt = trt
         runtime = trt.Runtime(logger)
-        self.engine = runtime.deserialize_cuda_engine(path.read_bytes())
+        self.engine = runtime.deserialize_cuda_engine(_read_plan(path))
         if self.engine is None:
             raise RuntimeError(f"cannot load TensorRT engine {path}")
         self.context = self.engine.create_execution_context(
@@ -155,17 +351,62 @@ class TensorRTDecoderRunner:
     """Drop-in for the serial ``apply_model_with_memblocks`` path of a TAEHV module."""
 
     def __init__(self, module, cache_dir: str | Path | None = None,
-                 log: Callable[[str], None] | None = None):
+                 log: Callable[[str], None] | None = None, *, int8: bool = False):
         import tensorrt as trt
 
         self.trt = trt
         self.module = module
-        self.cache_dir = Path(cache_dir or os.environ.get("FLASHVSR_TRT_CACHE") or DEFAULT_CACHE_DIR)
+        self.cache_dir = _cache_dir(cache_dir)
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
         self.logger = trt.Logger(trt.Logger.ERROR)
         self.engines: dict[tuple[int, int], _Engine] = {}
         self.step = DecoderStep(module.decoder)
         self._fingerprint: str | None = None
+        self.int8 = bool(int8)
+        # INT8 activation ranges (calibrated); None until a calibration exists.
+        self.amax: dict[str, float] | None = None
+        self.observer: _RangeObserver | None = None
+        if self.int8:
+            self.amax = self._load_ranges()
+
+    @property
+    def precision(self) -> str:
+        """What the engines run: 'INT8', or 'FP16' (also while calibrating)."""
+        return "INT8" if self.int8 and self.amax is not None else "FP16"
+
+    # -- INT8 calibration -----------------------------------------------------
+    def _ranges_path(self) -> Path:
+        if self._fingerprint is None:
+            self._fingerprint = _fingerprint(self.module)
+        return _ranges_path(self.module, self.cache_dir, self._fingerprint)
+
+    def _load_ranges(self) -> dict[str, float] | None:
+        path = self._ranges_path()
+        if not path.exists():
+            return None
+        ranges = json.loads(path.read_text(encoding="utf-8"))["amax"]
+        if set(ranges) != set(int8_targets(self.module)):
+            raise RuntimeError(f"INT8 calibration {path} does not match the decoder; delete it")
+        return ranges
+
+    def _observe(self, x: torch.Tensor, mems: list[torch.Tensor]) -> None:
+        if self.observer is None:
+            self.observer = _RangeObserver(self.step, int8_targets(self.module))
+            self.log("TensorRT INT8: calibrating the decoder from this job (the INT8 "
+                     "engines are used from the next job on)")
+        self.observer.observe(x, mems)
+        if self.observer.segments >= INT8_CALIBRATION_SEGMENTS:
+            self._save_ranges()
+
+    def _save_ranges(self) -> None:
+        observer, self.observer = self.observer, None
+        observer.close()
+        path = self._ranges_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {"segments": observer.segments, "amax": observer.amax}
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        self.int8 = False  # this job stays on the FP16 engines
+        self.log(f"TensorRT INT8: calibration saved ({observer.segments} segments)")
 
     # -- engine cache ---------------------------------------------------------
     def _engine_path(self, height: int, width: int) -> Path:
@@ -173,7 +414,11 @@ class TensorRTDecoderRunner:
             self._fingerprint = _fingerprint(self.module)
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         gpu = re.sub(r"[^A-Za-z0-9]+", "-", props.name).strip("-")
-        name = (f"tcdecoder_{width * 8}x{height * 8}_fp16_{self._fingerprint}_"
+        precision = "fp16"
+        if self.precision == "INT8":
+            ranges = json.dumps(self.amax, sort_keys=True).encode()
+            precision = f"int8-{hashlib.sha1(ranges).hexdigest()[:8]}"
+        name = (f"tcdecoder_{width * 8}x{height * 8}_{precision}_{self._fingerprint}_"
                 f"trt{self.trt.__version__}_{gpu}_sm{props.major}{props.minor}.plan")
         return self.cache_dir / name
 
@@ -184,8 +429,8 @@ class TensorRTDecoderRunner:
             return
         path = self._engine_path(height, width)
         if not path.exists():
-            self.log(f"TensorRT: building the decoder engine for {width * 8}x{height * 8} "
-                     f"(first time only, about a minute)")
+            self.log(f"TensorRT: building the {self.precision} decoder engine for "
+                     f"{width * 8}x{height * 8} (first time only, about a minute)")
             started = time.perf_counter()
             self._build(height, width, path)
             self.log(f"TensorRT: decoder engine built in {time.perf_counter() - started:.0f}s")
@@ -216,6 +461,8 @@ class TensorRTDecoderRunner:
             finally:
                 tiny_model.FUSE_CONV_RELU = fused
                 self.module.use_channels_last = layout
+            if self.precision == "INT8":
+                _insert_int8_qdq(onnx_path, self.module, self.amax)
             del x, mems
             torch.cuda.empty_cache()
             builder = trt.Builder(self.logger)
@@ -234,9 +481,7 @@ class TensorRTDecoderRunner:
             blob = builder.build_serialized_network(network, config)
             if blob is None:
                 raise RuntimeError("TensorRT could not build the decoder engine")
-        partial = path.with_suffix(".tmp")
-        partial.write_bytes(bytes(blob))
-        partial.replace(path)
+        _write_plan(path, blob)
 
     # -- execution ------------------------------------------------------------
     def __call__(self, x: torch.Tensor, mem: list) -> tuple[torch.Tensor, list]:
@@ -248,7 +493,10 @@ class TensorRTDecoderRunner:
             torch.zeros(shape, device=x.device, dtype=torch.float16) if mem[i] is None else mem[i]
             for i, shape in zip(index, _mem_shapes(self.module, height, width))
         ]
-        frames, final = self.engines[(height, width)].run_segment(x.to(torch.float16), current)
+        x = x.to(torch.float16)
+        if self.int8 and self.amax is None:
+            self._observe(x, current)
+        frames, final = self.engines[(height, width)].run_segment(x, current)
         mem = list(mem)
         for i, value in zip(index, final):
             mem[i] = value

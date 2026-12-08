@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): tiling and FFN token-slab settings.
+# Modified from the original FlashVSR+ (2026): tiling, FFN token-slab and decoder settings.
 from __future__ import annotations
 
 from pathlib import Path
@@ -65,6 +65,7 @@ def stream_config_for_mode(
     sliding_local_range: int = 3,
     decoder_dtype: str = "bf16",
     decoder_tensorrt: bool = False,
+    decoder_int8: bool = False,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -109,6 +110,7 @@ def stream_config_for_mode(
             # The TensorRT engine is built from FP16 weights.
             tiny_dtype="fp16" if decoder_tensorrt else decoder_dtype,
             tensorrt=decoder_tensorrt,
+            tensorrt_int8=decoder_tensorrt and decoder_int8,
             decode_every=decode_every,
         ),
         color_correction=ColorCorrectionConfig(

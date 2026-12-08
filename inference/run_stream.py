@@ -285,6 +285,15 @@ def build_parser() -> argparse.ArgumentParser:
              "(default: bf16)",
     )
     parser.add_argument(
+        "--decoder-int8",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="with --decoder-tensorrt: run the decoder's MemBlock convolutions (its three "
+             "lower-resolution levels, about 70%% of its work) as INT8; faster, lower quality. "
+             "The first job calibrates the activation ranges (ckpts/tensorrt) and uses FP16; "
+             "INT8 engines are built and used from the next job on (default: false)",
+    )
+    parser.add_argument(
         "--lq-proj-dtype",
         choices=("fp16", "bf16"),
         default="bf16",
@@ -526,6 +535,7 @@ def main() -> None:
         sliding_local_range=args.sliding_local_range,
         decoder_dtype=args.decoder_dtype,
         decoder_tensorrt=args.decoder_tensorrt,
+        decoder_int8=args.decoder_int8,
         tiling=TilingConfig(
             enabled=args.tile or args.full_frame,
             full_frame=args.full_frame,
@@ -607,7 +617,13 @@ def main() -> None:
 
         tiny_model.FUSE_CONV_RELU = args.decoder_fusion
         if args.decoder_tensorrt:
-            kernels.append(f"decoder {console.paint('TensorRT FP16', '32')}")
+            precision = "FP16"
+            if args.decoder_int8:
+                from inference.decoders.trt_engine import int8_calibrated
+
+                calibrated = int8_calibrated(pipeline.bundle.decoder.module)
+                precision = "INT8" if calibrated else "FP16 (calibrating INT8)"
+            kernels.append(f"decoder {console.paint('TensorRT ' + precision, '32')}")
         else:
             kernels.append(
                 f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"

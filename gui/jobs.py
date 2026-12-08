@@ -129,11 +129,12 @@ def _set_aside(path: Path, problems: list[str]) -> None:
 # fused / FP16 Tiny Decoder and FP16 LQ projection (closer to FP32 than the
 # original BF16) and 16-bit input for 10/12-bit sources. "Faster" presets add the
 # options that trade a little accuracy for speed: fast-norm, INT8 DiT layers
-# and the TensorRT decoder (falls back to PyTorch without tensorrt).
+# and the TensorRT decoder with INT8 MemBlocks (falls back to PyTorch without
+# tensorrt).
 _LOSSLESS = {"color_correction": True, "input_depth": "auto",
              "decoder_fusion": True, "decoder_dtype": "fp16", "lq_proj_dtype": "fp16"}
 _FASTER = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True,
-           "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
+           "decoder_int8": True, "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
 # Tile size chosen per video for the fewest processed pixels (at most
 # 768x3840): 3 full-width 768-row tiles for 16:9, the fastest measured layout
 # (RTX 4070 Ti Super); 3 tiles of 1024x2176 for 4:3, ~10% faster than
