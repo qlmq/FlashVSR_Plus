@@ -42,6 +42,11 @@ AV1_CQ_DEFAULT = 20.0
 SVTAV1_PRESETS = tuple(str(level) for level in range(14))
 SVTAV1_TUNES = ("vq", "psnr", "ssim", "ms-ssim", "vmaf")
 _SVTAV1_TUNE_IDS = {"vq": 0, "psnr": 1, "ssim": 2, "ms-ssim": 4, "vmaf": 5}
+# The SVT-AV1 library logs its version and configuration ("Svt[info]: ...")
+# to stderr on its own, regardless of ffmpeg's -v. SVT_LOG=2 keeps only its
+# warnings and errors. Set here so every ffmpeg this process starts inherits
+# it; a value set by the user wins.
+os.environ.setdefault("SVT_LOG", "2")
 # Without an explicit -maxrate, hevc_nvenc (ffmpeg 9, multipass + uhq) caps a
 # 4K encode near 21 Mbps and ignores CQ (CQ 12-24 gave identical files). An
 # explicit ceiling lets CQ work below it; 80 Mbps leaves CQ 16 nearly unrestricted

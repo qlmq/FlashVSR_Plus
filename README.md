@@ -541,7 +541,10 @@ at 4K on a 16-core / 32-thread CPU, preset 2 encodes about 3 fps on its own
 keeps up with inference; SVT-AV1 holds a few dozen frames for its lookahead,
 so the end of each job waits for them (about 23 s at preset 2, 15 s at preset
 3). On one 4K clip, CRF 16 at preset 3 gave 55 Mbps at PSNR-Y 48.0 dB
-(`av1_nvenc` CQ 20: 69 Mbps, 48.6 dB).
+(`av1_nvenc` CQ 20: 69 Mbps, 48.6 dB). SVT-AV1's own `Svt[info]` log lines
+(version and settings, printed regardless of ffmpeg's log level) are hidden
+by setting `SVT_LOG=2` (warnings and errors only) unless `SVT_LOG` is already
+set.
 
 `--video-codec ffv1` writes lossless FFV1 version 3 (range coder, large
 context, every frame a keyframe, 24 slices with CRCs) into `.mkv`, 10-bit 4:2:0
