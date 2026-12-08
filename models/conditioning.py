@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): optional FP16 compute (--lq-proj-dtype fp16).
+# Modified from the original FlashVSR+ (2026): optional FP16 compute (--lq-proj-dtype fp16)
+# and INT8 convolutions (--lq-proj-dtype int8).
 from __future__ import annotations
 
 import math
@@ -93,7 +94,43 @@ class LQProjection(nn.Module):
         # use_compute_dtype); None keeps the original single-dtype behavior.
         self.compute_dtype: torch.dtype | None = None
         self.output_dtype: torch.dtype | None = None
+        self._int8: tuple | None = None
         self.clear_cache()
+
+    def use_int8_convs(self) -> None:
+        """Run conv1 / conv2 as INT8 GEMMs (--lq-proj-dtype int8).
+
+        Call after use_compute_dtype(torch.float16, ...). The stream caches are
+        then kept channels-last ([T, H, W, C]) instead of [B, C, T, H, W].
+        """
+        from .lq_int8 import Int8ConvNormAct
+
+        # conv1 sees the LQ pixels ([-1, 1], no outlier channels).
+        self._int8 = (
+            Int8ConvNormAct(self.conv1, self.norm1),
+            Int8ConvNormAct(self.conv2, self.norm2, smooth=True),
+        )
+        self.clear_cache()
+
+    def _stream_forward_int8(self, x: torch.Tensor) -> list[torch.Tensor] | None:
+        conv1, conv2 = self._int8
+        dtype = self.compute_dtype or x.dtype
+        x = x[0].permute(1, 2, 3, 0)  # [T, H, W, C]
+        cache1 = self._stream_cache1
+        if cache1 is None:
+            # Replicate padding of the first frame, as in CausalConv3d.
+            cache1 = x[:1].expand(2, -1, -1, -1)
+        next_cache1 = x[-2:].contiguous()
+        x = conv1(torch.cat((cache1, x)), dtype)
+        self._stream_cache1 = next_cache1
+        if self._stream_clip_index == 0:
+            self._stream_cache2 = x[-2:]
+            self._stream_clip_index += 1
+            return None
+        y = conv2(torch.cat((self._stream_cache2, x)), dtype)
+        self._stream_cache2 = x[-2:]
+        self._stream_clip_index += 1
+        return self._outputs(y.flatten(0, 2).unsqueeze(0))
 
     def use_compute_dtype(self, dtype: torch.dtype, output_dtype: torch.dtype) -> None:
         """Run this projection in ``dtype`` and return conditions in ``output_dtype``.
@@ -140,6 +177,8 @@ class LQProjection(nn.Module):
             )
 
         x = self.pixel_shuffle(video_clip)
+        if self._int8 is not None:
+            return self._stream_forward_int8(x)
         next_cache1 = x[:, :, -2:].clone()
         x = self.act(self.norm1(self.conv1(x, self._stream_cache1)))
         self._stream_cache1 = next_cache1

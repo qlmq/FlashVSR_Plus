@@ -295,11 +295,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lq-proj-dtype",
-        choices=("fp16", "bf16"),
+        choices=("fp16", "bf16", "int8"),
         default="bf16",
         help="LQ projection (the input-side conv stack) precision; bf16 is the original "
              "(the model dtype); fp16 is as fast and much closer to FP32, and takes the "
-             "input pixels without rounding them through bf16 (default: bf16)",
+             "input pixels without rounding them through bf16; int8 is fp16 with the two "
+             "convolutions as INT8 GEMMs (dynamic per-tensor activation scales), about "
+             "2.4x faster there and less precise (default: bf16)",
     )
     parser.add_argument(
         "--decoder-tensorrt",
@@ -630,11 +632,15 @@ def main() -> None:
                 if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
             )
         projection = getattr(pipeline.bundle.denoiser, "LQ_proj_in", None)
-        if args.lq_proj_dtype == "fp16" and projection is not None:
+        if args.lq_proj_dtype in ("fp16", "int8") and projection is not None:
             model_dtype = next(projection.parameters()).dtype
             if model_dtype != torch.float16:
                 projection.use_compute_dtype(torch.float16, model_dtype)
-            kernels.append(f"LQ projection {console.paint('fp16', '32')}")
+            if args.lq_proj_dtype == "int8":
+                projection.use_int8_convs()
+                kernels.append(f"LQ projection {console.paint('INT8 conv', '32')}")
+            else:
+                kernels.append(f"LQ projection {console.paint('fp16', '32')}")
         if args.dit_quant == "int8":
             from models.fast_paths import convert_dit_linears_to_int8
 

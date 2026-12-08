@@ -32,14 +32,12 @@ import hashlib
 import json
 import os
 import re
-import struct
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -53,47 +51,15 @@ INT8_CALIBRATION_SEGMENTS = 12
 # Head-room over the largest calibrated activation, for brighter content.
 INT8_RANGE_MARGIN = 1.25
 BUILD_WORKSPACE = 8 << 30  # the fused full-graph tactic needs about 4.4 GiB at 768x2048
-# Serialized engines hold a large run of zero bytes (2.7 of 2.75 GB for the
-# INT8 768x2048 engine, 270 of 361 MB for FP16). The cache stores only the
-# nonzero parts; reading them back into a lazily zeroed buffer takes 0.7 s
-# instead of 5 s for the full INT8 file.
-PLAN_MAGIC = b"FVSR-TRT-SPARSE1"
-PLAN_ZERO_RUN = 16 << 20  # smallest zero run left out of the file
-PLAN_BLOCK = 1 << 20
-
-
-def _write_plan(path: Path, blob) -> None:
-    data = np.frombuffer(blob, dtype=np.uint8)
-    blocks = len(data) // PLAN_BLOCK
-    zero = ~data[: blocks * PLAN_BLOCK].reshape(blocks, PLAN_BLOCK).any(axis=1)
-    edges = np.flatnonzero(np.diff(np.r_[0, zero.astype(np.int8), 0])).reshape(-1, 2)
-    segments, position = [], 0
-    for start, stop in edges * PLAN_BLOCK:
-        if stop - start >= PLAN_ZERO_RUN:
-            segments.append((position, int(start) - position))
-            position = int(stop)
-    segments.append((position, len(data) - position))
-    segments = [(offset, length) for offset, length in segments if length]
-    partial = path.with_suffix(".tmp")
-    with open(partial, "wb") as file:
-        file.write(PLAN_MAGIC + struct.pack("<QQ", len(data), len(segments)))
-        file.write(b"".join(struct.pack("<QQ", *segment) for segment in segments))
-        for offset, length in segments:
-            file.write(memoryview(data[offset:offset + length]))
-    partial.replace(path)
-
-
-def _read_plan(path: Path):
-    with open(path, "rb") as file:
-        if file.read(len(PLAN_MAGIC)) != PLAN_MAGIC:
-            return path.read_bytes()
-        total, count = struct.unpack("<QQ", file.read(16))
-        segments = [struct.unpack("<QQ", file.read(16)) for _ in range(count)]
-        data = np.zeros(total, dtype=np.uint8)  # untouched pages stay unallocated
-        for offset, length in segments:
-            if file.readinto(memoryview(data[offset:offset + length])) != length:
-                raise RuntimeError(f"truncated TensorRT engine file {path}")
-    return memoryview(data)
+# Engines are built twice: a build that times its tactics serializes, besides
+# the kernels, a block of zeros as large as about the engine's activation
+# memory (2.7 of 2.75 GB for the INT8 768x2048 engine, 270 of 361 MB for
+# FP16), and deserializing it keeps that block on the GPU (2.6 GiB of VRAM for
+# the INT8 engine). Building again from the first build's timing cache picks
+# the same tactics with the same speed, takes a few seconds and leaves the
+# block out (55-92 MB files, 0.06 GiB of VRAM). Part of the file name, so
+# engines cached before this are rebuilt.
+ENGINE_FORMAT = "r2"
 
 
 def tensorrt_available() -> bool:
@@ -308,7 +274,7 @@ class _Engine:
 
         self.trt = trt
         runtime = trt.Runtime(logger)
-        self.engine = runtime.deserialize_cuda_engine(_read_plan(path))
+        self.engine = runtime.deserialize_cuda_engine(path.read_bytes())
         if self.engine is None:
             raise RuntimeError(f"cannot load TensorRT engine {path}")
         self.context = self.engine.create_execution_context(
@@ -324,7 +290,14 @@ class _Engine:
         frames = torch.empty(
             (1, 4 * steps, *frame_shape[1:]), device=x.device, dtype=torch.float16
         )
-        workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
+        try:
+            workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
+        except torch.OutOfMemoryError:
+            # The block (2-5 GiB) can fail to fit in PyTorch's cached free
+            # memory when that is fragmented (seen at FHD with
+            # --lq-proj-dtype int8); return the cache to the driver and retry.
+            torch.cuda.empty_cache()
+            workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
         context = self.context
         context.set_device_memory(workspace.data_ptr(), self.memory_size)
         stream = torch.cuda.current_stream(x.device)
@@ -419,7 +392,7 @@ class TensorRTDecoderRunner:
             ranges = json.dumps(self.amax, sort_keys=True).encode()
             precision = f"int8-{hashlib.sha1(ranges).hexdigest()[:8]}"
         name = (f"tcdecoder_{width * 8}x{height * 8}_{precision}_{self._fingerprint}_"
-                f"trt{self.trt.__version__}_{gpu}_sm{props.major}{props.minor}.plan")
+                f"trt{self.trt.__version__}_{gpu}_sm{props.major}{props.minor}_{ENGINE_FORMAT}.plan")
         return self.cache_dir / name
 
     def prepare(self, height: int, width: int) -> None:
@@ -473,15 +446,21 @@ class TensorRTDecoderRunner:
             if not parser.parse_from_file(str(onnx_path)):
                 errors = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
                 raise RuntimeError(f"TensorRT could not parse the decoder graph: {errors}")
-            config = builder.create_builder_config()
             free = torch.cuda.mem_get_info(device)[0]
-            config.set_memory_pool_limit(
-                trt.MemoryPoolType.WORKSPACE, int(min(BUILD_WORKSPACE, max(free - (1 << 30), 1 << 30)))
-            )
-            blob = builder.build_serialized_network(network, config)
-            if blob is None:
-                raise RuntimeError("TensorRT could not build the decoder engine")
-        _write_plan(path, blob)
+            workspace = int(min(BUILD_WORKSPACE, max(free - (1 << 30), 1 << 30)))
+            timing = b""
+            for _ in range(2):  # see ENGINE_FORMAT
+                config = builder.create_builder_config()
+                config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace)
+                cache = config.create_timing_cache(timing)
+                config.set_timing_cache(cache, False)
+                blob = builder.build_serialized_network(network, config)
+                if blob is None:
+                    raise RuntimeError("TensorRT could not build the decoder engine")
+                timing = bytes(cache.serialize())
+        partial = path.with_suffix(".tmp")
+        partial.write_bytes(bytes(blob))
+        partial.replace(path)
 
     # -- execution ------------------------------------------------------------
     def __call__(self, x: torch.Tensor, mem: list) -> tuple[torch.Tensor, list]:

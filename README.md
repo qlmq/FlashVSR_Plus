@@ -389,15 +389,17 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 1.05 fps, the GUI's 4K: Faster preset): tile
+# Fastest measured settings (about 1.6 fps from 1080p, the GUI's 4K: Faster preset): tile
 # size chosen per video (three full-width 768x3840 tiles for 16:9, three
 # 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
 # attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
-# MemBlocks (needs tensorrt), 16-bit input for 10/12-bit sources
+# MemBlocks (needs tensorrt), INT8 LQ projection convolutions, 16-bit input
+# for 10/12-bit sources
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-auto --dit-quant int8 --cf --kv-prefetch \
-    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt     --decoder-int8 \
-    --lq-proj-dtype fp16 --input-depth auto --attn-kernel sage_block_sparse \
+    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
+    --decoder-int8 --lq-proj-dtype int8 --input-depth auto \
+    --attn-kernel sage_block_sparse \
     --kv-cache-blocks 1
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
@@ -638,6 +640,22 @@ is much closer to FP32 (PSNR 91.7 vs 71.9 dB on real frames) at the same
 speed; in the final video the gain is small because the BF16 DiT follows
 (58.3 vs 57.8 dB against an FP32 projection).
 
+`--lq-proj-dtype int8` keeps the projection in FP16 but runs its two
+convolutions as INT8 GEMMs (`models/lq_int8.py`): Triton kernels quantize the
+activations per tensor on every call (no calibration file) and write the
+replicate-padded INT8 copy, an im2col copy feeds one cuBLASLt INT8 GEMM
+(`torch._int_mm`, about 3x the FP16 convolution's throughput), and a Triton
+epilogue dequantizes, adds the bias and applies the RMS norm and SiLU.
+conv2's input has a few channels up to 30x above the rest, so its weights are
+quantized on the first call with SmoothQuant scales taken from that call's
+input (alpha 0.5; scales from different footage give the same result). The
+projection takes 42 instead of 99 ms per latent frame of a 768x3840 tile, the
+whole run is 7-8% faster (16:9 1.494 to 1.603 fps, 4:3 1.938 to 2.101 fps)
+and the output is 48.5 dB PSNR against the FP16 projection (without the
+smoothing 46.2 dB). The padded input, im2col and accumulator buffers (up to
+about 1.2 GiB) are kept between calls: allocating them every time fragmented
+PyTorch's cache until the TensorRT decoder's workspace no longer fit at FHD.
+
 `--decoder-tensorrt` (off by default, needs the `tensorrt` package) runs the
 decoder through a TensorRT FP16 engine. The engine covers one latent frame
 (four output frames) with the decoder's temporal memories as inputs and
@@ -665,11 +683,15 @@ stage drops from 21.4 to 15.9 s per 90 frames and the whole run is 8-9%
 faster (16:9 1.353 to 1.478 fps, 4:3 1.777 to 1.913 fps); the output is
 52.4 dB PSNR against the FP16 decoder (lowest frame 50.5 dB).
 
-Serialized TensorRT engines contain a long run of zero bytes (2.7 of the
-2.75 GB of an INT8 engine, about 270 of 360 MB of an FP16 one). The cache
-files store only the nonzero parts (55-92 MB) and are read back into a lazily
-zeroed buffer, which cut loading an INT8 engine from about 5 s to 0.7 s.
-Engine files written in TensorRT's own format still load.
+A TensorRT build that times its tactics serializes, besides the kernels, a
+block of zeros about as large as the engine's activation memory (2.7 of the
+2.75 GB of an INT8 engine, about 270 of 360 MB of an FP16 one), and the
+deserialized engine keeps that block in VRAM (2.6 GiB for the INT8 768x2048
+engine, so `--full-frame` ran out of memory). Engines are therefore built a
+second time from the first build's timing cache: same tactics and speed, a
+few seconds more, 55-92 MB files that load in well under a second and about
+0.06 GiB of VRAM. Engine file names end in `_r2`; older cached engines are
+rebuilt once and the old files can be deleted.
 
 `--dit-quant fp8` and `--dit-quant int8` (experimental, off) run the DiT's 240 large Linear
 layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--dit-quant int8` needs
@@ -823,7 +845,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical); with `--dit-quant int8` also LayerNorm + modulation fused into the INT8 activation quantizer. |
 | `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
 | `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
-| `--lq-proj-dtype {fp16,bf16}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. |
+| `--lq-proj-dtype {fp16,bf16,int8}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
 | `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
 | `--dit-quant {none,fp8,int8}` | `none` | Experimental quantized Linear layers in the DiT, both with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster) or `fp8` (about 7% faster). |
@@ -859,7 +881,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
-  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
+  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --lq-proj-dtype int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `AV1 SVT`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.

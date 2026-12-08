@@ -191,8 +191,10 @@ OPTIONS: tuple[Option, ...] = (
            choices=("fp16", "bf16"),
            help="bf16 がオリジナル。fp16 は同じ速度でより正確（TensorRT 使用時は常に fp16）"),
     Option("lq_proj_dtype", "LQ 射影の精度", "処理方式", "choice", "bf16", "--lq-proj-dtype",
-           choices=("fp16", "bf16"),
-           help="入力側の畳み込み。bf16 がオリジナル。fp16 は同じ速度でより正確（入力画素も bf16 に丸めない）"),
+           choices=("fp16", "bf16", "int8"),
+           choice_labels={"fp16": "fp16", "bf16": "bf16（オリジナル）", "int8": "int8（畳み込みのみ、高速）"},
+           help="入力側の畳み込み。bf16 がオリジナル。fp16 は同じ速度でより正確（入力画素も bf16 に丸めない）。"
+                "int8 は畳み込みを INT8 で実行（全体で約7%高速、fp16 比 PSNR 約48dB、Triton が必要）"),
     Option("dit_quant", "DiT 量子化（実験的）", "処理方式", "choice", "none", "--dit-quant",
            choices=("none", "fp8", "int8"),
            choice_labels={"none": "なし（オリジナル）", "fp8": "FP8", "int8": "INT8（comfy-kitchen）"},
