@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import time
 from datetime import datetime
 from pathlib import Path
@@ -745,6 +746,11 @@ def main() -> None:
 
         def on_progress(event) -> None:
             if isinstance(event, ChunkProgress):
+                if total_frames and event.produced > total_frames:
+                    # The untiled runner counts DiT chunks, whose last one is padded.
+                    event = dataclasses.replace(
+                        event, produced=total_frames,
+                        frames=max(0, event.frames - (event.produced - total_frames)))
                 bar.update(event)
                 _emit(emit, "chunk", index=event.index, frames=event.frames,
                       produced=event.produced, seconds=round(event.seconds, 3),

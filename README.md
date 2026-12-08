@@ -787,6 +787,11 @@ time, fps, output file size, peak VRAM and RAM against the installed amounts,
 and a per-stage timing chart). Colors are used on terminals only; set
 `NO_COLOR` to disable them.
 
+Without `--tile` / `--full-frame` the progress counts the frames through the
+DiT, reported at most every 10 seconds (chunks take about 3 s at FHD): decoded frames only appear once per `--decode-every`
+segment (or at the very end with `auto`), so the bar can reach the total while
+the last segment is still being decoded.
+
 `--progress-json` additionally prints `@@progress {json}` lines (`start`,
 `chunk`, `done` events) for front ends such as the [Batch GUI](#batch-gui).
 

@@ -1,6 +1,7 @@
 # Modified from the original FlashVSR+ (2026): normalized LQ transfer (lq_to).
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 import torch
@@ -11,8 +12,13 @@ from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
 from inference.streaming.memory_policy import choose_stream_cache_offload
 from inference.postprocessing import WaveletColorCorrector
+from inference.timing import ChunkProgress
 
 from .base import BaseRunner, RunnerOutput
+
+# Untiled chunks take about 3 s at FHD: report progress at most this often
+# (the tiled runner's 4K chunks take about 10 s and report every chunk).
+PROGRESS_INTERVAL_SECONDS = 10.0
 
 
 def _move_tree(value, device):
@@ -244,6 +250,12 @@ class StreamRunner(BaseRunner):
             )
         )
         produced_frames = 0
+        # Progress counts frames through the DiT: decoded output only appears
+        # once per decode segment (or at the end with decode_every auto).
+        progress_limit = output_frame_limit if input_stream is not None else (
+            frames if output_frame_limit is None else min(frames, output_frame_limit))
+        progress_frames = 0
+        chunk_started = time.perf_counter()
         try:
             for process_index, projection_chunk, frame_offset, last_chunk in chunks:
                 conditions = self._project_lq_chunk(
@@ -344,6 +356,19 @@ class StreamRunner(BaseRunner):
                         input_stream.release_before(stop)
                     del segment, decoded, decoder_lq, reference, segment_video
                 state.chunk_index = process_index + 1
+                now = time.perf_counter()
+                if progress is not None and (
+                    last_chunk or now - chunk_started >= PROGRESS_INTERVAL_SECONDS
+                ):
+                    through = TEMPORAL_DOWNSAMPLE * chunk_latents * state.chunk_index - 3
+                    if progress_limit is not None:
+                        through = min(through, progress_limit)
+                    progress(ChunkProgress(
+                        index=state.chunk_index, tiles=1,
+                        frames=max(0, through - progress_frames), produced=through,
+                        seconds=now - chunk_started,
+                    ))
+                    progress_frames, chunk_started = through, now
             if input_stream is not None:
                 frames = input_stream.expanded_frames
                 source_frames = frames
