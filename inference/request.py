@@ -21,9 +21,14 @@ class InferenceRequest:
     fps: float | None = None
     # 8: decode file inputs as 8-bit RGB; 16: as 16-bit RGB (for 10/12-bit sources).
     input_depth: int = 8
-    # Benchmarking: run everything up to the encoder (color correction,
-    # quantization, host copy) and drop the frames; no encode, no file.
-    discard_output: bool = False
+    # Benchmarking, nothing is saved. "inference": run everything up to the
+    # encoder (color correction, quantization, host copy) and drop the
+    # frames. "encode": also encode them, into ffmpeg's null muxer.
+    benchmark: str | None = None
+
+    @property
+    def discard_output(self) -> bool:
+        return self.benchmark is not None
 
     def validate(self) -> None:
         if (self.input_path is None) == (self.lq_video is None):
@@ -40,6 +45,8 @@ class InferenceRequest:
             raise ValueError("input_depth must be 8 or 16")
         if (self.height is None) != (self.width is None):
             raise ValueError("height and width must be provided together")
+        if self.benchmark not in (None, "inference", "encode"):
+            raise ValueError("benchmark must be None, 'inference' or 'encode'")
 
 
 @dataclass

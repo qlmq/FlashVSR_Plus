@@ -53,10 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument(
         "--benchmark",
-        action="store_true",
-        help="run everything up to the encoder (color correction, quantization to the "
-             "codec's bit depth, copy to the host) and drop the frames; nothing is "
-             "encoded or written. Only leaves out the encode: no warm-up or repeats",
+        nargs="?", const="inference", default=None, choices=("inference", "encode"),
+        help="measure without saving anything (no warm-up or repeats). inference (the "
+             "default when given without a value): run everything up to the encoder "
+             "(color correction, quantization to the codec's bit depth, copy to the host) "
+             "and drop the frames. encode: also encode them with the selected encoder, "
+             "into ffmpeg's null muxer (no file, no audio mux)",
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--decode-every", default="auto",
@@ -560,8 +562,9 @@ def main() -> None:
             "--decode-every is ignored with --tile / --full-frame (input is always "
             "read in segments and decoded every 4-latent stream chunk)"
         )
-    # Discarding still quantizes to the codec's bit depth; no test encode.
-    video_encoder = video_encoder_from_args(args, preflight=not args.benchmark)
+    # --benchmark inference still quantizes to the codec's bit depth but never
+    # encodes, so it skips the test encode.
+    video_encoder = video_encoder_from_args(args, preflight=args.benchmark != "inference")
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available; run this command with host GPU access")
@@ -580,7 +583,7 @@ def main() -> None:
         width=args.width,
         max_frames=args.max_frames,
         input_depth=input_depth,
-        discard_output=args.benchmark,
+        benchmark=args.benchmark,
     )
     early_input = None
 
@@ -714,7 +717,8 @@ def main() -> None:
     console.section("Done")
     saved = Path(result.output_path) if result.output_path else None
     if saved is None:
-        console.row("Saved", console.paint("nothing (--benchmark: not encoded)", "33"))
+        note = "encoded, not saved" if args.benchmark == "encode" else "not encoded"
+        console.row("Saved", console.paint(f"nothing (--benchmark {args.benchmark}: {note})", "33"))
     else:
         size_note = console.dim(format_bytes(saved.stat().st_size)) if saved.exists() else ""
         console.row("Saved", console.paint(str(saved), "1;32"), size_note)

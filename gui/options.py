@@ -159,8 +159,12 @@ OPTIONS: tuple[Option, ...] = (
            placeholder="自動（高さと縦横比から）"),
     Option("max_frames", "最大フレーム数", "出力", "int", None, "--max-frames", nullable=True,
            placeholder="全部"),
-    Option("benchmark", "ベンチマーク（保存しない）", "出力", "bool", False, "--benchmark",
-           help="エンコードとファイル保存を省き、量子化・転送までを実行して結果を捨てます（ベンチマーク用）"),
+    Option("benchmark", "ベンチマーク（保存しない）", "出力", "choice", None, "--benchmark",
+           choices=("inference", "encode"), nullable=True, placeholder="しない（通常の出力）",
+           choice_labels={"inference": "inference（推論のみ、エンコードしない）",
+                          "encode": "encode（エンコードまで実行、ファイルは作らない）"},
+           help="計測用。何も保存しません。inference は量子化・転送までを実行して結果を捨て、"
+                "encode は選んだエンコーダーでのエンコードまで実行します（音声の合成はしません）"),
     # -- processing -----------------------------------------------------------
     Option("split", "分割", "処理方式", "choice", "none",
            choices=("none", "tile", "full_frame"), choice_labels=SPLIT_LABELS,
@@ -332,6 +336,9 @@ def default_values() -> dict:
 def sanitize(values: dict) -> dict:
     """Fill missing keys and drop choices that are no longer valid (e.g. an
     NVENC preset after switching to libx265)."""
+    if isinstance(values.get("benchmark"), bool):
+        # Saved before --benchmark took a mode (it was a switch).
+        values["benchmark"] = "inference" if values["benchmark"] else None
     for option in OPTIONS:
         values.setdefault(option.key, option.default)
         if option.kind == "choice":

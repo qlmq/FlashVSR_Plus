@@ -575,14 +575,16 @@ class IncrementalVideoWriter:
 
     Frames are piped to ffmpeg from a background thread, so encoding
     back-pressure overlaps inference. ``queue_chunks`` bounds how many
-    appended chunks may wait in RAM.
+    appended chunks may wait in RAM. With ``path`` None the encode goes to
+    ffmpeg's null muxer (``--benchmark encode``): same encoder work, no file.
     """
 
     _CLOSE = object()
 
     def __init__(self, path, fps, *, encoder: VideoEncoderConfig | None = None, queue_chunks: int = 2):
-        self.destination = Path(path)
-        self.destination.parent.mkdir(parents=True, exist_ok=True)
+        self.destination = Path(path) if path is not None else None
+        if self.destination is not None:
+            self.destination.parent.mkdir(parents=True, exist_ok=True)
         self.fps = float(fps)
         self.encoder = encoder or VideoEncoderConfig()
         self.encoder.validate()
@@ -603,11 +605,17 @@ class IncrementalVideoWriter:
         pix_fmt_in = "rgb48le" if frame.dtype == np.uint16 else "rgb24"
         # quality=None: no -qscale:v; rate control is set explicitly via
         # -crf / -cq. macro_block_size=1: never resize.
+        if self.destination is None:
+            target = "-"
+            output_params = [*self.encoder.output_params(Path(os.devnull)), "-f", "null"]
+        else:
+            target = str(self.destination)
+            output_params = self.encoder.output_params(self.destination)
         self.writer = imageio_ffmpeg.write_frames(
-            str(self.destination), (width, height),
+            target, (width, height),
             pix_fmt_in=pix_fmt_in, pix_fmt_out=self.encoder.resolved_pixel_format,
             fps=self.fps, quality=None, codec=self.encoder.codec, macro_block_size=1,
-            output_params=self.encoder.output_params(self.destination),
+            output_params=output_params,
         )
         self.writer.send(None)
 
@@ -678,6 +686,18 @@ class IncrementalVideoWriter:
         if first_frame is None:
             raise RuntimeError("No frames were written")
         height, width = first_frame.shape[:2]
+        if destination is None:
+            # Null muxer: nothing to read back.
+            return {
+                "path": None,
+                "frames": frame_count,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                **self.encoder.describe(),
+                "input_bit_depth": int(first_frame.dtype.itemsize * 8),
+                "discarded": True,
+            }
         capture = cv2.VideoCapture(str(destination))
         ok, decoded_bgr = capture.read()
         saved_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -720,7 +740,7 @@ class IncrementalVideoWriter:
 class DiscardingVideoWriter:
     """Writer interface without an encoder: frames are counted and dropped.
 
-    For --benchmark runs. Frames arrive exactly as for a real
+    For --benchmark inference runs. Frames arrive exactly as for a real
     encode (same 8/16-bit depth as the selected codec, already copied to the
     host), so only the ffmpeg encode and the file are left out.
     """
@@ -771,13 +791,14 @@ class DiscardingVideoWriter:
 
 def save_tensor_video(
     video: torch.Tensor,
-    path: str | Path,
+    path: str | Path | None,
     fps: float = 16,
     *,
     value_range: str = "neg_one_to_one",
     encoder: VideoEncoderConfig | None = None,
 ) -> dict[str, Any]:
-    """Save an RGB tensor as HEVC and verify the first decoded frame."""
+    """Save an RGB tensor as HEVC and verify the first decoded frame
+    (``path`` None: encode into the null muxer, nothing is saved)."""
     if video.ndim == 4:
         if video.shape[0] in (1, 3) and video.shape[1] not in (1, 3):
             video = video.permute(1, 0, 2, 3)
