@@ -593,8 +593,8 @@ def main() -> None:
         # Tiled runs read the input on a background thread; start it now so
         # ffmpeg start-up and the first chunk (about 3 s at 4K) overlap the
         # rest of the setup instead of delaying the first chunk. Not before
-        # building the model: that is CPU-bound and took 2 s longer when the
-        # resize threads competed with it. The pipeline closes the reader.
+        # loading the weights: reading and converting them took about 3 s
+        # longer while the resize threads ran. The pipeline closes the reader.
         if config.tiling.enabled:
             early_input = open_tiled_input(config, request)
         kernels = []

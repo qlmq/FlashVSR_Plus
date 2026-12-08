@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): assign= for models built on the meta device.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -82,7 +83,13 @@ def load_model_checkpoint(
     *,
     component_prefix: str | None = None,
     min_coverage: float = 0.0,
+    assign: bool = False,
 ) -> LoadReport:
+    """Load matching tensors into ``model``.
+
+    ``assign`` makes the checkpoint tensors the module's parameters instead
+    of copying into them; use it for a model built on the meta device.
+    """
     state = load_checkpoint_file(checkpoint)
     source = str(checkpoint) if not isinstance(checkpoint, Mapping) else "<mapping>"
     own = model.state_dict()
@@ -102,7 +109,7 @@ def load_model_checkpoint(
             shape_mismatch.append(source_key)
         else:
             accepted[key] = value
-    result = model.load_state_dict(accepted, strict=False)
+    result = model.load_state_dict(accepted, strict=False, assign=assign)
     coverage = len(accepted) / max(len(own), 1)
     if coverage < min_coverage:
         raise RuntimeError(

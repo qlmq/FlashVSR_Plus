@@ -594,6 +594,14 @@ It overlaps the rest of the setup, which takes a little longer while the
 reader runs: per job about 3 s is saved without `--int8` and about 1.5 s
 with it.
 
+The DiT is built on the meta device and takes the checkpoint tensors as its
+parameters (`load_state_dict(assign=True)`), instead of randomly
+initializing 1.7 B float32 weights on the CPU and copying the checkpoint
+over them. Loading the model went from about 17 s to 4.6 s (with `--int8`),
+and the FHD peak RAM from 12.3 to 9.9 GiB; the weights and the output are
+unchanged. If the checkpoints do not cover every parameter, the model is
+built the regular way.
+
 `--fast-norm` (off by default) fuses the DiT
 RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from

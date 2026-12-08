@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): Tiny Decoder precision (decoder.tiny_dtype).
+# Modified from the original FlashVSR+ (2026): Tiny Decoder precision (decoder.tiny_dtype),
+#   denoiser built on the meta device and loaded with assign=True.
 from __future__ import annotations
 
 import torch
@@ -35,6 +36,25 @@ def _load_context(path: str | None) -> torch.Tensor | None:
     return value.squeeze(0) if value.ndim == 3 and value.shape[0] == 1 else value
 
 
+def _load_denoiser_weights(model, paths: ModelPaths, *, assign: bool) -> None:
+    if paths.dit:
+        load_model_checkpoint(
+            model, require_path(paths.dit, "DiT"), min_coverage=0.95, assign=assign,
+        )
+    if paths.student:
+        load_model_checkpoint(
+            model, require_path(paths.student, "student"), min_coverage=0.95, assign=assign,
+        )
+    if paths.lq_projection:
+        load_model_checkpoint(
+            model.LQ_proj_in,
+            require_path(paths.lq_projection, "LQ projection"),
+            component_prefix="LQ_proj_in.",
+            min_coverage=0.95,
+            assign=assign,
+        )
+
+
 def _build_denoiser(config: InferenceConfig, paths: ModelPaths, factories: ComponentFactories):
     if factories.denoiser is not None:
         return factories.denoiser(config, paths.dit)
@@ -48,18 +68,22 @@ def _build_denoiser(config: InferenceConfig, paths: ModelPaths, factories: Compo
             layers=config.replacement_layers,
         ),
     )
+    if paths.dit or paths.student or paths.lq_projection:
+        # Build on the meta device and adopt the checkpoint tensors as the
+        # parameters: the random initialization of 1.7 B float32 weights on
+        # the CPU took 8.4 s and was overwritten by the checkpoint anyway.
+        # The weights are the same tensors, so results are bit-identical.
+        with torch.device("meta"):
+            model = build_model(model_config)
+        _load_denoiser_weights(model, paths, assign=True)
+        if not any(
+            tensor.is_meta for tensor in (*model.parameters(), *model.buffers())
+        ):
+            return model
+        # Some weights are not in the checkpoints: build with the regular
+        # initialization for them.
     model = build_model(model_config)
-    if paths.dit:
-        load_model_checkpoint(model, require_path(paths.dit, "DiT"), min_coverage=0.95)
-    if paths.student:
-        load_model_checkpoint(model, require_path(paths.student, "student"), min_coverage=0.95)
-    if paths.lq_projection:
-        load_model_checkpoint(
-            model.LQ_proj_in,
-            require_path(paths.lq_projection, "LQ projection"),
-            component_prefix="LQ_proj_in.",
-            min_coverage=0.95,
-        )
+    _load_denoiser_weights(model, paths, assign=False)
     return model
 
 
