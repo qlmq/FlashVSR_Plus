@@ -14,7 +14,6 @@ from pathlib import Path
 
 OUTPUT_SUFFIX = "-flashvsrp"
 TILE_ALIGN = 8        # inference.tiling.TILE_ALIGN
-INPUT_MULTIPLE = 128  # inference.config.INPUT_MULTIPLE
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".mov", ".avi", ".m2ts", ".mts", ".ts", ".webm", ".wmv",
@@ -112,7 +111,7 @@ def output_size(info: dict, values: dict) -> tuple[int, int] | None:
     if not (height or width) or "width" not in info:
         return None
     aspect = info["width"] * info.get("sar", 1.0) / info["height"]
-    multiple = TILE_ALIGN if values.get("split", "none") != "none" else INPUT_MULTIPLE
+    multiple = TILE_ALIGN  # untiled sizes off the 128 grid are processed larger, then downscaled
 
     def snap(value: float) -> int:
         return max(multiple, int(round(value / multiple)) * multiple)

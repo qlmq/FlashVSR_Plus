@@ -127,15 +127,23 @@ def _set_aside(path: Path, problems: list[str]) -> None:
 # The CLI defaults match the original FlashVSR+. "Quality" presets add only
 # what never degrades the output: 4K tiling, KV prefetch (bit-identical), the
 # fused / FP16 Tiny Decoder and FP16 LQ projection (closer to FP32 than the
-# original BF16) and 16-bit input for 10/12-bit sources. "Faster" presets add the
+# original BF16) and 16-bit input for 10/12-bit sources. "Performance" presets add the
 # options that trade a little accuracy for speed: fast-norm, INT8 DiT layers,
 # the TensorRT decoder with INT8 MemBlocks (falls back to PyTorch without
 # tensorrt) and INT8 LQ projection convolutions.
 _LOSSLESS = {"color_correction": True, "input_depth": "auto",
              "decoder_fusion": True, "decoder_dtype": "fp16", "lq_proj_dtype": "fp16"}
-_FASTER = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True,
-           "decoder_int8": True, "lq_proj_dtype": "int8",
-           "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
+_PERFORMANCE = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True,
+                "decoder_int8": True, "lq_proj_dtype": "int8",
+                "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
+# "Balanced" (between the two): the Performance options that cost the least
+# accuracy for their speed; at 4K with the whole frame in one piece (no tiles;
+# more coherent, about 8% slower than tiles; no KV prefetch, which ran out of
+# VRAM there on longer runs). Left out: fast-norm (PSNR 46 dB for 6-7%),
+# INT8 LQ projection (48.5 dB for 7-8%) and the shorter KV cache.
+_BALANCED = {"dit_quant": "int8", "decoder_tensorrt": True, "decoder_int8": True,
+             "attn_kernel": "sage_block_sparse"}
+_FULL_FRAME_4K = {"height": 2160, "split": "full_frame"}
 # Tile size chosen per video for the fewest processed pixels (at most
 # 768x3840): 3 full-width 768-row tiles for 16:9, the fastest measured layout
 # (RTX 4070 Ti Super); 3 tiles of 1024x2176 for 4:3, ~10% faster than
@@ -144,13 +152,15 @@ _FASTER = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True,
 # layers: 4 of them ran out of VRAM on long videos.
 _TILES_4K = {"height": 2160, "split": "tile", "tile_auto": True,
              "tile_height": 768, "tile_width": 3840, "kv_prefetch": True}
-_FHD = {"height": 1152}
+_FHD = {"height": 1080, "decode_every": "60"}
 
 BUILTIN_PRESETS = {
     "4K: Quality": {**_TILES_4K, **_LOSSLESS},
-    "4K: Faster": {**_TILES_4K, **_LOSSLESS, **_FASTER},
+    "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED},
+    "4K: Performance": {**_TILES_4K, **_LOSSLESS, **_PERFORMANCE},
     "FHD: Quality": {**_FHD, **_LOSSLESS},
-    "FHD: Faster": {**_FHD, **_LOSSLESS, **_FASTER},
+    "FHD: Balanced": {**_FHD, **_LOSSLESS, **_BALANCED},
+    "FHD: Performance": {**_FHD, **_LOSSLESS, **_PERFORMANCE},
 }
 
 
@@ -159,19 +169,20 @@ BUILTIN_ENCODE_PRESETS = {
     # H.264: 8-bit 4:2:0; AV1 NVENC: p7 / uhq / CQ 20 / 10-bit, RTX 40 and newer;
     # AV1 SVT: SVT-AV1 on the CPU, needs an ffmpeg with libsvtav1;
     # FFV1: lossless 10-bit 4:2:0 in .mkv).
+    # Listed AV1, HEVC, H.264, FFV1, NVENC first within each codec.
+    "AV1 NVENC": {"video_codec": "av1_nvenc"},
+    "AV1 SVT": {"video_codec": "libsvtav1"},
     "HEVC NVENC": {},
     "HEVC x265": {"video_codec": "libx265"},
     "H.264 NVENC": {"video_codec": "h264_nvenc"},
     "H.264 x264": {"video_codec": "libx264"},
-    "AV1 NVENC": {"video_codec": "av1_nvenc"},
-    "AV1 SVT": {"video_codec": "libsvtav1"},
     "FFV1": {"video_codec": "ffv1"},
 }
 
 _STORES = {
     # kind: (file name, built-in presets, default preset)
-    "process": ("presets.json", BUILTIN_PRESETS, "4K: Faster"),
-    "encode": ("encode_presets.json", BUILTIN_ENCODE_PRESETS, "HEVC NVENC"),
+    "process": ("presets.json", BUILTIN_PRESETS, "4K: Balanced"),
+    "encode": ("encode_presets.json", BUILTIN_ENCODE_PRESETS, "AV1 NVENC"),
 }
 
 

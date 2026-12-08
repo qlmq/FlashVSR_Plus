@@ -12,9 +12,11 @@ from inference.loading import ComponentFactories, ModelBundle, ModelPaths, build
 from inference.output import (
     DiscardingVideoWriter,
     IncrementalVideoWriter,
+    ShrinkingWriter,
     VideoEncoderConfig,
     mux_source_audio,
     save_tensor_video,
+    shrink_video,
     temporary_video_path,
 )
 from inference.preprocessing import (
@@ -127,6 +129,8 @@ class FlashVSRInferencePipeline:
         writer = None
         if incremental:
             writer = _make_writer(request, encoded_path, fps, video_encoder)
+            if request.output_height is not None:
+                writer = ShrinkingWriter(writer, request.output_height, request.output_width)
         try:
             output = self.runner.run(
                 model_input, request.context, progress=progress,
@@ -170,6 +174,8 @@ class FlashVSRInferencePipeline:
                 progress("Color correction complete")
         elif self.color_corrector is not None and progress is not None:
             progress("Color correction complete (per decode segment)")
+        if video is not None and request.output_height is not None:
+            video = shrink_video(video, request.output_height, request.output_width)
         output_path = None
         artifact = locals().get("artifact", None)
         if video is not None and (destination is not None or request.benchmark == "encode"):
@@ -267,6 +273,8 @@ class FlashVSRInferencePipeline:
         try:
             if request.height is None or request.width is None:
                 raise ValueError("tiled inference requires an explicit output height and width")
+            if request.output_height is not None:
+                raise ValueError("tiled inference pads to its tile grid; no output downscale")
             fps = get_lq_video_fps(request)
             frames = (
                 prefetched_input if prefetched_input is not None

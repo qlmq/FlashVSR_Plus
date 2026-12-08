@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): input_depth (8 / 16-bit input decoding),
-#   discard_output.
+#   discard_output, output_height / output_width (final downscale).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -17,6 +17,11 @@ class InferenceRequest:
     context: torch.Tensor | None = None
     height: int | None = None
     width: int | None = None
+    # Final size when it differs from the processing size (height x width):
+    # the output is downscaled to it just before encoding. Only smaller
+    # sizes (no upscaling); not with tiling (it pads instead).
+    output_height: int | None = None
+    output_width: int | None = None
     max_frames: int | None = None
     fps: float | None = None
     # 8: decode file inputs as 8-bit RGB; 16: as 16-bit RGB (for 10/12-bit sources).
@@ -45,6 +50,14 @@ class InferenceRequest:
             raise ValueError("input_depth must be 8 or 16")
         if (self.height is None) != (self.width is None):
             raise ValueError("height and width must be provided together")
+        if (self.output_height is None) != (self.output_width is None):
+            raise ValueError("output_height and output_width must be provided together")
+        if self.output_height is not None and (
+            self.height is None
+            or not 0 < self.output_height <= self.height
+            or not 0 < self.output_width <= self.width
+        ):
+            raise ValueError("the output size must not exceed the processing size")
         if self.benchmark not in (None, "inference", "encode"):
             raise ValueError("benchmark must be None, 'inference' or 'encode'")
 

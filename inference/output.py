@@ -575,6 +575,49 @@ def video_to_uint8_frames(video: torch.Tensor, *, value_range: str = "neg_one_to
     return video_to_frames(video, depth=8, value_range=value_range)
 
 
+def shrink_video(video: torch.Tensor, height: int, width: int, *, chunk_frames: int = 8) -> torch.Tensor:
+    """Downscale ``[1, C, F, H, W]`` to ``height x width`` (never larger).
+
+    Bicubic with antialiasing (a proper low-pass for downscaling), on the GPU
+    when there is one, a few frames at a time; the result keeps the input's
+    dtype and device.
+    """
+    if video.shape[-2:] == (height, width):
+        return video
+    if height > video.shape[-2] or width > video.shape[-1]:
+        raise ValueError("shrink_video only downscales")
+    device = video.device
+    if device.type != "cuda" and torch.cuda.is_available():
+        device = torch.device("cuda")
+    out = torch.empty((*video.shape[:3], height, width), dtype=video.dtype, device=video.device)
+    for start in range(0, video.shape[2], chunk_frames):
+        part = video[0, :, start:start + chunk_frames].transpose(0, 1)
+        part = torch.nn.functional.interpolate(
+            part.to(device=device, dtype=torch.float32), size=(height, width),
+            mode="bicubic", antialias=True, align_corners=False,
+        )
+        out[0, :, start:start + chunk_frames] = part.transpose(0, 1).to(out.device, out.dtype)
+    return out
+
+
+class ShrinkingWriter:
+    """Segment writer wrapper that downscales each appended video segment
+    (see :func:`shrink_video`) before handing it to ``writer``."""
+
+    def __init__(self, writer, height: int, width: int):
+        self.writer = writer
+        self.size = (height, width)
+
+    def append(self, video, **kwargs):
+        return self.writer.append(shrink_video(video, *self.size), **kwargs)
+
+    def append_frames(self, frames):
+        raise RuntimeError("ShrinkingWriter takes tensors (append), not frames")
+
+    def __getattr__(self, name):
+        return getattr(self.writer, name)
+
+
 class IncrementalVideoWriter:
     """Append bounded CPU tensors to a single encoder session.
 

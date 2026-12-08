@@ -454,8 +454,9 @@ FULL_FRAME_FFN_CHUNK_TOKENS = 32768
 
 def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
     """Return (height, width); a missing side follows the input's display
-    aspect ratio (SAR applied), rounded to the size multiple of the mode."""
-    from inference.config import INPUT_MULTIPLE
+    aspect ratio (SAR applied), rounded to a multiple of 8. Untiled runs whose
+    size is not a multiple of 128 are processed larger and downscaled (see
+    processing_size)."""
     from inference.preprocessing.input import probe_video
     from inference.tiling import TILE_ALIGN
 
@@ -465,7 +466,7 @@ def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
         return args.height, args.width
     probe = probe_video(Path(args.input).expanduser())
     aspect = probe.width * probe.pixel_aspect / probe.height  # display width / height
-    multiple = TILE_ALIGN if (args.tile or args.full_frame) else INPUT_MULTIPLE
+    multiple = TILE_ALIGN
 
     def snap(value: float) -> int:
         return max(multiple, int(round(value / multiple)) * multiple)
@@ -473,6 +474,36 @@ def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
     if args.width is None:
         return args.height, snap(args.height * aspect)
     return snap(args.width / aspect), args.width
+
+
+def processing_size(height: int, width: int, multiple: int) -> tuple[int, int]:
+    """Size to run the model at for an output of height x width that is not a
+    multiple of ``multiple`` (the untiled path needs multiples of 128).
+
+    Both sides are at least the output's, so the final step only downscales.
+    The smallest size that keeps the aspect ratio (within 0.5%) is used when
+    it adds at most 25% more pixels than rounding each side up on its own:
+    1080x1920 runs at 1152x2048 and 1080x1440 at 1152x1536. Otherwise each
+    side is rounded up (720x1280 -> 768x1280): the picture is processed
+    slightly stretched and the downscale undoes it.
+    """
+    def up(value: float) -> int:
+        return max(multiple, -(-int(value - 1e-6) // multiple) * multiple)
+
+    rounded = (up(height), up(width))
+    aspect = width / height
+    candidates = []
+    for step in range(4):
+        h = rounded[0] + step * multiple
+        candidates.append((h, up(width * h / height)))
+        w = rounded[1] + step * multiple
+        candidates.append((up(height * w / width), w))
+    limit = 1.25 * rounded[0] * rounded[1]
+    kept = [
+        size for size in candidates
+        if abs(size[1] / size[0] / aspect - 1) <= 0.005 and size[0] * size[1] <= limit
+    ]
+    return min(kept, key=lambda size: size[0] * size[1]) if kept else rounded
 
 
 def resolve_output_path(args: argparse.Namespace) -> Path:
@@ -507,6 +538,14 @@ def main() -> None:
         output.parent.mkdir(parents=True, exist_ok=True)
     given = (args.height, args.width)
     args.height, args.width = resolve_output_size(args)
+    # Untiled runs need multiples of 128: run at the nearest larger size and
+    # downscale the result (tiling pads to its grid instead).
+    process_size = (args.height, args.width)
+    if not (args.tile or args.full_frame):
+        from inference.config import INPUT_MULTIPLE
+
+        if args.height % INPUT_MULTIPLE or args.width % INPUT_MULTIPLE:
+            process_size = processing_size(args.height, args.width, INPUT_MULTIPLE)
 
     tiny_decoder_mode = (
         "serial" if args.serial_tiny_decoder else args.tiny_decoder_mode
@@ -586,8 +625,10 @@ def main() -> None:
     request = InferenceRequest(
         input_path=args.input,
         output_path=output,
-        height=args.height,
-        width=args.width,
+        height=process_size[0],
+        width=process_size[1],
+        output_height=args.height if process_size != (args.height, args.width) else None,
+        output_width=args.width if process_size != (args.height, args.width) else None,
         max_frames=args.max_frames,
         input_depth=input_depth,
         benchmark=args.benchmark,
@@ -682,6 +723,10 @@ def main() -> None:
         if None in given:
             derived = "height" if given[0] is None else "width"
             size += " " + console.dim(f"({derived} from aspect)")
+        if process_size != (args.height, args.width):
+            size += " " + console.dim(
+                f"(processed at {process_size[1]}×{process_size[0]}, then downscaled)"
+            )
         console.cont(f"{size} · {_encoder_summary(video_encoder)}")
         for warning in warnings:
             console.warn(warning)

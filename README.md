@@ -75,7 +75,7 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
   output (`--fast-norm`, `--decoder-fusion`, `--decoder-dtype fp16`,
   `--lq-proj-dtype fp16`, `--input-depth auto`, `--dit-quant int8` / `--dit-quant fp8`, `--attn-kernel sage_block_sparse`,
   ...) are off unless given; the
-  Batch GUI's `Faster` presets turn them on.
+  Batch GUI's `Performance` presets turn them on.
 - **HEVC 10-bit output:** `hevc_nvenc` by default; `libx265`, H.264
   (`h264_nvenc`, `libx264`), AV1 (`av1_nvenc`, `libsvtav1`) and lossless FFV1 (`.mkv`)
   optional, with every
@@ -389,7 +389,7 @@ CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (about 1.6 fps from 1080p, the GUI's 4K: Faster preset): tile
+# Fastest measured settings (about 1.6 fps from 1080p, the GUI's 4K: Performance preset): tile
 # size chosen per video (three full-width 768x3840 tiles for 16:9, three
 # 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
 # attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
@@ -481,7 +481,15 @@ packet count without decoding) so the progress bar and ETA are correct.
   the input is refused.
 - `--height` or `--width` alone is enough: the other side follows the input's
   display aspect ratio (sample aspect ratio applied), rounded to a multiple of
-  8 with `--tile` / `--full-frame` and to 128 otherwise.
+  8.
+- Without `--tile` / `--full-frame` the model needs multiples of 128. Other
+  sizes are processed at a larger multiple of 128 and downscaled at the end
+  (bicubic with antialiasing on the GPU, never enlarged): 1920x1080 runs at
+  2048x1152 and 1440x1080 at 1536x1152. The aspect ratio is kept when that
+  costs at most 25% more pixels than rounding each side up; otherwise each
+  side is rounded up (1280x720 runs at 1280x768) and the downscale undoes the
+  slight stretch. The console shows the processing size next to the output
+  size.
 
 ### Output encoding
 
@@ -716,7 +724,7 @@ that reads the token tensor and writes INT8 (LayerNorm + modulation +
 quantization 1.38 ms to 0.37 ms for 46080 tokens). The rotation is exact on
 the BF16 input, where comfy-kitchen rounds on the way, so the output changes
 slightly but moves closer to BF16 Linear layers (PSNR-Y 53.74 against 53.59
-dB). 4K: Faster settings, 45 frames, AV1 NVENC, two rounds:
+dB). 4K: Performance settings, 45 frames, AV1 NVENC, two rounds:
 
 | Input (tiles) | neither | Q/K/V fused | both |
 |---|---:|---:|---:|
@@ -749,7 +757,7 @@ through a Triton kernel in the style of SageAttention: the same learned block
 mask as `block_sparse`, but QK^T as an INT8 matrix multiply (per-block scales,
 K smoothed by its mean) and P·V in FP16 with FP16 accumulation. It needs only
 Triton. On an RTX 4070 Ti Super the attention takes 42% less time on the 5
-sparse layers and 39% less on the 25 sliding layers; with the 4K: Faster
+sparse layers and 39% less on the 25 sliding layers; with the 4K: Performance
 settings the DiT time drops by about 12% (0.910 → 0.979 fps), at FHD the run
 is about 2-3% faster. The output changes slightly (PSNR about 50 dB against
 `block_sparse`, less than `--dit-quant int8`). The official SageAttention cannot take a
@@ -765,7 +773,7 @@ faster, output changed by about 50 dB PSNR).
 The stream DiT keeps its residual tensor row-major (`patchify` returns a
 channels-first view; copying it once lets the fused element-wise kernels
 apply and saves a hidden copy before every Linear). The output is
-bit-identical and the DiT time drops by about 10% (4K: Faster settings,
+bit-identical and the DiT time drops by about 10% (4K: Performance settings,
 1.016-1.019 → 1.052 fps).
 
 ### Console report and progress
@@ -823,12 +831,12 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--output PATH` | none | Output file path; takes precedence over the two options below. |
 | `--output-dir DIR` | input's folder | Output folder. |
 | `--output-name NAME` | `<input name>-flashvsrp.mp4` | Output file name (the codec's extension, `.mp4` or `.mkv` for FFV1, is added when it has none). |
-| `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8 with `--tile` / `--full-frame`, otherwise 128. |
+| `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8. Untiled sizes that are not multiples of 128 are processed at a larger multiple of 128 and downscaled at the end. |
 | `--benchmark [inference\|encode]` | off | Benchmark mode, nothing is saved (no warm-up or repeated runs). `inference` (also plain `--benchmark`): run everything up to the encoder (color correction, quantization to the codec's bit depth, copy to the host) and drop the frames, leaving out the encoder's share of the run (about 6% faster than an `av1_nvenc` encode at 45 frames). `encode`: also encode with the selected encoder into ffmpeg's null muxer (no file, no audio mux), to include the encoder's cost. |
 | `--full-frame` | off | Process the whole frame without tiling. |
 | `--tile` | off | Enable tiled inference. |
 | `--tile-height N` / `--tile-width N` | `1152` / `2048` | Tile size, multiples of 128. When the output fits in one tile along an axis, that axis is padded to a multiple of 128 and covered by one tile (cropped after blending), so 768x3840 tiles give three full-width tiles for both 16:9 (3840x2160) and 4:3 (2880x2160, padded to 2944) output. |
-| `--tile-auto` | off | Choose the tile size per video: the fewest pixels processed by the DiT and the decoder (tile count x (tile area + decoder sub-tile area), overlaps and padding included), shortest side at least 512, ties to fewer tiles. `--tile-height` / `--tile-width` are ignored. 16:9 4K gets three 768x3840 tiles; 4:3 4K (2880x2160) gets three 1024x2176 tiles, about 10% faster than 2944x768 strips (1.39 vs 1.25 fps, 4K: Faster settings) with less VRAM (7.9 vs 9.1 GiB), because the decoder no longer splits each tile into overlapping 2048-wide sub-tiles. |
+| `--tile-auto` | off | Choose the tile size per video: the fewest pixels processed by the DiT and the decoder (tile count x (tile area + decoder sub-tile area), overlaps and padding included), shortest side at least 512, ties to fewer tiles. `--tile-height` / `--tile-width` are ignored. 16:9 4K gets three 768x3840 tiles; 4:3 4K (2880x2160) gets three 1024x2176 tiles, about 10% faster than 2944x768 strips (1.39 vs 1.25 fps, 4K: Performance settings) with less VRAM (7.9 vs 9.1 GiB), because the decoder no longer splits each tile into overlapping 2048-wide sub-tiles. |
 | `--tile-max-pixels N` | `2949120` | Largest tile area (768x3840) `--tile-auto` may choose. |
 | `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
 | `--tile-color-batch N` | `4` | Frames per GPU batch for post-merge color correction. |
@@ -881,9 +889,10 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
-  - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --lq-proj-dtype int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
-  - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
-- Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `AV1 SVT`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
+  - `4K: Balanced` (the default): `--full-frame` (the whole frame in one piece: more coherent, about 8% slower than tiles; no `--kv-prefetch`, which can run out of VRAM there), the `4K: Quality` options, plus `--dit-quant int8 --decoder-tensorrt --decoder-int8 --attn-kernel sage_block_sparse` (the `4K: Performance` options that cost the least accuracy for their speed).
+  - `4K: Performance` (fastest measured): `4K: Quality` plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --lq-proj-dtype int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
+  - `FHD: Quality` / `FHD: Balanced` / `FHD: Performance`: the same options without tiling or `--full-frame`, at `--height 1080` (processed at 1152 and downscaled) with `--decode-every 60` (without it the whole input is loaded into RAM).
+- Built-in encoding presets, each codec at its defaults: `AV1 NVENC` (the default), `AV1 SVT`, `HEVC NVENC`, `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets (`presets.json`, `encode_presets.json`) and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
 - `python -m gui.check_options` checks that the GUI option table matches the CLI parser.
