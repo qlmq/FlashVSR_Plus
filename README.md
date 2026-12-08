@@ -595,6 +595,16 @@ the float32 path). At 1080p with the `FHD: Performance` options and
 `--decode-every 60`, a 1535-frame video went from about 1.5 fps with a 47 GiB
 RAM peak to 5.1 fps with 25 GiB.
 
+With tiles or `--full-frame`, the quantized frames of each chunk go to a
+page-locked buffer on a side CUDA stream, and a worker thread hands them to
+the encoder, so the device-to-host copy no longer blocks the next chunk. The
+input chunks read ahead are kept as they are rather than copied once more,
+and the LQ projection reads its window as a view. Outputs are bit-identical.
+For 180 4K frames with the `4K: Performance` options, the main thread's input
+and color/quantize time went from 7.7 s to 4.4 s (about +1% fps, within the
+run-to-run spread), for about 1.6 GiB more RAM (two page-locked frame buffers
+and the uncopied input chunks).
+
 The `--cf` wavelet color correction also runs as Triton kernels (CUDA): each
 level blurs the output and the reference in one memory-bound pass, and the
 last level adds the subtraction, addition and clamp. The taps are summed in

@@ -15,6 +15,7 @@ full-frame LQ reference and handed to the writer. No intermediate files.
 from __future__ import annotations
 
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -23,7 +24,7 @@ import torch
 
 from inference.config import INPUT_MULTIPLE, TEMPORAL_DOWNSAMPLE
 from inference.postprocessing import WaveletColorCorrector
-from inference.output import video_to_frames
+from inference.output import quantize_frames, video_to_frames
 from inference.preprocessing import TemporalVideoStream
 from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
@@ -46,6 +47,80 @@ def _pad_frames(value: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
         edge = value[..., -1:].expand(*value.shape[:-1], pad_w)
         value = torch.cat((value, edge), dim=-1)
     return value
+
+
+class _FrameDownload:
+    """Hands each chunk's integer frames to the writer without stalling the GPU.
+
+    The frames are quantized on the GPU as before; instead of a synchronous
+    copy to pageable memory (about 4.4 GB/s, 2 s per 180 4K 16-bit frames on
+    the critical path) they go to a page-locked buffer on a side stream, so
+    the copy engine overlaps the next chunk's compute. A worker thread waits
+    for the copy, moves the frames into a numpy-owned array (the writer
+    thread frees those; see video_to_frames) and appends them in chunk
+    order. Two buffers alternate; reusing one first waits for its delivery,
+    which also passes the writer's back-pressure on. Bit-identical.
+    """
+
+    SLOTS = 2
+
+    def __init__(self, writer, pool: HostBufferPool, device: torch.device, capacity: int):
+        self.writer = writer
+        self.pool = pool
+        self.capacity = capacity
+        self.stream = torch.cuda.Stream(device=device)
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame-download")
+        self.pending: list[Future | None] = [None] * self.SLOTS
+        self.slot = 0
+        self.host: torch.Tensor | None = None
+
+    def begin(self, count: int, height: int, width: int, depth: int) -> None:
+        self._wait(self.slot)
+        dtype = torch.uint8 if depth == 8 else torch.uint16
+        shape = (max(self.capacity, count), height, width, 3)
+        self.host = self.pool.get(
+            ("frames", self.slot), torch.empty(shape, dtype=dtype, device="meta")
+        )[:count]
+
+    def copy(self, start: int, frames: torch.Tensor) -> None:
+        """Queue the D2H copy of quantized ``[F,H,W,3]`` frames at ``start``."""
+        self.stream.wait_stream(torch.cuda.current_stream(frames.device))
+        with torch.cuda.stream(self.stream):
+            self.host[start:start + frames.shape[0]].copy_(frames, non_blocking=True)
+        # The side stream still reads the frames after the caller drops them.
+        frames.record_stream(self.stream)
+
+    def submit(self) -> None:
+        copied = torch.cuda.Event()
+        copied.record(self.stream)
+        self.pending[self.slot] = self.executor.submit(self._deliver, copied, self.host)
+        self.host = None
+        self.slot = (self.slot + 1) % self.SLOTS
+
+    def _deliver(self, copied: torch.cuda.Event, host: torch.Tensor) -> None:
+        copied.synchronize()
+        frames = np.empty(
+            tuple(host.shape), dtype=np.uint8 if host.dtype == torch.uint8 else np.uint16
+        )
+        torch.from_numpy(frames).copy_(host)
+        self.writer.append_frames(frames)
+
+    def _wait(self, slot: int) -> None:
+        future, self.pending[slot] = self.pending[slot], None
+        if future is not None:
+            future.result()
+
+    def close(self) -> None:
+        """Wait for every delivery (re-raising a writer error)."""
+        try:
+            for slot in range(self.SLOTS):
+                self._wait(slot)
+        finally:
+            for slot in range(self.SLOTS):
+                future = self.pending[slot]
+                if future is not None:
+                    future.cancel()
+            self.executor.shutdown(wait=True)
 
 
 @dataclass
@@ -166,18 +241,24 @@ class TiledStreamRunner(StreamRunner):
             del decoded
         return accumulator.div_(total)
 
-    def _finish_frames(self, corrector, video, reference, device, depth=8, host=None):
+    def _finish_frames(self, corrector, video, reference, device, depth=8, host=None, download=None):
         """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
 
         Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
         (depth 16) frames reach the host, written straight into one array for
-        the whole chunk (no per-batch arrays to concatenate).
+        the whole chunk (no per-batch arrays to concatenate). With
+        ``download`` (a _FrameDownload) they go to the writer asynchronously
+        and nothing is returned.
         """
         batch = self.config.tiling.color_batch_frames
         count, height, width = video.shape[2], video.shape[3], video.shape[4]
-        frames = np.empty(
-            (count, height, width, 3), dtype=np.uint8 if depth == 8 else np.uint16
-        )
+        if download is not None:
+            download.begin(count, height, width, depth)
+            frames = None
+        else:
+            frames = np.empty(
+                (count, height, width, 3), dtype=np.uint8 if depth == 8 else np.uint16
+            )
         for start in range(0, count, batch):
             stop = min(start + batch, count)
             generated = video[:, :, start:stop].to(device)
@@ -187,8 +268,13 @@ class TiledStreamRunner(StreamRunner):
                 )
                 generated = corrector(generated, style)
                 del style
-            video_to_frames(generated, depth=depth, out=frames[start:stop])
+            if download is not None:
+                download.copy(start, quantize_frames(generated, depth=depth))
+            else:
+                video_to_frames(generated, depth=depth, out=frames[start:stop])
             del generated
+        if download is not None:
+            download.submit()
         return frames
 
     def _reference_on_device(self, reference, device, host, batch):
@@ -359,7 +445,13 @@ class TiledStreamRunner(StreamRunner):
         produced_frames = 0
         process_count = 0
         pinned_peak = 0
-        chunks = input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE)
+        # The projection window is only read (cropped and uploaded per tile),
+        # so it can be a view of the buffered input instead of a copy.
+        chunks = input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE, copy=False)
+        download = (
+            _FrameDownload(segment_writer, pool, device, 4 * chunk_latents)
+            if segment_writer is not None and device.type == "cuda" else None
+        )
         try:
             while True:
                 started = time.perf_counter()
@@ -470,9 +562,12 @@ class TiledStreamRunner(StreamRunner):
                         frames = self._finish_frames(
                             corrector, video, reference[:, :, :frame_count], device,
                             depth=getattr(segment_writer, "input_depth", 8), host=pool,
+                            download=download,
                         )
                     with timer.stage("write"):
-                        if segment_writer is not None:
+                        if download is not None:
+                            pass  # appended by the download worker
+                        elif segment_writer is not None:
                             segment_writer.append_frames(frames)
                         else:
                             outputs.append(
@@ -490,9 +585,18 @@ class TiledStreamRunner(StreamRunner):
                         produced=produced_frames, seconds=time.perf_counter() - started,
                     ))
                 del video, reference, decoder_lq, projection_chunk
+            if download is not None:
+                with timer.stage("write"):
+                    download.close()
+                download = None
             result = None if segment_writer is not None else torch.cat(outputs, dim=2)
             outputs.clear()
         finally:
+            if download is not None:
+                try:
+                    download.close()
+                except BaseException:
+                    pass  # the error that got us here is the one to report
             if transfer_stream is not None:
                 transfer_stream.synchronize()
             for tile in tiles:

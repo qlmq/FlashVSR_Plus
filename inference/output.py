@@ -544,6 +544,25 @@ def video_to_frames(
     ``out``, a numpy array of the result's shape and dtype, receives the
     frames instead of a new array (e.g. a slice of a whole chunk's frames).
     """
+    value = quantize_frames(video, depth=depth, value_range=value_range)
+    # Copy into a numpy-owned array rather than returning ``tensor.numpy()``:
+    # the writer thread frees these, and torch-allocated CPU blocks freed on
+    # another thread were never returned to the OS on Windows (RSS grew by
+    # one chunk per chunk); numpy-owned memory is released normally.
+    np_dtype = np.uint8 if depth == 8 else np.uint16
+    if out is None:
+        out = np.empty(tuple(value.shape), dtype=np_dtype)
+    elif out.shape != tuple(value.shape) or out.dtype != np_dtype:
+        raise ValueError(f"out must be {np.dtype(np_dtype)} {tuple(value.shape)}, got {out.dtype} {out.shape}")
+    torch.from_numpy(out).copy_(value)
+    return out
+
+
+def quantize_frames(
+    video: torch.Tensor, *, depth: int = 8, value_range: str = "neg_one_to_one",
+) -> torch.Tensor:
+    """The integer frames of :func:`video_to_frames` as a contiguous
+    ``[F,H,W,3]`` uint8 / uint16 tensor where ``video`` lives."""
     if video.ndim != 5 or video.shape[0] != 1 or video.shape[1] != 3:
         raise ValueError("Expected one RGB video [1,3,F,H,W]")
     if depth not in (8, 16):
@@ -557,18 +576,7 @@ def video_to_frames(
         )
     scale, dtype = (255.0, torch.uint8) if depth == 8 else (65535.0, torch.uint16)
     # Contiguous before the device-to-host copy (a strided copy is slower).
-    value = value.clamp_(0, 1).mul_(scale).round_().to(dtype).contiguous()
-    # Copy into a numpy-owned array rather than returning ``tensor.numpy()``:
-    # the writer thread frees these, and torch-allocated CPU blocks freed on
-    # another thread were never returned to the OS on Windows (RSS grew by
-    # one chunk per chunk); numpy-owned memory is released normally.
-    np_dtype = np.uint8 if depth == 8 else np.uint16
-    if out is None:
-        out = np.empty(tuple(value.shape), dtype=np_dtype)
-    elif out.shape != tuple(value.shape) or out.dtype != np_dtype:
-        raise ValueError(f"out must be {np.dtype(np_dtype)} {tuple(value.shape)}, got {out.dtype} {out.shape}")
-    torch.from_numpy(out).copy_(value)
-    return out
+    return value.clamp_(0, 1).mul_(scale).round_().to(dtype).contiguous()
 
 
 def video_to_uint8_frames(video: torch.Tensor, *, value_range: str = "neg_one_to_one") -> np.ndarray:

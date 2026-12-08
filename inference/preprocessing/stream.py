@@ -61,10 +61,11 @@ class TemporalVideoStream:
             self.source_frames += value.shape[2]
             self.last_frame = value[:, :, -1:].clone()
             if self.repeat_factor == 1:
-                # Copy on this thread rather than holding the prefetch
-                # thread's array for a whole chunk: holding it raised the
-                # Windows process peak by about 0.7 GiB at 4K.
-                expanded = value.clone()
+                # Keep the prefetch thread's (numpy-owned) array as the
+                # segment. Copying it here instead lowered the Windows process
+                # peak by about 0.4 GiB RSS / 0.7 GiB private at 4K but cost
+                # about 1.5 s of main-thread time per 180 4K frames.
+                expanded = value
             elif first:
                 expanded = torch.cat((value[:, :, :1], value[:, :, 1:].repeat_interleave(self.repeat_factor, dim=2)), dim=2)
             else:
@@ -72,7 +73,10 @@ class TemporalVideoStream:
             self._append(expanded)
         return self.expanded_frames >= stop
 
-    def window(self, start: int, stop: int) -> torch.Tensor:
+    def window(self, start: int, stop: int, *, copy: bool = True) -> torch.Tensor:
+        """Frames ``[start, stop)``. With ``copy`` False a window inside one
+        buffered segment is returned as a view of it (read-only; it keeps the
+        segment alive until dropped) instead of a copy."""
         self.ensure(stop)
         if start < self.offset or stop <= start:
             raise ValueError("Requested frames have already been released or window is empty")
@@ -89,7 +93,9 @@ class TemporalVideoStream:
         missing = stop - start - sum(piece.shape[2] for piece in pieces)
         if missing:
             pieces.append(self.last_frame.repeat(1, 1, missing, 1, 1))
-        return pieces[0].clone() if len(pieces) == 1 else torch.cat(pieces, dim=2)
+        if len(pieces) == 1:
+            return pieces[0].clone() if copy else pieces[0]
+        return torch.cat(pieces, dim=2)
 
     def release_before(self, frame: int) -> None:
         frame = min(frame, self.expanded_frames)
@@ -104,13 +110,13 @@ class TemporalVideoStream:
                 self.segments[0] = self.segments[0][:, :, frame - self.offset:].clone()
                 self.offset = frame
 
-    def projection_chunks(self, chunk_latents: int, model_compression: int):
+    def projection_chunks(self, chunk_latents: int, model_compression: int, *, copy: bool = True):
         index = 0
         stride = chunk_latents * model_compression
         while self.ensure(1 + index * stride):
             start = 0 if index == 0 else 1 + index * stride
             stop = 1 + (index + 1) * stride
-            value = self.window(start, stop)
+            value = self.window(start, stop, copy=copy)
             last = self.eof and self.expanded_frames < stop
             yield index, value, start, last
             index += 1
