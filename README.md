@@ -579,6 +579,14 @@ and converted on the GPU, and quantized frames are copied straight into one
 array per chunk. The `color` stage went from 1.9 to 1.0 s per 45 frames
 (about 2.5-3% faster overall, output unchanged).
 
+The low-quality input windows (4K float16 for a 4K output) are uploaded to
+the GPU through a reused page-locked buffer as well: the tile and sub-tile
+crops used to be copied from pageable memory at about 2.7 GB/s while the GPU
+waited. The buffered input is kept as a list of segments, so reading a chunk
+no longer re-concatenates and re-copies the whole buffer. Together these
+take about 3.5% off a 4K run (1.24 to 1.29 fps at 90 frames), with the same
+output and about 0.35 GiB more peak RAM.
+
 `--fast-norm` (off by default) fuses the DiT
 RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from

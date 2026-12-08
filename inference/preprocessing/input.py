@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): ffmpeg decoding with color matrix / range / SAR
-#   handling, 16-bit input, prefetching, frame count.
+#   handling, 16-bit input, prefetching, frame count, pinned staging for LQ uploads.
 from __future__ import annotations
 
 import queue
@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from inference.request import InferenceRequest
+from inference.streaming.host_memory import HostBufferPool
 
 
 def _resize_tensor_video(value: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -52,6 +53,7 @@ def lq_to(value: torch.Tensor, *, device, dtype: torch.dtype) -> torch.Tensor:
     which rounds differently from the CPU loader; tensor division is IEEE
     exact, so the result is bit-identical to loading floats up front.
     """
+    value = _upload(value, device)
     if value.dtype == torch.uint8:
         value = value.to(device=device).float()
         divisor = _LQ_DIVISORS.get(value.device)
@@ -64,6 +66,66 @@ def lq_to(value: torch.Tensor, *, device, dtype: torch.dtype) -> torch.Tensor:
 
 
 _LQ_DIVISORS: dict = {}
+
+
+class _PinnedStaging:
+    """Reused page-locked buffer for host-to-device LQ uploads.
+
+    The LQ windows are strided crops (tile, sub-tile, frame range) of a
+    pageable host video. ``Tensor.to("cuda")`` on those first gathers them
+    into a temporary pageable tensor and then copies synchronously at
+    pageable speed (about 2.7 GB/s for a 3840x768 crop). Gathering into a
+    reused pinned buffer and copying from there is several times faster.
+    The bytes are unchanged, so results are bit-identical. The buffer comes
+    from a HostBufferPool (exact size, freed when it grows) rather than the
+    caching host allocator, which rounds up to powers of two and keeps
+    outgrown blocks.
+    """
+
+    def __init__(self):
+        self.pool = HostBufferPool()
+        self.buffer: torch.Tensor | None = None
+        self.copied: torch.cuda.Event | None = None
+
+    def upload(self, value: torch.Tensor, device: torch.device) -> torch.Tensor:
+        nbytes = value.numel() * value.element_size()
+        if self.copied is not None:
+            # The previous upload must finish before the buffer is rewritten.
+            self.copied.synchronize()
+        if self.buffer is None or self.buffer.numel() < nbytes:
+            self.buffer = None
+            self.buffer = self.pool.get(
+                "lq_upload", torch.empty(nbytes, dtype=torch.uint8, device="meta")
+            )
+        staging = self.buffer[:nbytes].view(value.dtype).view(value.shape)
+        staging.copy_(value)
+        result = torch.empty(value.shape, dtype=value.dtype, device=device)
+        result.copy_(staging, non_blocking=True)
+        self.copied = torch.cuda.Event()
+        self.copied.record()
+        return result
+
+
+_STAGING: dict = {}
+
+
+def _upload(value: torch.Tensor, device) -> torch.Tensor:
+    """Copy a host tensor to a CUDA ``device`` through pinned staging."""
+    device = torch.device(device)
+    if (
+        value.device.type != "cpu"
+        or device.type != "cuda"
+        or not value.numel()
+        or value.is_pinned()
+    ):
+        return value
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    staging = _STAGING.get(device)
+    if staging is None:
+        staging = _STAGING[device] = _PinnedStaging()
+    with torch.cuda.device(device):
+        return staging.upload(value, device)
 
 
 _RESIZE_POOL: ThreadPoolExecutor | None = None

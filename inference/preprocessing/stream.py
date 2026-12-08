@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): segment list instead of re-concatenating the buffer.
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -24,7 +25,11 @@ class TemporalVideoStream:
         self.effective_frames = 0
         self.expanded_frames = 0
         self.eof = False
-        self.buffer = None
+        # The expanded timeline is kept as a list of read-only segments, so
+        # appending and releasing frames never copies the buffered video
+        # (4K LQ frames are 50 MB each in float16). Windows copy only the
+        # frames they return.
+        self.segments: list[torch.Tensor] = []
         self.offset = 0
         self.last_frame = None
         self.max_buffer_frames = 0
@@ -32,9 +37,9 @@ class TemporalVideoStream:
     def _append(self, value: torch.Tensor) -> None:
         if not value.shape[2]:
             return
-        self.buffer = value.clone() if self.buffer is None else torch.cat((self.buffer, value), dim=2)
+        self.segments.append(value)
         self.expanded_frames += value.shape[2]
-        self.max_buffer_frames = max(self.max_buffer_frames, self.buffer.shape[2])
+        self.max_buffer_frames = max(self.max_buffer_frames, self.expanded_frames - self.offset)
 
     def ensure(self, stop: int) -> bool:
         while self.expanded_frames < stop and not self.eof:
@@ -55,7 +60,12 @@ class TemporalVideoStream:
             first = self.source_frames == 0
             self.source_frames += value.shape[2]
             self.last_frame = value[:, :, -1:].clone()
-            if first:
+            if self.repeat_factor == 1:
+                # Copy on this thread rather than holding the prefetch
+                # thread's array for a whole chunk: holding it raised the
+                # Windows process peak by about 0.7 GiB at 4K.
+                expanded = value.clone()
+            elif first:
                 expanded = torch.cat((value[:, :, :1], value[:, :, 1:].repeat_interleave(self.repeat_factor, dim=2)), dim=2)
             else:
                 expanded = value.repeat_interleave(self.repeat_factor, dim=2)
@@ -66,19 +76,33 @@ class TemporalVideoStream:
         self.ensure(stop)
         if start < self.offset or stop <= start:
             raise ValueError("Requested frames have already been released or window is empty")
-        value = self.buffer[:, :, start - self.offset:stop - self.offset]
-        if not value.shape[2]:
-            value = self.last_frame[:, :, :0]
-        missing = stop - start - value.shape[2]
+        pieces = []
+        position = self.offset
+        for segment in self.segments:
+            length = segment.shape[2]
+            low, high = max(start, position), min(stop, position + length)
+            if low < high:
+                pieces.append(segment[:, :, low - position:high - position])
+            position += length
+            if position >= stop:
+                break
+        missing = stop - start - sum(piece.shape[2] for piece in pieces)
         if missing:
-            value = torch.cat((value, self.last_frame.repeat(1, 1, missing, 1, 1)), dim=2)
-        return value.clone()
+            pieces.append(self.last_frame.repeat(1, 1, missing, 1, 1))
+        return pieces[0].clone() if len(pieces) == 1 else torch.cat(pieces, dim=2)
 
     def release_before(self, frame: int) -> None:
         frame = min(frame, self.expanded_frames)
-        if frame > self.offset:
-            self.buffer = self.buffer[:, :, frame - self.offset:].clone()
-            self.offset = frame
+        while self.segments and frame > self.offset:
+            length = self.segments[0].shape[2]
+            if self.offset + length <= frame:
+                self.segments.pop(0)
+                self.offset += length
+            else:
+                # Copy the few remaining frames so the consumed part of the
+                # segment is freed now.
+                self.segments[0] = self.segments[0][:, :, frame - self.offset:].clone()
+                self.offset = frame
 
     def projection_chunks(self, chunk_latents: int, model_compression: int):
         index = 0
@@ -95,5 +119,5 @@ class TemporalVideoStream:
         close = getattr(self.chunks, "close", None)
         if close is not None:
             close()
-        self.buffer = None
+        self.segments = []
         self.last_frame = None
