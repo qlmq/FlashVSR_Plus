@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): fused modulation / gated residual, FFN token
-#   slabs written in place.
+#   slabs written in place, LayerNorm fused into the INT8 activation quantizer.
 from __future__ import annotations
 
 import torch
@@ -8,6 +8,7 @@ import torch.nn as nn
 from .attention import AttentionRuntime, CrossAttention, build_self_attention
 from .config import AttentionConfig
 from . import fused_ops
+from .int8_norm import quantize_layernorm
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -68,7 +69,12 @@ class DiTBlock(nn.Module):
             self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device)
             + time_modulation
         ).chunk(6, dim=1)
-        attention_input = fused_ops.modulate(self.norm1(x), shift_msa, scale_msa)
+        # --fast-norm with --int8: LayerNorm + modulation run inside the INT8
+        # quantizer of the following Linear (models.int8_norm).
+        fuse = getattr(self, "int8_layernorm_fusion", False)
+        attention_input = (
+            fuse and quantize_layernorm(x, self.norm1, shift_msa, scale_msa)
+        ) or fused_ops.modulate(self.norm1(x), shift_msa, scale_msa)
         if hasattr(self.self_attn, "forward_stream"):
             attention_output, next_cache = self.self_attn.forward_stream(
                 attention_input, runtime
@@ -78,7 +84,9 @@ class DiTBlock(nn.Module):
             next_cache = None
         x = fused_ops.gated_residual(x, gate_msa, attention_output)
         del attention_output
-        x = x + self.cross_attn(self.norm3(x), context, context_mask)
+        x = x + self.cross_attn(
+            (fuse and quantize_layernorm(x, self.norm3)) or self.norm3(x), context, context_mask
+        )
         chunk_tokens = runtime.stream_ffn_chunk_tokens
         if chunk_tokens is not None and x.shape[1] > chunk_tokens:
             # The FFN expansion (8960 channels in Wan/FlashVSR+) is the
@@ -91,19 +99,20 @@ class DiTBlock(nn.Module):
             output = torch.empty_like(x)
             for start in range(0, x.shape[1], chunk_tokens):
                 stop = min(start + chunk_tokens, x.shape[1])
+                slab = x[:, start:stop]
                 part = self.ffn(
-                    fused_ops.modulate(
-                        self.norm2(x[:, start:stop]),
-                        shift_mlp,
-                        scale_mlp,
-                    )
+                    (fuse and quantize_layernorm(slab, self.norm2, shift_mlp, scale_mlp))
+                    or fused_ops.modulate(self.norm2(slab), shift_mlp, scale_mlp)
                 )
                 fused_ops.gated_residual(
                     x[:, start:stop], gate_mlp, part, out=output[:, start:stop]
                 )
                 del part
             return output, next_cache
-        ffn_output = self.ffn(fused_ops.modulate(self.norm2(x), shift_mlp, scale_mlp))
+        ffn_output = self.ffn(
+            (fuse and quantize_layernorm(x, self.norm2, shift_mlp, scale_mlp))
+            or fused_ops.modulate(self.norm2(x), shift_mlp, scale_mlp)
+        )
         return fused_ops.gated_residual(x, gate_mlp, ffn_output), next_cache
 
 

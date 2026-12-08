@@ -73,7 +73,7 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
   aspect; 10/12-bit sources can be read at 16 bits.
 - **Original behavior by default:** options of this fork that change the
   output (`--fast-norm`, `--decoder-fusion`, `--decoder-dtype fp16`,
-  `--input-depth auto`, `--int8` / `--fp8`, `--attn-kernel sage_block_sparse`,
+  `--lq-proj-dtype fp16`, `--input-depth auto`, `--int8` / `--fp8`, `--attn-kernel sage_block_sparse`,
   ...) are off unless given; the
   Batch GUI's `Faster` presets turn them on.
 - **HEVC 10-bit output:** `hevc_nvenc` by default; `libx265`, H.264
@@ -397,7 +397,8 @@ python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-auto --int8 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --input-depth auto --attn-kernel sage_block_sparse --kv-cache-blocks 1
+    --lq-proj-dtype fp16 --input-depth auto --attn-kernel sage_block_sparse \
+    --kv-cache-blocks 1
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -412,8 +413,8 @@ Both modes keep every DiT layer's KV cache in host RAM between stream chunks:
 each layer copies its new cache to an exact-size, reused page-locked buffer
 on a side CUDA stream (overlapped with compute) and pulls it back just before
 it runs. The GPU therefore holds only the weights, the active layer's cache and
-the chunk workspace. The DiT FFN is also processed in token slabs
-(`--ffn-chunk-tokens`, numerically identical).
+the chunk workspace. With `--full-frame` the DiT FFN is also processed in
+token slabs (`--ffn-chunk-tokens`, 32768 tokens by default there).
 
 `--full-frame` processes the whole frame as a single tile. The frame is padded
 to the model's 128-pixel grid (3840x2160 runs as 3840x2176) and cropped back.
@@ -487,8 +488,10 @@ For 10-bit output formats the frames are piped to ffmpeg as 16-bit RGB
 (`rgb48le`), so gradations finer than 8 bits survive into the 10-bit encode;
 8-bit formats (`--video-pix-fmt yuv420p`) use `rgb24`.
 The default encoder is `hevc_nvenc`, which keeps CPU and RAM usage low and
-needs a few hundred MB of VRAM:
-`-preset p7 -tune uhq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 32 -b_ref_mode middle -bf 4 -maxrate 80M -bufsize 160M`.
+needs about 2 GiB of VRAM at 4K (`av1_nvenc` about 2.2 GiB; with constant
+quality, `-rc-lookahead` 8 to 60 gave the same size and PSNR, while 32 needs
+about 0.45 GiB and 60 about 1 GiB more than the default 20):
+`-preset p7 -tune uhq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 20 -b_ref_mode middle -bf 4 -maxrate 80M -bufsize 160M`.
 Without an explicit `-maxrate`, `hevc_nvenc` capped a 4K encode near 21 Mbps
 and ignored the CQ value (CQ 12 to 24 gave identical files, PSNR-Y 44.7 dB
 on a FlashVSR+ output). The 80 Mbps ceiling lets CQ work below it: on the
@@ -550,6 +553,16 @@ unfused code. Measured 1080p to 4K: `--full-frame` about 0.70 fps, `--tile`
 about 0.75 fps (the first tiled version ran at 0.48 fps). Host memory stays
 constant over long videos.
 
+The `--cf` wavelet color correction also runs as Triton kernels (CUDA): each
+level blurs the output and the reference in one memory-bound pass, and the
+last level adds the subtraction, addition and clamp. The taps are summed in
+the same order as the cuDNN depthwise convolution and the weights are powers
+of two, so the result is bit-identical, about 3x faster (13 vs 41 ms for four
+4K frames). The color reference is staged through a reused page-locked buffer
+and converted on the GPU, and quantized frames are copied straight into one
+array per chunk. The `color` stage went from 1.9 to 1.0 s per 45 frames
+(about 2.5-3% faster overall, output unchanged).
+
 `--fast-norm` (off by default) fuses the DiT
 RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from
@@ -573,6 +586,15 @@ BF16 (the default, as in the original). Its activations stay below 4, far from t
 limit, and the extra mantissa bits bring it much closer to an FP32 decode at
 the same speed (PSNR 77.3 vs 59.3 dB, max error 1.8 vs 12.8 of 255, measured
 on real decoder inputs).
+
+`--lq-proj-dtype fp16` does the same for the LQ projection (the input-side
+conv stack that conditions the DiT): FP16 instead of the model's BF16 (the
+default, as in the original). Its activations peak around 64 on real frames,
+and the LQ pixels are handed over in FP16 directly instead of being rounded
+through BF16 first, so 16-bit input keeps its precision. The projection output
+is much closer to FP32 (PSNR 91.7 vs 71.9 dB on real frames) at the same
+speed; in the final video the gain is small because the BF16 DiT follows
+(58.3 vs 57.8 dB against an FP32 projection).
 
 `--decoder-tensorrt` (off by default, needs the `tensorrt` package) runs the
 decoder through a TensorRT FP16 engine. The engine covers one latent frame
@@ -602,6 +624,22 @@ back to back:
 | default (bf16) | 0.713 | 32.0 s | — |
 | `--fp8` | 0.763 | 27.9 s | 45.7 dB |
 | `--int8` | 0.836 | 22.8 s | 46.9 dB |
+
+With `--int8`, Q, K and V share one GEMM: their INT8 weights are concatenated,
+so the common input is rotated and quantized once instead of three times
+(bit-identical; the DiT is about 2% faster). With `--int8 --fast-norm`, the
+LayerNorm and modulation in front of the self-attention, cross-attention and
+FFN layers also run inside the activation quantizer, as one Triton kernel
+that reads the token tensor and writes INT8 (LayerNorm + modulation +
+quantization 1.38 ms to 0.37 ms for 46080 tokens). The rotation is exact on
+the BF16 input, where comfy-kitchen rounds on the way, so the output changes
+slightly but moves closer to BF16 Linear layers (PSNR-Y 53.74 against 53.59
+dB). 4K: Faster settings, 45 frames, AV1 NVENC, two rounds:
+
+| Input (tiles) | neither | Q/K/V fused | both |
+|---|---:|---:|---:|
+| 1080p 16:9 (3 x 3840x768) | 1.084 / 1.083 fps, DiT 15.0 / 14.4 s | 1.094 / 1.093, 14.5 / 14.3 s | 1.105 / 1.106, 13.7 / 13.3 s |
+| SD 4:3 (3 x 1024x2176) | 1.426 / 1.445 fps, DiT 10.6 / 10.6 s | 1.437 / 1.436, 10.4 / 10.5 s | 1.452 / 1.459, 10.0 / 10.0 s |
 
 `--kv-prefetch` copies the next layer's KV cache to the GPU while the current
 layer computes (numerically identical). It needs about 1 GiB more VRAM, which
@@ -705,7 +743,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
 | `--tile-color-batch N` | `4` | Frames per GPU batch for post-merge color correction. |
 | `--tile-pin-memory/--no-tile-pin-memory` | on | Store host-resident caches in page-locked RAM. |
-| `--ffn-chunk-tokens N` | `32768` | FFN token slab size; `0` disables slabbing. |
+| `--ffn-chunk-tokens N` | `32768` with `--full-frame`, else `0` | FFN token slab size; `0` disables slabbing (as in the original). Tiles of up to 768x3840 have at most 46080 tokens per chunk, and running them as one slab made the DiT about 4% faster than 32768-token slabs with no change in peak VRAM. With `--int8` the slab size does not change the output; with BF16 Linear layers cuBLAS rounds differently by slab size (PSNR about 58 dB). |
 | `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
@@ -714,9 +752,10 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
 | `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
 | `--input-depth {8,16,auto}` | `8` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
-| `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical). |
+| `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical); with `--int8` also LayerNorm + modulation fused into the INT8 activation quantizer. |
 | `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
 | `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
+| `--lq-proj-dtype {fp16,bf16}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](#speed-and-memory)). |
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
@@ -750,7 +789,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - The settings tab has two sub-tabs, 処理 (processing) and エンコード (encoding), each with its own preset row above its options (choosing a preset applies it to the selected jobs at once, after a confirmation if that would discard edited values); a sub-tab title shows ● when one of its options differs from the preset.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
-  - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --input-depth auto`.
+  - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
   - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
 - Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.

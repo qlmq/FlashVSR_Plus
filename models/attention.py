@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): direct KV cache concatenation, RoPE into the
-#   window layout, sol_attn and sage_block_sparse backends.
+#   window layout, sol_attn and sage_block_sparse backends (FP16 V cache), fused Q/K/V projection.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -83,6 +83,14 @@ class DenseSelfAttention(nn.Module):
         self.norm_q = RMSNorm(dim, eps)
         self.norm_k = RMSNorm(dim, eps)
 
+    def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Q, K and V projections; one GEMM when --int8 fused them (column
+        slices of its output, bit-identical to the separate layers)."""
+        fused = getattr(self, "qkv_fused", None)
+        if fused is None:
+            return self.q(x), self.k(x), self.v(x)
+        return fused(x).split((self.q.out_features, self.k.out_features, self.v.out_features), dim=-1)
+
     def _heads(self, x: torch.Tensor) -> torch.Tensor:
         batch, tokens, _ = x.shape
         return x.view(batch, tokens, self.num_heads, self.head_dim).transpose(1, 2)
@@ -113,17 +121,19 @@ class DenseSelfAttention(nn.Module):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Dense attention over the current chunk and its bounded KV history."""
         frames, height, width = runtime.token_shape
+        q_proj, k_proj, v_proj = self._project_qkv(x)
         q = apply_rope_3d(
-            self._heads(self.norm_q(self.q(x))),
+            self._heads(self.norm_q(q_proj)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
         k = apply_rope_3d(
-            self._heads(self.norm_k(self.k(x))),
+            self._heads(self.norm_k(k_proj)),
             runtime.token_shape,
             temporal_offset=runtime.temporal_offset,
         )
-        v = self._heads(self.v(x))
+        v = self._heads(v_proj)
+        del q_proj, k_proj, v_proj
         if runtime.stream_cache is not None:
             cache_k, cache_v = runtime.stream_cache
             k = torch.cat([cache_k.to(k), k], dim=2)
@@ -226,20 +236,29 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             )
         # RoPE writes Q/K straight into the window-partitioned layout (one
         # pass instead of rotate + permute copy; bit-identical).
+        q_proj, k_proj, v_proj = self._project_qkv(x)
         q_windows = apply_rope_3d_windows(
-            self._heads(self.norm_q(self.q(x))),
+            self._heads(self.norm_q(q_proj)),
             runtime.token_shape,
             window,
             temporal_offset=runtime.temporal_offset,
         )
         k_windows = apply_rope_3d_windows(
-            self._heads(self.norm_k(self.k(x))),
+            self._heads(self.norm_k(k_proj)),
             runtime.token_shape,
             window,
             temporal_offset=runtime.temporal_offset,
         )
-        v = self._heads(self.v(x))
-        v_windows, padded_shape, grid_shape = partition_heads(v, runtime.token_shape, window)
+        v = self._heads(v_proj)
+        del q_proj, k_proj, v_proj
+        # sage_block_sparse runs P.V in FP16: partition V straight into FP16
+        # (and cache it that way) instead of converting the whole cached +
+        # current V every layer. The single bf16 -> fp16 rounding is the same,
+        # so the output is bit-identical.
+        v_windows, padded_shape, grid_shape = partition_heads(
+            v, runtime.token_shape, window,
+            dtype=torch.float16 if self.config.kernel == "sage_block_sparse" else None,
+        )
         if runtime.stream_release_workspaces:
             # Window partition has its own storage; the unpartitioned V is
             # no longer consumed by this inference-only path.

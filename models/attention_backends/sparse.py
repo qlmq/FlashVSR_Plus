@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): partition_heads can convert dtype in its copy.
 from __future__ import annotations
 
 import math
@@ -39,8 +40,12 @@ def partition_heads(
     value: torch.Tensor,
     token_shape: tuple[int, int, int],
     window: tuple[int, int, int],
+    dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, tuple[int, int, int], tuple[int, int, int]]:
-    """Partition [B,H,S,D] into [B,H,num_blocks,block_tokens,D]."""
+    """Partition [B,H,S,D] into [B,H,num_blocks,block_tokens,D].
+
+    ``dtype`` converts in the same copy (one rounding, like ``.to`` after).
+    """
     batch, heads, tokens, dim = value.shape
     frames, height, width = token_shape
     if tokens != frames * height * width:
@@ -58,7 +63,11 @@ def partition_heads(
         value = F.pad(value, (0, 0, 0, wp - width, 0, hp - height))
     nf, nh, nw = fp // wf, hp // wh, wp // ww
     value = value.view(batch, heads, nf, wf, nh, wh, nw, ww, dim)
-    value = value.permute(0, 1, 2, 4, 6, 3, 5, 7, 8).contiguous()
+    value = value.permute(0, 1, 2, 4, 6, 3, 5, 7, 8)
+    if dtype is None or dtype == value.dtype:
+        value = value.contiguous()
+    else:
+        value = torch.empty(value.shape, dtype=dtype, device=value.device).copy_(value)
     return value.view(batch, heads, nf * nh * nw, wf * wh * ww, dim), (fp, hp, wp), (nf, nh, nw)
 
 

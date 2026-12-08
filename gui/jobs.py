@@ -110,12 +110,12 @@ class Job:
 
 # The CLI defaults match the original FlashVSR+. "Quality" presets add only
 # what never degrades the output: 4K tiling, KV prefetch (bit-identical), the
-# fused / FP16 Tiny Decoder (closer to an FP32 decode than the original BF16
-# one) and 16-bit input for 10/12-bit sources. "Faster" presets add the
+# fused / FP16 Tiny Decoder and FP16 LQ projection (closer to FP32 than the
+# original BF16) and 16-bit input for 10/12-bit sources. "Faster" presets add the
 # options that trade a little accuracy for speed: fast-norm, INT8 DiT layers
 # and the TensorRT decoder (falls back to PyTorch without tensorrt).
 _LOSSLESS = {"color_correction": True, "input_depth": "auto",
-             "decoder_fusion": True, "decoder_dtype": "fp16"}
+             "decoder_fusion": True, "decoder_dtype": "fp16", "lq_proj_dtype": "fp16"}
 _FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True,
            "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
 # Tile size chosen per video for the fewest processed pixels (at most

@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): HEVC / H.264 / AV1 (NVENC, x265, x264) and FFV1
-#   encoder settings, 10-bit and BT.709 output, threaded writer.
+#   encoder settings, 10-bit and BT.709 output, threaded writer, in-place frame quantization.
 """Inference output serialization helpers."""
 
 from __future__ import annotations
@@ -128,7 +128,6 @@ DEFAULT_X265_TUNING = (
     "psy-rdoq=1.0",
     "sao=0",
     "deblock=-1,-1",
-    "rc-lookahead=60",
     "bframes=8",
 )
 
@@ -136,7 +135,6 @@ DEFAULT_X265_TUNING = (
 # already lowers deblocking and keeps psy-rd for grain).
 DEFAULT_X264_TUNING = (
     "aq-mode=3",
-    "rc-lookahead=60",
     "bframes=8",
 )
 
@@ -150,8 +148,10 @@ FFV1_OPTIONS = (
 # NVENC options applied on top of the preset (constant-quality VBR):
 # - multipass fullres: full-resolution second pass for better bit allocation
 # - spatial/temporal AQ: protect flat areas and static detail
-# - rc-lookahead 32: longer lookahead for rate allocation (a few hundred MB of
-#   VRAM at 4K)
+# - rc-lookahead 20: lookahead for rate allocation and temporal AQ. With
+#   constant quality, 8 to 60 gave the same size and PSNR (within 0.005 dB),
+#   while each extra frame costs VRAM (AV1 4K: about +2.2 GiB at 20 versus
+#   +2.7 GiB at 32 and +3.2 GiB at 60)
 # - b_ref_mode middle: half of the B-frames (AV1: every other one) serve as
 #   references, which helps slow camera motion
 # - bf 4: B-frames (supported for H.264 and, on Turing and newer, HEVC)
@@ -164,7 +164,7 @@ DEFAULT_NVENC_OPTIONS = (
     (("spatial-aq", "spatial_aq"), "1"),
     (("temporal-aq", "temporal_aq"), "1"),
     (("aq-strength", "aq_strength"), "8"),
-    (("rc-lookahead", "rc_lookahead"), "32"),
+    (("rc-lookahead", "rc_lookahead"), "20"),
     (("b_ref_mode", "b-ref-mode"), "middle"),
 )
 # Generic AVCodecContext options, valid for every encoder.
@@ -479,7 +479,8 @@ def tensor_to_uint8_frames(
 
 
 def video_to_frames(
-    video: torch.Tensor, *, depth: int = 8, value_range: str = "neg_one_to_one"
+    video: torch.Tensor, *, depth: int = 8, value_range: str = "neg_one_to_one",
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Quantize ``[1,3,F,H,W]`` to ``[F,H,W,3]`` uint8 (depth 8) or uint16 (16).
 
@@ -487,6 +488,8 @@ def video_to_frames(
     :func:`tensor_to_uint8_frame`, but vectorized and run where the video
     lives (the GPU), so only integer frames cross to the host. Depth 16 keeps
     the sub-8-bit gradations of the model output for 10-bit encodes.
+    ``out``, a numpy array of the result's shape and dtype, receives the
+    frames instead of a new array (e.g. a slice of a whole chunk's frames).
     """
     if video.ndim != 5 or video.shape[0] != 1 or video.shape[1] != 3:
         raise ValueError("Expected one RGB video [1,3,F,H,W]")
@@ -500,14 +503,19 @@ def video_to_frames(
             f"value_range must be 'neg_one_to_one' or 'zero_to_one', got {value_range!r}"
         )
     scale, dtype = (255.0, torch.uint8) if depth == 8 else (65535.0, torch.uint16)
-    value = value.clamp_(0, 1).mul_(scale).round_().to(dtype)
+    # Contiguous before the device-to-host copy (a strided copy is slower).
+    value = value.clamp_(0, 1).mul_(scale).round_().to(dtype).contiguous()
     # Copy into a numpy-owned array rather than returning ``tensor.numpy()``:
     # the writer thread frees these, and torch-allocated CPU blocks freed on
     # another thread were never returned to the OS on Windows (RSS grew by
     # one chunk per chunk); numpy-owned memory is released normally.
-    frames = np.empty(tuple(value.shape), dtype=np.uint8 if depth == 8 else np.uint16)
-    torch.from_numpy(frames).copy_(value)
-    return frames
+    np_dtype = np.uint8 if depth == 8 else np.uint16
+    if out is None:
+        out = np.empty(tuple(value.shape), dtype=np_dtype)
+    elif out.shape != tuple(value.shape) or out.dtype != np_dtype:
+        raise ValueError(f"out must be {np.dtype(np_dtype)} {tuple(value.shape)}, got {out.dtype} {out.shape}")
+    torch.from_numpy(out).copy_(value)
+    return out
 
 
 def video_to_uint8_frames(video: torch.Tensor, *, value_range: str = "neg_one_to_one") -> np.ndarray:

@@ -59,7 +59,7 @@ def stream_config_for_mode(
     color_correction_levels: int = 5,
     color_correction_chunk_size: int = 16,
     tiling: TilingConfig | None = None,
-    ffn_chunk_tokens: int | None = 32768,
+    ffn_chunk_tokens: int | None = None,
     sparse_topk_ratio: float = 2.5,
     sparse_kv_ratio: float = 3.0,
     sliding_local_range: int = 3,

@@ -27,11 +27,11 @@ except Exception:  # pragma: no cover - optional dependency
 if triton is not None:
 
     @triton.jit
-    def _rmsnorm_kernel(x_ptr, w_ptr, out_ptr, rows, cols, eps, BLOCK: tl.constexpr):
+    def _rmsnorm_kernel(x_ptr, w_ptr, out_ptr, rows, cols, x_row_stride, eps, BLOCK: tl.constexpr):
         row = tl.program_id(0).to(tl.int64)
         col = tl.arange(0, BLOCK)
         mask = col < cols
-        x = tl.load(x_ptr + row * cols + col, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + row * x_row_stride + col, mask=mask, other=0.0).to(tl.float32)
         mean = tl.sum(x * x, axis=0) / cols
         # Same rounding steps as the eager module: float32 normalize, cast to
         # the input dtype, then multiply by the weight in that dtype.
@@ -44,17 +44,25 @@ if triton is not None:
 def _fast_rmsnorm_forward(self, x: torch.Tensor) -> torch.Tensor:
     weight = self.weight
     if (
-        triton is None or not x.is_cuda or not x.is_contiguous()
+        triton is None or not x.is_cuda
         or x.dtype not in (torch.bfloat16, torch.float16)
         or weight.dtype != x.dtype or x.shape[-1] > 16384
     ):
         return _EAGER_RMSNORM_FORWARD(self, x)
     cols = x.shape[-1]
-    rows = x.numel() // cols
-    out = torch.empty_like(x)
+    # Rows may be strided (e.g. Q/K column slices of the fused QKV output);
+    # the columns of a row must be contiguous.
+    try:
+        rows_2d = x.view(-1, cols)
+    except RuntimeError:
+        return _EAGER_RMSNORM_FORWARD(self, x)
+    if rows_2d.stride(1) != 1:
+        return _EAGER_RMSNORM_FORWARD(self, x)
+    rows = rows_2d.shape[0]
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if rows:
         _rmsnorm_kernel[(rows,)](
-            x, weight, out, rows, cols, self.eps,
+            x, weight, out, rows, cols, rows_2d.stride(0) if rows > 1 else cols, self.eps,
             BLOCK=triton.next_power_of_2(cols), num_warps=4,
             enable_fp_fusion=False,
         )
@@ -153,7 +161,12 @@ class Int8Linear(nn.Module):
         self._ck = ck
 
     def forward(self, x: torch.Tensor, input_act: str | None = None) -> torch.Tensor:
-        """``input_act`` ("gelu_tanh") is applied to x inside the quantizer."""
+        """``input_act`` ("gelu_tanh") is applied to x inside the quantizer.
+        ``x`` may also be an already quantized ``int8_norm.Int8Activation``."""
+        from .int8_norm import Int8Activation, int8_gemm
+
+        if isinstance(x, Int8Activation):
+            return int8_gemm(x, self.weight_int8, self.weight_scale, self.bias, self.out_dtype)
         shape = x.shape
         flat = x.reshape(-1, shape[-1])
         if flat.shape[0] == 0:
@@ -164,6 +177,46 @@ class Int8Linear(nn.Module):
             input_act=input_act,
         )
         return out.reshape(*shape[:-1], self.out_features)
+
+
+def fuse_int8_linears(layers: list[Int8Linear]) -> Int8Linear | None:
+    """One Int8Linear computing ``cat([layer(x) for layer in layers], -1)``.
+
+    Bit-identical to the separate layers: the per-output-channel weight
+    quantization is unchanged, the shared input is rotated and quantized once
+    instead of once per layer, and the INT32 accumulation is exact. The
+    separate layers keep working on slices of the fused buffers (no extra
+    VRAM). Returns None when the layers cannot share one GEMM.
+    """
+    first = layers[0]
+    if any(
+        layer.in_features != first.in_features or layer.convrot != first.convrot
+        or layer.out_dtype != first.out_dtype
+        or (layer.bias is None) != (first.bias is None)
+        for layer in layers
+    ):
+        return None
+    fused = Int8Linear.__new__(Int8Linear)
+    nn.Module.__init__(fused)
+    fused.in_features = first.in_features
+    fused.out_features = sum(layer.out_features for layer in layers)
+    fused.convrot = first.convrot
+    fused.out_dtype = first.out_dtype
+    fused._ck = first._ck
+    fused.register_buffer("weight_int8", torch.cat([layer.weight_int8 for layer in layers]))
+    fused.register_buffer("weight_scale", torch.cat([layer.weight_scale for layer in layers]))
+    fused.register_buffer(
+        "bias", None if first.bias is None else torch.cat([layer.bias for layer in layers])
+    )
+    start = 0
+    for layer in layers:
+        stop = start + layer.out_features
+        layer.weight_int8 = fused.weight_int8[start:stop]
+        layer.weight_scale = fused.weight_scale[start:stop]
+        if layer.bias is not None:
+            layer.bias = fused.bias[start:stop]
+        start = stop
+    return fused
 
 
 class Int8GeluFfn(nn.Module):
@@ -216,6 +269,12 @@ def convert_dit_linears_to_int8(dit: nn.Module) -> int:
             and ffn[2].convrot
         ):
             block.ffn = Int8GeluFfn(ffn[0], ffn[2])
+        attention = block.self_attn
+        projections = [getattr(attention, name, None) for name in ("q", "k", "v")]
+        if all(isinstance(layer, Int8Linear) for layer in projections):
+            # Q, K and V read the same input: one rotation + quantization and
+            # one GEMM instead of three (bit-identical).
+            attention.qkv_fused = fuse_int8_linears(projections)
     return converted
 
 
@@ -252,6 +311,6 @@ def _convert_dit_linears(dit: nn.Module, make) -> int:
 
 
 __all__ = [
-    "Fp8Linear", "Int8GeluFfn", "Int8Linear", "convert_dit_linears_to_fp8",
+    "Fp8Linear", "Int8GeluFfn", "Int8Linear", "convert_dit_linears_to_fp8", "fuse_int8_linears",
     "convert_dit_linears_to_int8", "enable_fast_rmsnorm",
 ]

@@ -166,9 +166,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ffn-chunk-tokens",
         type=int,
-        default=32768,
-        help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables "
-             "(default: 32768, numerically identical)",
+        default=None,
+        help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables. "
+             "Default: 32768 with --full-frame (about 130k tokens per chunk), otherwise 0 "
+             "like the original (tiles of up to 768x3840 have at most 46080 tokens; whole "
+             "slabs are a few %% faster). With --int8 the slab size does not change the "
+             "output; with BF16 Linear layers it can by rounding (PSNR ~58 dB)",
     )
     # Attention reach (trades quality for speed; the defaults are the released model's).
     parser.add_argument(
@@ -250,7 +253,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="run the DiT RMSNorm as a fused Triton kernel (about 6%% faster; rare 1-ulp "
              "BF16 differences, so not bit-identical; --no-fast-norm for the exact "
-             "original numerics) (default: false)",
+             "original numerics); with --int8 the LayerNorm + modulation in front of the "
+             "INT8 layers also run inside the activation quantizer (DiT about 5%% faster) "
+             "(default: false)",
     )
     parser.add_argument(
         "--decoder-fusion",
@@ -267,6 +272,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Tiny Decoder precision; bf16 is the original (the model dtype); fp16 is as "
              "fast and much closer to an FP32 decode; --decoder-tensorrt always uses fp16 "
              "(default: bf16)",
+    )
+    parser.add_argument(
+        "--lq-proj-dtype",
+        choices=("fp16", "bf16"),
+        default="bf16",
+        help="LQ projection (the input-side conv stack) precision; bf16 is the original "
+             "(the model dtype); fp16 is as fast and much closer to FP32, and takes the "
+             "input pixels without rounding them through bf16 (default: bf16)",
     )
     parser.add_argument(
         "--decoder-tensorrt",
@@ -411,6 +424,9 @@ def _total_ram_gib() -> float | None:
 
 
 OUTPUT_SUFFIX = "-flashvsrp"
+# FFN token slab size used with --full-frame unless --ffn-chunk-tokens is given
+# (a 4K frame is ~130k tokens per chunk; whole-chunk FFN would need ~2 GB more).
+FULL_FRAME_FFN_CHUNK_TOKENS = 32768
 
 
 def resolve_output_size(args: argparse.Namespace) -> tuple[int, int]:
@@ -488,7 +504,10 @@ def main() -> None:
         color_correction=args.color_correction,
         color_correction_levels=args.color_correction_levels,
         color_correction_chunk_size=args.color_correction_chunk_size,
-        ffn_chunk_tokens=args.ffn_chunk_tokens,
+        ffn_chunk_tokens=(
+            args.ffn_chunk_tokens if args.ffn_chunk_tokens is not None
+            else FULL_FRAME_FFN_CHUNK_TOKENS if args.full_frame else 0
+        ),
         sparse_topk_ratio=args.sparse_topk_ratio,
         sparse_kv_ratio=float(args.kv_cache_blocks),
         sliding_local_range=args.sliding_local_range,
@@ -559,6 +578,12 @@ def main() -> None:
             f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"
             if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
         )
+    projection = getattr(pipeline.bundle.denoiser, "LQ_proj_in", None)
+    if args.lq_proj_dtype == "fp16" and projection is not None:
+        model_dtype = next(projection.parameters()).dtype
+        if model_dtype != torch.float16:
+            projection.use_compute_dtype(torch.float16, model_dtype)
+        kernels.append(f"LQ projection {console.paint('fp16', '32')}")
     if args.fp8 and args.int8:
         raise SystemExit("--fp8 and --int8 cannot be combined")
     if args.int8:
@@ -566,6 +591,14 @@ def main() -> None:
 
         converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
         kernels.append(console.paint(f"INT8 {converted} DiT Linear layers (experimental)", "33"))
+        if args.fast_norm:
+            from models.int8_norm import enable_int8_layernorm_fusion
+
+            problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
+            if problem is None:
+                kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
+            else:
+                warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
     if args.fp8:
         from models.fast_paths import convert_dit_linears_to_fp8
 

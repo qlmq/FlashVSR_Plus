@@ -1,0 +1,242 @@
+"""LayerNorm (+modulation) fused into the INT8 activation quantizer.
+
+With ``--int8`` every DiT Linear quantizes its input on the fly: comfy-kitchen
+rotates each row in groups of 256 with a Hadamard matrix (ConvRot) and
+quantizes it to INT8 with one scale per row. Three of those inputs are
+``LayerNorm(x)`` (cross-attention), ``modulate(LayerNorm(x))`` (self-attention
+Q/K/V and the FFN), which PyTorch computes as separate passes over the token
+tensor. :func:`quantize_layernorm` does LayerNorm, modulation, rotation and
+quantization in one Triton kernel and returns an :class:`Int8Activation`;
+:class:`models.fast_paths.Int8Linear` then runs only the GEMM.
+
+The LayerNorm and modulation keep the eager rounding steps (float32 math,
+BF16 results), but the statistics are summed in a different order. The
+rotation is exact on BF16 inputs (H256 = H16 x H16, applied as two 16-wide
+tensor-core products: BF16 then TF32), where comfy-kitchen rounds on the
+way; against a float64 reference 99.3% of the INT8 values match, versus
+91.3% for the unfused path. The output is therefore not bit-identical.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+except Exception:  # pragma: no cover - optional dependency
+    triton = None
+
+GROUP = 256
+_BLOCK_ROWS = 8
+
+
+@dataclass
+class Int8Activation:
+    """A row-wise INT8 activation, ConvRot-rotated, with its original shape."""
+
+    qdata: torch.Tensor   # [rows, features] int8
+    scale: torch.Tensor   # [rows, 1] float32
+    shape: torch.Size     # shape of the unquantized activation
+
+
+if triton is not None:
+
+    @triton.jit
+    def _rotate256(z, h, BM: tl.constexpr):
+        # z: [BM, 256] BF16 values; returns z @ kron(H16, H16) in float32, in
+        # the original column order. The first product has exact BF16 terms,
+        # the second takes the float32 partial sums as TF32.
+        y = tl.dot(tl.reshape(z.to(tl.bfloat16), (BM * 16, 16)), h.to(tl.bfloat16))
+        y = tl.permute(tl.reshape(y, (BM, 16, 16)), (0, 2, 1))
+        y = tl.dot(tl.reshape(y, (BM * 16, 16)), h, input_precision="tf32")
+        y = tl.permute(tl.reshape(y, (BM, 16, 16)), (0, 2, 1))
+        return tl.reshape(y, (BM, 256))
+
+    @triton.jit
+    def _normalized_group(
+        x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr, row, rmask, col, g, mean, rstd,
+        AFFINE: tl.constexpr, MODULATE: tl.constexpr,
+    ):
+        dtype = x_ptr.dtype.element_ty
+        x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                    mask=rmask[:, None], other=0.0)
+        # Eager LayerNorm: float32 normalize (and affine), one rounding.
+        y = (x.to(tl.float32) - mean[:, None]) * rstd[:, None]
+        if AFFINE:
+            y = (y * tl.load(w_ptr + g * 256 + col).to(tl.float32)[None, :]
+                 + tl.load(b_ptr + g * 256 + col).to(tl.float32)[None, :])
+        y = y.to(dtype)
+        if MODULATE:
+            # fused_ops.modulate: rnd(rnd(y * (1 + scale)) + shift)
+            y = (y.to(tl.float32) * tl.load(vec_ptr + g * 256 + col).to(tl.float32)[None, :]).to(dtype)
+            y = (y.to(tl.float32) + tl.load(shift_ptr + g * 256 + col).to(tl.float32)[None, :]).to(dtype)
+        return y
+
+    @triton.jit
+    def _layernorm_quantize_kernel(
+        x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr, h_ptr, q_ptr, s_ptr,
+        rows, eps,
+        K: tl.constexpr, BM: tl.constexpr, AFFINE: tl.constexpr, MODULATE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        col = tl.arange(0, 256)
+        hi = tl.arange(0, 16)
+        h = tl.load(h_ptr + hi[:, None] * 16 + hi[None, :])
+        # Two-pass float32 statistics (the row stays in L2 between passes).
+        total = tl.zeros((BM,), tl.float32)
+        for g in tl.static_range(K // 256):
+            x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                        mask=rmask[:, None], other=0.0)
+            total += tl.sum(x.to(tl.float32), axis=1)
+        mean = total / K
+        squares = tl.zeros((BM,), tl.float32)
+        for g in tl.static_range(K // 256):
+            x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                        mask=rmask[:, None], other=0.0)
+            d = x.to(tl.float32) - mean[:, None]
+            squares += tl.sum(d * d, axis=1)
+        rstd = tl.math.rsqrt(squares / K + eps)
+        # Row absmax of the rotated values, then quantize (rotation recomputed).
+        amax = tl.zeros((BM,), tl.float32)
+        for g in tl.static_range(K // 256):
+            y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
+                                  row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
+            amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
+        scale = tl.maximum(amax / 127.0, 1e-30)
+        tl.store(s_ptr + row, scale, mask=rmask)
+        for g in tl.static_range(K // 256):
+            y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
+                                  row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
+            r = _rotate256(y, h, BM)
+            q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
+            tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
+                     mask=rmask[:, None])
+
+
+_HADAMARD16: dict = {}
+
+
+def _hadamard16(device: torch.device) -> torch.Tensor:
+    h = _HADAMARD16.get(device)
+    if h is None:
+        from comfy_kitchen.tensor.int8_utils import _build_hadamard
+
+        # kron(H16, H16) is comfy-kitchen's normalized regular H256.
+        h = _build_hadamard(16, device=device, dtype=torch.float32).contiguous()
+        _HADAMARD16[device] = h
+    return h
+
+
+def quantize_layernorm(
+    x: torch.Tensor,
+    norm: torch.nn.LayerNorm,
+    shift: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+) -> Int8Activation | None:
+    """``norm(x)`` (``* (1 + scale) + shift`` when given) as an Int8Activation,
+    or None when the inputs are not supported (the caller falls back)."""
+    if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    batch, tokens, features = x.shape
+    if batch != 1 or features % GROUP or x.stride(-1) != 1 or tuple(norm.normalized_shape) != (features,):
+        return None
+    affine = norm.weight is not None
+    modulate = shift is not None
+    if modulate:
+        vec = (1 + scale).reshape(-1)
+        shift = shift.reshape(-1)
+        if vec.numel() != features or shift.numel() != features or vec.dtype != x.dtype:
+            return None
+    rows = tokens
+    qdata = torch.empty((rows, features), dtype=torch.int8, device=x.device)
+    row_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    if rows:
+        _layernorm_quantize_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
+            x, x.stride(1),
+            norm.weight if affine else x, norm.bias if affine and norm.bias is not None else x,
+            vec if modulate else x, shift if modulate else x,
+            _hadamard16(x.device), qdata, row_scale, rows, float(norm.eps),
+            K=features, BM=_BLOCK_ROWS, AFFINE=affine, MODULATE=modulate,
+            num_warps=4, enable_fp_fusion=False,
+        )
+    return Int8Activation(qdata, row_scale, x.shape)
+
+
+def int8_gemm(activation: Int8Activation, weight: torch.Tensor, weight_scale: torch.Tensor,
+              bias: torch.Tensor | None, out_dtype: torch.dtype) -> torch.Tensor:
+    """comfy-kitchen's CUTLASS INT8 GEMM + dequantization on a quantized input
+    (the same kernel ``int8_linear`` runs after its own quantizer)."""
+    from comfy_kitchen.backends import cuda as ckc
+
+    x = activation.qdata
+    rows, _ = x.shape
+    n = weight.shape[0]
+    device = x.device
+    out = torch.empty((rows, n), dtype=out_dtype, device=device)
+    scale = ckc._int8_weight_scale_arg(weight_scale, device)
+    scale = scale if scale.numel() == n else scale.expand(n).contiguous()
+    bias_arg = (ckc._gemm_vector_arg(bias, device, out_dtype) if bias is not None
+                else ckc._empty_cuda_tensor(device, out_dtype))
+    ok = ckc._C.cutlass_int8_dequant(
+        ckc._wrap_for_dlpack(x), ckc._wrap_for_dlpack(weight),
+        ckc._wrap_for_dlpack(activation.scale), ckc._wrap_for_dlpack(scale),
+        ckc._wrap_for_dlpack(bias_arg), ckc._wrap_for_dlpack(out),
+        ckc.DTYPE_TO_CODE[out_dtype], torch.cuda.current_stream(device).cuda_stream,
+    )
+    if not ok:
+        raise RuntimeError("comfy-kitchen CUTLASS INT8 GEMM rejected the shape")
+    return out.reshape(*activation.shape[:-1], n)
+
+
+def _probe(layer) -> str | None:
+    """Check on a small input that the direct GEMM reproduces int8_linear."""
+    try:
+        from comfy_kitchen.backends import cuda as ckc
+
+        device = layer.weight_int8.device
+        x = torch.randn(1, 64, layer.in_features, device=device, dtype=layer.out_dtype)
+        qdata, row_scale = ckc.quantize_int8_rowwise_convrot64(x.reshape(64, -1), GROUP)
+        direct = int8_gemm(Int8Activation(qdata, row_scale, x.shape), layer.weight_int8,
+                           layer.weight_scale, layer.bias, layer.out_dtype)
+        if not torch.equal(direct, layer(x)):
+            return "direct INT8 GEMM differs from int8_linear"
+    except Exception as error:  # private comfy-kitchen API: be defensive
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
+def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
+    """Fuse LayerNorm (+modulation) into the INT8 quantizer of every DiT block
+    whose Linear layers are INT8. Returns None, or why it is not available."""
+    from .fast_paths import Int8GeluFfn, Int8Linear
+
+    if triton is None:
+        return "Triton is not available"
+    blocks = list(getattr(dit, "blocks", ()))
+    first = next((b for b in blocks if isinstance(b.cross_attn.q, Int8Linear)), None)
+    if first is None:
+        return "no INT8 DiT layers"
+    if not first.cross_attn.q.convrot:
+        return "ConvRot is off for these layers"
+    problem = _probe(first.cross_attn.q)
+    if problem:
+        return problem
+    enabled = 0
+    for block in blocks:
+        if (
+            getattr(block.self_attn, "qkv_fused", None) is not None
+            and isinstance(block.cross_attn.q, Int8Linear) and block.cross_attn.q.convrot
+            and isinstance(block.ffn, Int8GeluFfn) and block.ffn.up.convrot
+        ):
+            block.int8_layernorm_fusion = True
+            enabled += 1
+    return None if enabled else "no block qualifies"
+
+
+__all__ = [
+    "Int8Activation", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_layernorm",
+]

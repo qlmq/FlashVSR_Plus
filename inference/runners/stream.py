@@ -114,6 +114,8 @@ class StreamRunner(BaseRunner):
         if projection is None or not hasattr(projection, "stream_forward"):
             raise TypeError("FlashVSR stream inference requires LQProjection.stream_forward")
         conditions = None
+        # --lq-proj-dtype: convert the LQ pixels straight to the projection's dtype.
+        dtype = getattr(projection, "compute_dtype", None) or dtype
         if process_index == 0:
             first = lq_to(lq_video[:, :, :1], device=device, dtype=dtype)
             conditions = self._append_conditions(

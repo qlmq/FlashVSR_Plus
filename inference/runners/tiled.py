@@ -166,24 +166,53 @@ class TiledStreamRunner(StreamRunner):
             del decoded
         return accumulator.div_(total)
 
-    def _finish_frames(self, corrector, video, reference, device, depth=8):
+    def _finish_frames(self, corrector, video, reference, device, depth=8, host=None):
         """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
 
         Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
-        (depth 16) frames reach the host.
+        (depth 16) frames reach the host, written straight into one array for
+        the whole chunk (no per-batch arrays to concatenate).
         """
         batch = self.config.tiling.color_batch_frames
-        parts = []
-        for start in range(0, video.shape[2], batch):
-            stop = min(start + batch, video.shape[2])
+        count, height, width = video.shape[2], video.shape[3], video.shape[4]
+        frames = np.empty(
+            (count, height, width, 3), dtype=np.uint8 if depth == 8 else np.uint16
+        )
+        for start in range(0, count, batch):
+            stop = min(start + batch, count)
             generated = video[:, :, start:stop].to(device)
             if corrector is not None:
-                style = lq_to(reference[:, :, start:stop], device=device, dtype=torch.float32)
+                style = self._reference_on_device(
+                    reference[:, :, start:stop], device, host, batch
+                )
                 generated = corrector(generated, style)
                 del style
-            parts.append(video_to_frames(generated, depth=depth))
+            video_to_frames(generated, depth=depth, out=frames[start:stop])
             del generated
-        return parts[0] if len(parts) == 1 else np.concatenate(parts)
+        return frames
+
+    def _reference_on_device(self, reference, device, host, batch):
+        """The color reference batch as float32 on ``device``.
+
+        The host window is a strided slice of a channel-first video; copying
+        it from pageable memory (and converting on the CPU) took about 4x
+        longer than staging it in a reused page-locked buffer and converting
+        on the GPU. Bit-identical: lq_to does the same arithmetic on device.
+        """
+        if host is None or device.type != "cuda" or reference.device.type != "cpu":
+            return lq_to(reference, device=device, dtype=torch.float32)
+        shape = (*reference.shape[:2], batch, *reference.shape[3:])
+        staging = host.get(
+            ("color_reference",), torch.empty(shape, dtype=reference.dtype, device="meta")
+        )[:, :, :reference.shape[2]]
+        if getattr(self, "_reference_copied", None) is not None:
+            # The previous batch's upload must finish before the buffer is reused.
+            self._reference_copied.synchronize()
+        staging.copy_(reference)
+        on_device = staging.to(device, non_blocking=True)
+        self._reference_copied = torch.cuda.Event()
+        self._reference_copied.record()
+        return lq_to(on_device, device=device, dtype=torch.float32)
 
     @torch.inference_mode()
     def run(
@@ -440,7 +469,7 @@ class TiledStreamRunner(StreamRunner):
                     with timer.stage("color" if corrector is not None else "quantize"):
                         frames = self._finish_frames(
                             corrector, video, reference[:, :, :frame_count], device,
-                            depth=getattr(segment_writer, "input_depth", 8),
+                            depth=getattr(segment_writer, "input_depth", 8), host=pool,
                         )
                     with timer.stage("write"):
                         if segment_writer is not None:

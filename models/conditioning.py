@@ -1,3 +1,4 @@
+# Modified from the original FlashVSR+ (2026): optional FP16 compute (--lq-proj-dtype fp16).
 from __future__ import annotations
 
 import math
@@ -88,7 +89,28 @@ class LQProjection(nn.Module):
                 nn.init.zeros_(layer.weight)
                 nn.init.zeros_(layer.bias)
 
+        # Optional compute precision that differs from the DiT's (see
+        # use_compute_dtype); None keeps the original single-dtype behavior.
+        self.compute_dtype: torch.dtype | None = None
+        self.output_dtype: torch.dtype | None = None
         self.clear_cache()
+
+    def use_compute_dtype(self, dtype: torch.dtype, output_dtype: torch.dtype) -> None:
+        """Run this projection in ``dtype`` and return conditions in ``output_dtype``.
+
+        Callers should hand over the LQ video in ``compute_dtype`` directly:
+        rounding [-1, 1] pixels through bf16 first loses most of fp16's gain.
+        """
+        self.to(dtype=dtype)
+        self.compute_dtype = dtype
+        self.output_dtype = output_dtype
+        self.clear_cache()
+
+    def _outputs(self, tokens: torch.Tensor) -> list[torch.Tensor]:
+        outputs = [layer(tokens) for layer in self.linear_layers]
+        if self.output_dtype is not None:
+            outputs = [value.to(self.output_dtype) for value in outputs]
+        return outputs
 
     def clear_cache(self) -> None:
         self._stream_cache1: torch.Tensor | None = None
@@ -103,6 +125,8 @@ class LQProjection(nn.Module):
         """
         if video_clip.ndim != 5:
             raise ValueError(f"LQProjection expects [B,C,F,H,W], got {video_clip.shape}")
+        if self.compute_dtype is not None:
+            video_clip = video_clip.to(self.compute_dtype)
         if self._stream_clip_index == 0:
             if video_clip.shape[2] != 1:
                 raise ValueError(
@@ -128,11 +152,13 @@ class LQProjection(nn.Module):
         self._stream_cache2 = next_cache2
         self._stream_clip_index += 1
         tokens = x.permute(0, 2, 3, 4, 1).flatten(1, 3)
-        return [layer(tokens) for layer in self.linear_layers]
+        return self._outputs(tokens)
 
     def forward(self, video: torch.Tensor) -> list[torch.Tensor]:
         if video.ndim != 5:
             raise ValueError(f"LQProjection expects [B,C,F,H,W], got {video.shape}")
+        if self.compute_dtype is not None:
+            video = video.to(self.compute_dtype)
         if self.config.pad_last_frames:
             video = torch.cat(
                 [video, video[:, :, -1:].repeat(1, 1, self.config.pad_last_frames, 1, 1)], dim=2
@@ -163,4 +189,4 @@ class LQProjection(nn.Module):
             raise ValueError("LQ video is too short to produce projection tokens")
         x = torch.cat(output_chunks, dim=2)
         tokens = x.permute(0, 2, 3, 4, 1).flatten(1, 3)
-        return [layer(tokens) for layer in self.linear_layers]
+        return self._outputs(tokens)
