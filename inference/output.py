@@ -611,8 +611,13 @@ class ShrinkingWriter:
     def append(self, video, **kwargs):
         return self.writer.append(shrink_video(video, *self.size), **kwargs)
 
+    def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
+        return self.writer.to_frames(shrink_video(video, *self.size), out=out,
+                                     value_range=value_range)
+
     def append_frames(self, frames):
-        raise RuntimeError("ShrinkingWriter takes tensors (append), not frames")
+        """Frames from to_frames (already downscaled)."""
+        return self.writer.append_frames(frames)
 
     def __getattr__(self, name):
         return getattr(self.writer, name)
@@ -701,6 +706,12 @@ class IncrementalVideoWriter:
             self.first_frame = frames[0].copy()
         self.frame_count += len(frames)
         self._queue.put(frames)
+
+    def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
+        """The frames append would queue for ``video`` [1,C,F,H,W] (into ``out``)."""
+        if video.shape[1] == 1:
+            video = video.repeat(1, 3, 1, 1, 1)
+        return video_to_frames(video, depth=self.input_depth, value_range=value_range, out=out)
 
     def append(self, video, *, value_range="neg_one_to_one"):
         # Explicitly accept [B,C,F,H,W], avoiding ambiguous short F dimensions.
@@ -808,6 +819,11 @@ class DiscardingVideoWriter:
             self.shape = frames.shape[1:3]
             self.first_frame_dtype = self.first_frame_dtype or frames.dtype
             self.frame_count += len(frames)
+
+    def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
+        if video.shape[1] == 1:
+            video = video.repeat(1, 3, 1, 1, 1)
+        return video_to_frames(video, depth=self.input_depth, value_range=value_range, out=out)
 
     def append(self, video, *, value_range="neg_one_to_one"):
         if video.ndim != 5 or video.shape[0] != 1:

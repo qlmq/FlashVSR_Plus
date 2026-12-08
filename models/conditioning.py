@@ -120,6 +120,9 @@ class LQProjection(nn.Module):
         if cache1 is None:
             # Replicate padding of the first frame, as in CausalConv3d.
             cache1 = x[:1].expand(2, -1, -1, -1)
+        else:
+            # The untiled runner parks the caches on the CPU while it decodes.
+            cache1 = cache1.to(x.device)
         next_cache1 = x[-2:].contiguous()
         x = conv1(torch.cat((cache1, x)), dtype)
         self._stream_cache1 = next_cache1
@@ -127,7 +130,7 @@ class LQProjection(nn.Module):
             self._stream_cache2 = x[-2:]
             self._stream_clip_index += 1
             return None
-        y = conv2(torch.cat((self._stream_cache2, x)), dtype)
+        y = conv2(torch.cat((self._stream_cache2.to(x.device), x)), dtype)
         self._stream_cache2 = x[-2:]
         self._stream_clip_index += 1
         return self._outputs(y.flatten(0, 2).unsqueeze(0))

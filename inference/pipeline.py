@@ -88,9 +88,11 @@ class FlashVSRInferencePipeline:
             fps = get_lq_video_fps(request)
             chunk_frames = self.config.decoder.decode_every * self.config.temporal_compression
             input_stream = TemporalVideoStream(
+                # uint8 (float16 for 16-bit input): a quarter of float32's
+                # RAM; the runner normalizes windows with lq_to.
                 iter_lq_video(
                     request, chunk_frames=chunk_frames,
-                    first_chunk_frames=chunk_frames + 1,
+                    first_chunk_frames=chunk_frames + 1, as_uint8=True,
                 ),
                 self.config.temporal_compression,
                 TEMPORAL_DOWNSAMPLE,

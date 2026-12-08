@@ -582,6 +582,19 @@ unfused code. Measured 1080p to 4K: `--full-frame` about 0.70 fps, `--tile`
 about 0.75 fps (the first tiled version ran at 0.48 fps). Host memory stays
 constant over long videos.
 
+Without tiling, a numeric `--decode-every` now works the same way: the input
+segments are kept as uint8 (float16 for 16-bit input; float32 before), and
+each decoded segment stays on the GPU, where color correction, downscaling and
+quantization run 16 frames at a time, so only the integer frames reach the
+host (before, the segment and every intermediate were float host tensors and
+color correction ran on the CPU). The DiT that is moved off the GPU while a
+segment decodes is parked in page-locked host copies made once, so later
+segments skip the device-to-host copy (about 1.4 s to 0.2 s per segment).
+Outputs are bit-identical for 8-bit input (16-bit input: PSNR 86 dB against
+the float32 path). At 1080p with the `FHD: Performance` options and
+`--decode-every 60`, a 1535-frame video went from about 1.5 fps with a 47 GiB
+RAM peak to 5.1 fps with 25 GiB.
+
 The `--cf` wavelet color correction also runs as Triton kernels (CUDA): each
 level blurs the output and the reference in one memory-bound pass, and the
 last level adds the subtraction, addition and clamp. The taps are summed in

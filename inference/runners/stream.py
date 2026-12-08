@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
+import numpy as np
 import torch
 
 from inference.config import TEMPORAL_DOWNSAMPLE
@@ -19,6 +20,9 @@ from .base import BaseRunner, RunnerOutput
 # Untiled chunks take about 3 s at FHD: report progress at most this often
 # (the tiled runner's 4K chunks take about 10 s and report every chunk).
 PROGRESS_INTERVAL_SECONDS = 10.0
+# Frames per GPU step when finishing a decoded segment (a multiple of the
+# color corrector's chunk size, 16).
+SEGMENT_SLICE_FRAMES = 16
 
 
 def _move_tree(value, device):
@@ -33,6 +37,48 @@ def _move_tree(value, device):
     return value
 
 
+# Page-locked host copies of the DiT's parameters and buffers, made on the
+# first offload. The weights never change during inference, so later
+# offloads only drop the GPU copies (no device-to-host copy) and restores
+# are pinned uploads: about 1.4 s -> 0.2 s per decode segment at FHD.
+_PARKED: dict = {}
+
+
+def _module_tensors(module):
+    for owner in module.modules():
+        for kind in ("_parameters", "_buffers"):
+            for name, tensor in getattr(owner, kind).items():
+                if tensor is not None:
+                    yield owner, kind, name, tensor
+
+
+def _park_module(module) -> None:
+    for owner, kind, name, tensor in _module_tensors(module):
+        if tensor.device.type != "cuda":
+            continue
+        key = (id(owner), kind, name)
+        host = _PARKED.get(key)
+        if host is None or host.shape != tensor.shape or host.dtype != tensor.dtype:
+            host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+            host.copy_(tensor)
+            _PARKED[key] = host
+        if kind == "_parameters":
+            tensor.data = host
+        else:
+            owner._buffers[name] = host
+
+
+def _unpark_module(module, device) -> None:
+    for owner, kind, name, tensor in _module_tensors(module):
+        if tensor.device.type == "cuda":
+            continue
+        moved = tensor.to(device, non_blocking=tensor.is_pinned())
+        if kind == "_parameters":
+            tensor.data = moved
+        else:
+            owner._buffers[name] = moved
+
+
 def _offload_dit(bundle, state, device):
     if state.attention_cache_transfer_stream is not None:
         state.attention_cache_transfer_stream.synchronize()
@@ -41,13 +87,13 @@ def _offload_dit(bundle, state, device):
     projection = bundle.denoiser.LQ_proj_in
     for name in ("_stream_cache1", "_stream_cache2"):
         setattr(projection, name, _move_tree(getattr(projection, name, None), "cpu"))
-    bundle.denoiser.to("cpu")
+    _park_module(bundle.denoiser)
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
 
 def _restore_dit(bundle, state, device):
-    bundle.denoiser.to(device)
+    _unpark_module(bundle.denoiser, device)
     # Attention copies each CPU cache on demand. Restoring all layers eagerly
     # would defeat the base auto-offload policy and cause a transient VRAM peak.
 
@@ -141,6 +187,58 @@ class StreamRunner(BaseRunner):
         if conditions is None:
             raise RuntimeError("LQ projection produced no stream conditions")
         return conditions
+
+    def _finish_segment(self, video, lq, *, first, merge, limit, color, writer, outputs) -> int:
+        """Temporal merge, frame limit, color correction and output of one
+        decoded segment; returns the number of frames written.
+
+        A segment on the GPU (one per decode_every latents, ~240 frames) is
+        finished a few frames at a time there and only the integer frames of
+        the whole segment cross to the host, in one writer call so encoding
+        still overlaps the next segment's inference. Before, the segment and
+        each intermediate (corrected, downscaled, float32 for quantization)
+        were full host copies and color correction ran on the CPU.
+        """
+        reference = lq[:, :, :video.shape[2]]
+        factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
+        if merge and factor > 1:
+            # LQ groups contain repeated source frames. Select one directly
+            # to preserve the exact color reference.
+            video = _merge_segment_groups(
+                video, factor, first=first, mode=self.config.temporal_merge,
+                sigma=self.config.temporal_gaussian_sigma)
+            reference = _merge_segment_groups(
+                reference, factor, first=first, mode="first",
+                sigma=self.config.temporal_gaussian_sigma)
+        if limit is not None:
+            video = video[:, :, :limit]
+        count = video.shape[2]
+        if writer is None or video.device.type != "cuda" or not count:
+            if color is not None and count:
+                video = color(video, lq_to(reference[:, :, :count], device=video.device,
+                                           dtype=torch.float32))
+            if writer is not None:
+                writer.append(video)
+            else:
+                outputs.append(video.cpu())
+            return count
+        frames = None
+        for start in range(0, count, SEGMENT_SLICE_FRAMES):
+            stop = min(start + SEGMENT_SLICE_FRAMES, count)
+            part = video[:, :, start:stop]
+            if color is not None:
+                part = color(part, lq_to(reference[:, :, start:stop], device=part.device,
+                                         dtype=torch.float32))
+            if frames is None:
+                head = writer.to_frames(part)
+                frames = np.empty((count, *head.shape[1:]), dtype=head.dtype)
+                frames[:stop - start] = head
+                del head
+            else:
+                writer.to_frames(part, out=frames[start:stop])
+            del part
+        writer.append_frames(frames)
+        return count
 
     @torch.inference_mode()
     def run(
@@ -250,6 +348,9 @@ class StreamRunner(BaseRunner):
             )
         )
         produced_frames = 0
+        # Decoded segments stay on the GPU for color correction, downscaling
+        # and quantization when they go to a writer (see _finish_segment).
+        on_device = device.type == "cuda" and segment_writer is not None
         # Progress counts frames through the DiT: decoded output only appears
         # once per decode segment (or at the end with decode_every auto).
         progress_limit = output_frame_limit if input_stream is not None else (
@@ -301,44 +402,18 @@ class StreamRunner(BaseRunner):
                         decoded = self.bundle.decoder.decode_stream_segment(
                             segment, decoder_lq,
                             first=(decoded_latent_offset == 0),
+                            keep_on_device=on_device,
+                        )
+                        written = self._finish_segment(
+                            decoded.video, decoder_lq, first=(decoded_latent_offset == 0),
+                            merge=True, limit=(
+                                None if output_frame_limit is None
+                                else max(output_frame_limit - produced_frames, 0)),
+                            color=segment_color, writer=segment_writer, outputs=outputs,
                         )
                     finally:
                         _restore_dit(self.bundle, state, device)
-                    segment_video = decoded.video
-                    reference = decoder_lq[:, :, :segment_video.shape[2]]
-                    factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
-                    if decode_limit is not None and factor > 1:
-                        # LQ groups contain repeated source frames. Select one
-                        # directly to preserve the exact color reference.
-                        if decoded_latent_offset == 0:
-                            segment_video = _merge_segment_groups(
-                                segment_video, factor, first=True,
-                                mode=self.config.temporal_merge,
-                                sigma=self.config.temporal_gaussian_sigma)
-                            reference = _merge_segment_groups(
-                                reference, factor, first=True,
-                                mode="first",
-                                sigma=self.config.temporal_gaussian_sigma)
-                        else:
-                            segment_video = _merge_segment_groups(
-                                segment_video, factor, first=False,
-                                mode=self.config.temporal_merge,
-                                sigma=self.config.temporal_gaussian_sigma)
-                            reference = _merge_segment_groups(
-                                reference, factor, first=False,
-                                mode="first",
-                                sigma=self.config.temporal_gaussian_sigma)
-                    if output_frame_limit is not None:
-                        segment_video = segment_video[:, :, :max(output_frame_limit - produced_frames, 0)]
-                    if segment_color is not None and segment_video.shape[2]:
-                        segment_video = segment_color(
-                            segment_video, reference[:, :, :segment_video.shape[2]]
-                        )
-                    if segment_writer is not None:
-                        segment_writer.append(segment_video)
-                    else:
-                        outputs.append(segment_video)
-                    produced_frames += segment_video.shape[2]
+                    produced_frames += written
                     if progress is not None and decode_limit is not None:
                         segment_number = decoded_latent_offset // decode_limit + 1
                         segment_label = str(segment_number)
@@ -347,14 +422,14 @@ class StreamRunner(BaseRunner):
                         progress(
                             f"Decode segment {segment_label} "
                             f"· {segment.shape[2]} latent · "
-                            f"{segment_video.shape[2]} output frames"
+                            f"{written} output frames"
                         )
                     decoded_latent_offset += segment.shape[2]
                     pending_latents.clear()
                     pending_count = 0
                     if input_stream is not None:
                         input_stream.release_before(stop)
-                    del segment, decoded, decoder_lq, reference, segment_video
+                    del segment, decoded, decoder_lq
                 state.chunk_index = process_index + 1
                 now = time.perf_counter()
                 if progress is not None and (
@@ -403,48 +478,43 @@ class StreamRunner(BaseRunner):
                     decoded = self.bundle.decoder.decode(
                         segment, lq_video=decoder_video, stream=True,
                     )
+                    written = self._finish_segment(
+                        decoded.video, decoder_lq, first=(decoded_latent_offset == 0),
+                        merge=False, limit=(
+                            None if output_frame_limit is None
+                            else max(output_frame_limit - produced_frames, 0)),
+                        color=segment_color, writer=segment_writer, outputs=outputs,
+                    )
                 else:
                     _offload_dit(self.bundle, state, device)
                     try:
                         decoded = self.bundle.decoder.decode_stream_segment(
                             segment, decoder_lq,
                             first=(decoded_latent_offset == 0),
+                            keep_on_device=on_device,
+                        )
+                        written = self._finish_segment(
+                            decoded.video, decoder_lq, first=(decoded_latent_offset == 0),
+                            merge=True, limit=(
+                                None if output_frame_limit is None
+                                else max(output_frame_limit - produced_frames, 0)),
+                            color=segment_color, writer=segment_writer, outputs=outputs,
                         )
                     finally:
                         _restore_dit(self.bundle, state, device)
-                segment_video = decoded.video
-                reference = decoder_lq[:, :, :segment_video.shape[2]]
-                factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
-                if decode_limit is not None and factor > 1:
-                    if decoded_latent_offset == 0:
-                        segment_video = _merge_segment_groups(segment_video, factor, first=True, mode=self.config.temporal_merge, sigma=self.config.temporal_gaussian_sigma)
-                        reference = _merge_segment_groups(reference, factor, first=True, mode="first", sigma=self.config.temporal_gaussian_sigma)
-                    else:
-                        segment_video = _merge_segment_groups(segment_video, factor, first=False, mode=self.config.temporal_merge, sigma=self.config.temporal_gaussian_sigma)
-                        reference = _merge_segment_groups(reference, factor, first=False, mode="first", sigma=self.config.temporal_gaussian_sigma)
-                if output_frame_limit is not None:
-                    segment_video = segment_video[:, :, :max(output_frame_limit - produced_frames, 0)]
-                if segment_color is not None and segment_video.shape[2]:
-                    segment_video = segment_color(
-                        segment_video, reference[:, :, :segment_video.shape[2]]
-                    )
-                if segment_writer is not None:
-                    segment_writer.append(segment_video)
-                else:
-                    outputs.append(segment_video)
-                produced_frames += segment_video.shape[2]
+                produced_frames += written
                 if progress is not None and decode_limit is not None:
                     segment_number = decoded_latent_offset // decode_limit + 1
                     progress(
                         f"Decode segment {segment_number}/{total_decode_segments} "
                         f"· {segment.shape[2]} latent · "
-                        f"{segment_video.shape[2]} output frames"
+                        f"{written} output frames"
                     )
                 pending_latents.clear()
                 pending_count = 0
                 if input_stream is not None:
                     input_stream.release_before(stop)
-                del segment, decoded, decoder_lq, reference, segment_video
+                del segment, decoded, decoder_lq
             video = (None if segment_writer is not None else torch.cat(outputs, dim=2))
             outputs.clear()
             if progress is not None:
