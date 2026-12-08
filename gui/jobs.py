@@ -152,15 +152,22 @@ _FULL_FRAME_4K = {"height": 2160, "split": "full_frame"}
 # layers: 4 of them ran out of VRAM on long videos.
 _TILES_4K = {"height": 2160, "split": "tile", "tile_auto": True,
              "tile_height": 768, "tile_width": 3840, "kv_prefetch": True}
+# FHD: Quality runs without tiles at a multiple of 128 (2048x1152) and shrinks
+# to 1080 at the end; decode every 60 latents keeps the RAM flat on long videos.
+# Balanced takes the whole frame in one piece and Performance one default
+# 1152x2048 tile (both pad 1080 to 1152 internally, no final shrink); both keep
+# every layer's KV cache in pinned RAM and need no decode-every.
 _FHD = {"height": 1080, "decode_every": "60"}
+_FULL_FRAME_FHD = {"height": 1080, "split": "full_frame"}
+_TILES_FHD = {"height": 1080, "split": "tile"}
 
 BUILTIN_PRESETS = {
     "4K: Quality": {**_TILES_4K, **_LOSSLESS},
     "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED},
     "4K: Performance": {**_TILES_4K, **_LOSSLESS, **_PERFORMANCE},
     "FHD: Quality": {**_FHD, **_LOSSLESS},
-    "FHD: Balanced": {**_FHD, **_LOSSLESS, **_BALANCED},
-    "FHD: Performance": {**_FHD, **_LOSSLESS, **_PERFORMANCE},
+    "FHD: Balanced": {**_FULL_FRAME_FHD, **_LOSSLESS, **_BALANCED},
+    "FHD: Performance": {**_TILES_FHD, **_LOSSLESS, **_PERFORMANCE},
 }
 
 
