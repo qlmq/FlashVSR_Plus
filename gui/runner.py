@@ -179,7 +179,7 @@ class QueueRunner(QObject):
             self.event.emit(
                 "ok",
                 f"完了: {job.name} · {r.get('fps', 0):.3f} fps · VRAM {r.get('vram_peak_gib')} GiB"
-                f"{size_text} → {r.get('output')}",
+                f"{size_text} → {r.get('output') or '（保存なし: 計測用）'}",
             )
         else:
             job.add_log(message or "")

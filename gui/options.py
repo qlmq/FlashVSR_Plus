@@ -152,6 +152,8 @@ OPTIONS: tuple[Option, ...] = (
            placeholder="自動（高さと縦横比から）"),
     Option("max_frames", "最大フレーム数", "出力", "int", None, "--max-frames", nullable=True,
            placeholder="全部"),
+    Option("benchmark", "ベンチマーク（保存しない）", "出力", "bool", False, "--benchmark",
+           help="エンコードとファイル保存を省き、量子化・転送までを実行して結果を捨てます（ベンチマーク用）"),
     # -- processing -----------------------------------------------------------
     Option("split", "分割", "処理方式", "choice", "none",
            choices=("none", "tile", "full_frame"), choice_labels=SPLIT_LABELS,

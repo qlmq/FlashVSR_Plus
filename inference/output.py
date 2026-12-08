@@ -669,6 +669,58 @@ class IncrementalVideoWriter:
         }
 
 
+class DiscardingVideoWriter:
+    """Writer interface without an encoder: frames are counted and dropped.
+
+    For --benchmark runs. Frames arrive exactly as for a real
+    encode (same 8/16-bit depth as the selected codec, already copied to the
+    host), so only the ffmpeg encode and the file are left out.
+    """
+
+    def __init__(self, fps, *, encoder: VideoEncoderConfig | None = None):
+        self.fps = float(fps)
+        self.encoder = encoder or VideoEncoderConfig()
+        self.input_depth = self.encoder.input_bit_depth
+        self.frame_count = 0
+        self.shape = None
+        self.first_frame_dtype = None
+
+    def append_frames(self, frames: np.ndarray) -> None:
+        if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype not in (np.uint8, np.uint16):
+            raise ValueError("Expected [F,H,W,3] uint8 or uint16 frames")
+        if len(frames):
+            self.shape = frames.shape[1:3]
+            self.first_frame_dtype = self.first_frame_dtype or frames.dtype
+            self.frame_count += len(frames)
+
+    def append(self, video, *, value_range="neg_one_to_one"):
+        if video.ndim != 5 or video.shape[0] != 1:
+            raise ValueError("Expected one video [1,C,F,H,W]")
+        if video.shape[2]:
+            if video.shape[1] == 1:
+                video = video.repeat(1, 3, 1, 1, 1)
+            self.append_frames(
+                video_to_frames(video, depth=self.input_depth, value_range=value_range)
+            )
+
+    def close(self, *, raise_errors: bool = True):
+        pass
+
+    def verify(self):
+        if not self.frame_count:
+            raise RuntimeError("No frames were produced")
+        height, width = self.shape
+        return {
+            "path": None,
+            "frames": self.frame_count,
+            "width": width,
+            "height": height,
+            "fps": self.fps,
+            "discarded": True,
+            "input_bit_depth": int(np.dtype(self.first_frame_dtype).itemsize * 8),
+        }
+
+
 def save_tensor_video(
     video: torch.Tensor,
     path: str | Path,
@@ -817,7 +869,7 @@ def add_video_encoder_args(parser) -> None:
     )
 
 
-def video_encoder_from_args(args) -> VideoEncoderConfig:
+def video_encoder_from_args(args, *, preflight: bool = True) -> VideoEncoderConfig:
     encoder = VideoEncoderConfig(
         codec=args.video_codec,
         preset=args.video_preset,
@@ -830,5 +882,6 @@ def video_encoder_from_args(args) -> VideoEncoderConfig:
         nvenc_options=args.nvenc_options,
     )
     encoder.validate()
-    encoder.preflight()
+    if preflight:
+        encoder.preflight()
     return encoder

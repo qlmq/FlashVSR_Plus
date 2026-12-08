@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): input_depth (8 / 16-bit input decoding).
+# Modified from the original FlashVSR+ (2026): input_depth (8 / 16-bit input decoding),
+#   discard_output.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -20,6 +21,9 @@ class InferenceRequest:
     fps: float | None = None
     # 8: decode file inputs as 8-bit RGB; 16: as 16-bit RGB (for 10/12-bit sources).
     input_depth: int = 8
+    # Benchmarking: run everything up to the encoder (color correction,
+    # quantization, host copy) and drop the frames; no encode, no file.
+    discard_output: bool = False
 
     def validate(self) -> None:
         if (self.input_path is None) == (self.lq_video is None):

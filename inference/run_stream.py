@@ -49,6 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="output width; when omitted it follows the input's display aspect ratio",
     )
     parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="run everything up to the encoder (color correction, quantization to the "
+             "codec's bit depth, copy to the host) and drop the frames; nothing is "
+             "encoded or written. Only leaves out the encode: no warm-up or repeats",
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--decode-every", default="auto",
                         help="auto loads the full input; a positive multiple of 4 enables incremental reading and decoding (ignored with --tile / --full-frame)")
@@ -480,7 +487,8 @@ def main() -> None:
     args = parse_args()
     root = Path(__file__).resolve().parents[1]
     output = resolve_output_path(args)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    if not args.benchmark:
+        output.parent.mkdir(parents=True, exist_ok=True)
     given = (args.height, args.width)
     args.height, args.width = resolve_output_size(args)
 
@@ -544,7 +552,8 @@ def main() -> None:
             "--decode-every is ignored with --tile / --full-frame (input is always "
             "read in segments and decoded every 4-latent stream chunk)"
         )
-    video_encoder = video_encoder_from_args(args)
+    # Discarding still quantizes to the codec's bit depth; no test encode.
+    video_encoder = video_encoder_from_args(args, preflight=not args.benchmark)
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available; run this command with host GPU access")
@@ -639,7 +648,8 @@ def main() -> None:
         total_frames = min(total_frames or args.max_frames, args.max_frames)
     bar = console.progress(total_frames)
     emit = args.progress_json
-    _emit(emit, "start", input=str(Path(args.input).expanduser()), output=str(output),
+    _emit(emit, "start", input=str(Path(args.input).expanduser()),
+          output=None if args.benchmark else str(output),
           width=args.width, height=args.height, total_frames=total_frames)
 
     def on_progress(event) -> None:
@@ -662,6 +672,7 @@ def main() -> None:
                 width=args.width,
                 max_frames=args.max_frames,
                 input_depth=input_depth,
+                discard_output=args.benchmark,
             ),
             progress=on_progress,
             video_encoder=video_encoder,
@@ -676,9 +687,12 @@ def main() -> None:
 
     # Done -------------------------------------------------------------------
     console.section("Done")
-    saved = Path(result.output_path)
-    size_note = console.dim(format_bytes(saved.stat().st_size)) if saved.exists() else ""
-    console.row("Saved", console.paint(str(saved), "1;32"), size_note)
+    saved = Path(result.output_path) if result.output_path else None
+    if saved is None:
+        console.row("Saved", console.paint("nothing (--benchmark: not encoded)", "33"))
+    else:
+        size_note = console.dim(format_bytes(saved.stat().st_size)) if saved.exists() else ""
+        console.row("Saved", console.paint(str(saved), "1;32"), size_note)
     inference_seconds = finished - inference_started
     total_seconds = finished - started
     fps = result.frames / inference_seconds if inference_seconds > 0 else 0.0
@@ -717,11 +731,11 @@ def main() -> None:
     console.rule()
     console.write()
     _emit(
-        emit, "done", output=str(saved), frames=result.frames, fps=round(fps, 4),
+        emit, "done", output=str(saved) if saved else None, frames=result.frames, fps=round(fps, 4),
         total_seconds=round(total_seconds, 1), inference_seconds=round(inference_seconds, 1),
         vram_peak_gib=round(peak_allocated, 2),
         ram_peak_gib=round(ram_peak, 2) if ram_peak is not None else None,
-        size_bytes=saved.stat().st_size if saved.exists() else None,
+        size_bytes=saved.stat().st_size if saved and saved.exists() else None,
     )
 
 

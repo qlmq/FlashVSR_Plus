@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): tiled / full-frame path and video encoder
-#   configuration.
+# Modified from the original FlashVSR+ (2026): tiled / full-frame path, video encoder
+#   configuration and --benchmark (discarded output).
 from __future__ import annotations
 
 import time
@@ -9,6 +9,7 @@ from typing import Callable
 from inference.config import TEMPORAL_DOWNSAMPLE, InferenceConfig
 from inference.loading import ComponentFactories, ModelBundle, ModelPaths, build_model_bundle
 from inference.output import (
+    DiscardingVideoWriter,
     IncrementalVideoWriter,
     VideoEncoderConfig,
     mux_source_audio,
@@ -84,7 +85,11 @@ class FlashVSRInferencePipeline:
                 model_compression=TEMPORAL_DOWNSAMPLE,
             )
             model_input = expansion.video
-        destination = Path(request.output_path) if request.output_path is not None else None
+        discard = request.discard_output
+        destination = (
+            Path(request.output_path)
+            if request.output_path is not None and not discard else None
+        )
         audio_source = (
             Path(request.input_path)
             if destination is not None and request.input_path is not None
@@ -99,14 +104,15 @@ class FlashVSRInferencePipeline:
         if progress is not None:
             progress("Iterative input ready" if input_stream is not None else "Input preprocessing complete")
         incremental = (
-            request.output_path is not None
+            (destination is not None or discard)
             and self.config.decoder.decode_every != "auto"
             and self.config.temporal_compression in (1, 2, 4)
         )
         writer = None
         if incremental:
-            writer = IncrementalVideoWriter(
-                encoded_path, fps, encoder=video_encoder
+            writer = (
+                DiscardingVideoWriter(fps, encoder=video_encoder) if discard
+                else IncrementalVideoWriter(encoded_path, fps, encoder=video_encoder)
             )
         try:
             output = self.runner.run(
@@ -153,7 +159,7 @@ class FlashVSRInferencePipeline:
             progress("Color correction complete (per decode segment)")
         output_path = None
         artifact = locals().get("artifact", None)
-        if request.output_path is not None and video is not None:
+        if destination is not None and video is not None:
             artifact = save_tensor_video(
                 video[0].permute(1, 0, 2, 3),
                 encoded_path,
@@ -228,7 +234,11 @@ class FlashVSRInferencePipeline:
             "artifact": artifact,
         }
         result_frames = video.shape[2] if video is not None else int(artifact.get("frames", 0) if artifact else 0)
-        return InferenceResult(video, output_path or (str(request.output_path) if artifact else None), result_frames, fps, metadata)
+        if discard:
+            output_path = None
+        elif output_path is None and artifact:
+            output_path = str(request.output_path)
+        return InferenceResult(video, output_path, result_frames, fps, metadata)
 
 
     def _infer_tiled(
@@ -257,7 +267,11 @@ class FlashVSRInferencePipeline:
             compression,
             TEMPORAL_DOWNSAMPLE,
         )
-        destination = Path(request.output_path) if request.output_path is not None else None
+        discard = request.discard_output
+        destination = (
+            Path(request.output_path)
+            if request.output_path is not None and not discard else None
+        )
         audio_source = (
             Path(request.input_path)
             if destination is not None and request.input_path is not None
@@ -268,10 +282,13 @@ class FlashVSRInferencePipeline:
             destination.parent.mkdir(parents=True, exist_ok=True)
             if audio_source is not None:
                 encoded_path = temporary_video_path(destination)
-        writer = (
-            IncrementalVideoWriter(encoded_path, fps, encoder=video_encoder)
-            if encoded_path is not None else None
-        )
+        if discard:
+            writer = DiscardingVideoWriter(fps, encoder=video_encoder)
+        else:
+            writer = (
+                IncrementalVideoWriter(encoded_path, fps, encoder=video_encoder)
+                if encoded_path is not None else None
+            )
         try:
             output = self.tiled_runner.run(
                 input_stream, request.context, progress=progress,
@@ -291,9 +308,10 @@ class FlashVSRInferencePipeline:
             finalize_started = time.perf_counter()
             writer.close()
             artifact = writer.verify()
-            timings["encode_finalize"] = time.perf_counter() - finalize_started
-            if progress is not None:
-                progress("Video saved")
+            if not discard:
+                timings["encode_finalize"] = time.perf_counter() - finalize_started
+                if progress is not None:
+                    progress("Video saved")
         output_path = None
         if destination is not None:
             if audio_source is not None:
