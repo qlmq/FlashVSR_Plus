@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): tiled / full-frame path, video encoder
-#   configuration and --benchmark (discarded output).
+#   configuration, --benchmark (discarded output) and input prefetch started before model loading.
 from __future__ import annotations
 
 import time
@@ -54,15 +54,30 @@ class FlashVSRInferencePipeline:
         *,
         progress: Callable[[str], None] | None = None,
         video_encoder: VideoEncoderConfig | None = None,
+        prefetched_input: PrefetchIterator | None = None,
         **kwargs,
     ) -> InferenceResult:
-        request = request or InferenceRequest(**kwargs)
-        request.validate()
-        video_encoder = video_encoder or VideoEncoderConfig()
-        video_encoder.validate()
-        set_inference_seed(self.config.seed)
+        """``prefetched_input`` is an :func:`open_tiled_input` reader for this
+        request, started early (e.g. before the model was loaded). The
+        pipeline takes ownership and closes it."""
+        try:
+            request = request or InferenceRequest(**kwargs)
+            request.validate()
+            video_encoder = video_encoder or VideoEncoderConfig()
+            video_encoder.validate()
+            set_inference_seed(self.config.seed)
+            if not self.config.tiling.enabled and prefetched_input is not None:
+                prefetched_input.close()
+                prefetched_input = None
+        except BaseException:
+            if prefetched_input is not None:
+                prefetched_input.close()
+            raise
         if self.config.tiling.enabled:
-            return self._infer_tiled(request, progress=progress, video_encoder=video_encoder)
+            return self._infer_tiled(
+                request, progress=progress, video_encoder=video_encoder,
+                prefetched_input=prefetched_input,
+            )
         input_stream = None
         expansion = None
         lq_video = None
@@ -247,25 +262,23 @@ class FlashVSRInferencePipeline:
         *,
         progress: Callable[[str], None] | None,
         video_encoder: VideoEncoderConfig,
+        prefetched_input: PrefetchIterator | None = None,
     ) -> InferenceResult:
         """Tiled path: full-res LQ is streamed, tiles merged in memory."""
-        if request.height is None or request.width is None:
-            raise ValueError("tiled inference requires an explicit output height and width")
-        fps = get_lq_video_fps(request)
-        compression = self.config.temporal_compression
-        chunk_frames = self.config.streaming.chunk_latents * compression
+        try:
+            if request.height is None or request.width is None:
+                raise ValueError("tiled inference requires an explicit output height and width")
+            fps = get_lq_video_fps(request)
+            frames = (
+                prefetched_input if prefetched_input is not None
+                else open_tiled_input(self.config, request)
+            )
+        except BaseException:
+            if prefetched_input is not None:
+                prefetched_input.close()
+            raise
         input_stream = TemporalVideoStream(
-            # uint8 frames (4x less RAM than float32), decoded and resized on
-            # a background thread one chunk ahead of inference.
-            PrefetchIterator(
-                iter_lq_video(
-                    request, chunk_frames=chunk_frames,
-                    first_chunk_frames=chunk_frames + 1, as_uint8=True,
-                ),
-                depth=1,
-            ),
-            compression,
-            TEMPORAL_DOWNSAMPLE,
+            frames, self.config.temporal_compression, TEMPORAL_DOWNSAMPLE,
         )
         discard = request.discard_output
         destination = (
@@ -345,6 +358,24 @@ class FlashVSRInferencePipeline:
             "artifact": artifact,
         }
         return InferenceResult(video, output_path, frames, fps, metadata)
+
+
+def open_tiled_input(config: InferenceConfig, request: InferenceRequest) -> PrefetchIterator:
+    """Start reading the tiled path's input on a background thread.
+
+    Frames are uint8 (or float16 for 16-bit input; 4x less RAM than
+    float32), decoded and resized one chunk ahead of inference. Callers may
+    start this before loading the model, so ffmpeg start-up and the first
+    chunk overlap the load; pass the result to ``infer(prefetched_input=)``.
+    """
+    chunk_frames = config.streaming.chunk_latents * config.temporal_compression
+    return PrefetchIterator(
+        iter_lq_video(
+            request, chunk_frames=chunk_frames,
+            first_chunk_frames=chunk_frames + 1, as_uint8=True,
+        ),
+        depth=1,
+    )
 
 
 def build_inference_pipeline(

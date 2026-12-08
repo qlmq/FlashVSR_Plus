@@ -587,6 +587,13 @@ no longer re-concatenates and re-copies the whole buffer. Together these
 take about 3.5% off a 4K run (1.24 to 1.29 fps at 90 frames), with the same
 output and about 0.35 GiB more peak RAM.
 
+With `--tile` / `--full-frame` the input reader (ffmpeg plus the resize
+threads) starts as soon as the model is built, so the first chunk's frames
+are ready when inference begins instead of costing about 3 s of waiting.
+It overlaps the rest of the setup, which takes a little longer while the
+reader runs: per job about 3 s is saved without `--int8` and about 1.5 s
+with it.
+
 `--fast-norm` (off by default) fuses the DiT
 RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from

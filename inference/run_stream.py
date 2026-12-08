@@ -1,5 +1,6 @@
 # Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
-#   and KV options, timing report, GUI progress events, sage_block_sparse kernel choice.
+#   and KV options, timing report, GUI progress events, sage_block_sparse kernel choice,
+#   input read-ahead started before model loading.
 from __future__ import annotations
 
 import argparse
@@ -15,6 +16,7 @@ from inference import (
     build_inference_pipeline,
 )
 from inference.console import Console, format_bytes, format_clock
+from inference.pipeline import open_tiled_input
 from inference.timing import ChunkProgress
 from inference.output import CODECS, add_video_encoder_args, video_encoder_from_args
 from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_config_for_mode
@@ -357,21 +359,28 @@ def _peak_process_ram_gib() -> float | None:
     return peak / 1024**3 if sys.platform == "darwin" else peak / 1024**2
 
 
-def _report_input(console: Console, path: str, input_depth: str):
-    """Show the input and how it will be decoded, warn about interlaced
-    sources, and return (decode depth 8 or 16, probe or None)."""
+def _probe_input(path: str, input_depth: str):
+    """(decode depth 8 or 16, probe or None, probe error or None)."""
     from inference.preprocessing.input import probe_video
 
-    console.row("Input", console.bold(str(Path(path).expanduser())))
     try:
         probe = probe_video(Path(path).expanduser())
     except ValueError as error:
-        console.warn(f"could not probe input ({error})")
-        return (16 if input_depth == "16" else 8), None
+        return (16 if input_depth == "16" else 8), None, error
     if input_depth == "auto":
         depth = 16 if probe.bit_depth > 8 else 8
     else:
         depth = int(input_depth)
+    return depth, probe, None
+
+
+def _report_input(console: Console, path: str, depth: int, probe, error) -> None:
+    """Show the input and how it will be decoded, warn about interlaced
+    sources."""
+    console.row("Input", console.bold(str(Path(path).expanduser())))
+    if probe is None:
+        console.warn(f"could not probe input ({error})")
+        return
     matrix = probe.color_matrix.upper().replace("BT", "BT.")
     source = "" if probe.matrix_tagged else " (assumed)"
     parts = [f"{probe.width}×{probe.height}"]
@@ -395,7 +404,6 @@ def _report_input(console: Console, path: str, input_depth: str):
             f"the source is {probe.bit_depth}-bit but is decoded as 8-bit; "
             "--input-depth 16 keeps its gradations"
         )
-    return depth, probe
 
 
 def _input_frame_count(path: str, probe) -> tuple[int, bool] | None:
@@ -564,118 +572,135 @@ def main() -> None:
     console = Console()
     console.header(started_at)
 
-    # Setup ------------------------------------------------------------------
-    console.section("Setup")
-    console.live(f"  {console.dim('Model'.ljust(10))} {console.dim('loading weights…')}")
-    load_started = time.perf_counter()
-    pipeline = build_inference_pipeline(config, paths)
-    kernels = []
-    if args.fast_norm:
-        from models.fast_paths import enable_fast_rmsnorm
+    input_depth, probe, probe_error = _probe_input(args.input, args.input_depth)
+    request = InferenceRequest(
+        input_path=args.input,
+        output_path=output,
+        height=args.height,
+        width=args.width,
+        max_frames=args.max_frames,
+        input_depth=input_depth,
+        discard_output=args.benchmark,
+    )
+    early_input = None
 
-        enable_fast_rmsnorm()
-        kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
-    else:
-        kernels.append("RMSNorm standard")
-    from inference.decoders import tiny_model
-
-    tiny_model.FUSE_CONV_RELU = args.decoder_fusion
-    if args.decoder_tensorrt:
-        kernels.append(f"decoder {console.paint('TensorRT FP16', '32')}")
-    else:
-        kernels.append(
-            f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"
-            if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
-        )
-    projection = getattr(pipeline.bundle.denoiser, "LQ_proj_in", None)
-    if args.lq_proj_dtype == "fp16" and projection is not None:
-        model_dtype = next(projection.parameters()).dtype
-        if model_dtype != torch.float16:
-            projection.use_compute_dtype(torch.float16, model_dtype)
-        kernels.append(f"LQ projection {console.paint('fp16', '32')}")
-    if args.fp8 and args.int8:
-        raise SystemExit("--fp8 and --int8 cannot be combined")
-    if args.int8:
-        from models.fast_paths import convert_dit_linears_to_int8
-
-        converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
-        kernels.append(console.paint(f"INT8 {converted} DiT Linear layers (experimental)", "33"))
+    try:
+        # Setup ------------------------------------------------------------------
+        console.section("Setup")
+        console.live(f"  {console.dim('Model'.ljust(10))} {console.dim('loading weights…')}")
+        load_started = time.perf_counter()
+        pipeline = build_inference_pipeline(config, paths)
+        # Tiled runs read the input on a background thread; start it now so
+        # ffmpeg start-up and the first chunk (about 3 s at 4K) overlap the
+        # rest of the setup instead of delaying the first chunk. Not before
+        # building the model: that is CPU-bound and took 2 s longer when the
+        # resize threads competed with it. The pipeline closes the reader.
+        if config.tiling.enabled:
+            early_input = open_tiled_input(config, request)
+        kernels = []
         if args.fast_norm:
-            from models.int8_norm import enable_int8_layernorm_fusion
+            from models.fast_paths import enable_fast_rmsnorm
 
-            problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
-            if problem is None:
-                kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
-            else:
-                warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
-    if args.fp8:
-        from models.fast_paths import convert_dit_linears_to_fp8
+            enable_fast_rmsnorm()
+            kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
+        else:
+            kernels.append("RMSNorm standard")
+        from inference.decoders import tiny_model
 
-        converted = convert_dit_linears_to_fp8(pipeline.bundle.denoiser)
-        kernels.append(console.paint(f"FP8 {converted} DiT Linear layers (experimental)", "33"))
-    torch.cuda.synchronize(device)
-    console.live(None)
-    console.row(
-        "Model",
-        f"{console.paint(args.mode, '1;37')} · {config.attn_kernel} · {config.dtype} · "
-        f"{config.device} · decoder {config.decoder.kind}",
-        f"{console.ok()} {console.dim(f'{time.perf_counter() - load_started:.1f}s')}",
-    )
-    console.row(
-        "Attention",
-        "TURBO / HYBRID-B25" if config.is_hybrid_sliding else "BASE",
-    )
-    console.row("Kernels", " · ".join(kernels))
-    torch.cuda.reset_peak_memory_stats(device)
+        tiny_model.FUSE_CONV_RELU = args.decoder_fusion
+        if args.decoder_tensorrt:
+            kernels.append(f"decoder {console.paint('TensorRT FP16', '32')}")
+        else:
+            kernels.append(
+                f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"
+                if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
+            )
+        projection = getattr(pipeline.bundle.denoiser, "LQ_proj_in", None)
+        if args.lq_proj_dtype == "fp16" and projection is not None:
+            model_dtype = next(projection.parameters()).dtype
+            if model_dtype != torch.float16:
+                projection.use_compute_dtype(torch.float16, model_dtype)
+            kernels.append(f"LQ projection {console.paint('fp16', '32')}")
+        if args.fp8 and args.int8:
+            raise SystemExit("--fp8 and --int8 cannot be combined")
+        if args.int8:
+            from models.fast_paths import convert_dit_linears_to_int8
 
-    # Job --------------------------------------------------------------------
-    console.section("Job")
-    input_depth, probe = _report_input(console, args.input, args.input_depth)
-    console.row("Output", console.bold(str(output)))
-    size = console.bold(f"{args.width}×{args.height}")
-    if None in given:
-        derived = "height" if given[0] is None else "width"
-        size += " " + console.dim(f"({derived} from aspect)")
-    console.cont(f"{size} · {_encoder_summary(video_encoder)}")
-    for warning in warnings:
-        console.warn(warning)
+            converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
+            kernels.append(console.paint(f"INT8 {converted} DiT Linear layers (experimental)", "33"))
+            if args.fast_norm:
+                from models.int8_norm import enable_int8_layernorm_fusion
 
-    # Inference --------------------------------------------------------------
-    console.section("Inference")
-    counted = _input_frame_count(args.input, probe)
-    total_frames = counted[0] if counted else None
-    if args.max_frames:
-        total_frames = min(total_frames or args.max_frames, args.max_frames)
-    bar = console.progress(total_frames)
-    emit = args.progress_json
-    _emit(emit, "start", input=str(Path(args.input).expanduser()),
-          output=None if args.benchmark else str(output),
-          width=args.width, height=args.height, total_frames=total_frames)
+                problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
+                if problem is None:
+                    kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
+                else:
+                    warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
+        if args.fp8:
+            from models.fast_paths import convert_dit_linears_to_fp8
 
-    def on_progress(event) -> None:
-        if isinstance(event, ChunkProgress):
-            bar.update(event)
-            _emit(emit, "chunk", index=event.index, frames=event.frames,
-                  produced=event.produced, seconds=round(event.seconds, 3),
-                  total_frames=total_frames)
-        elif str(event) != "Video saved":  # the Done section reports the file
-            console.info(str(event))
+            converted = convert_dit_linears_to_fp8(pipeline.bundle.denoiser)
+            kernels.append(console.paint(f"FP8 {converted} DiT Linear layers (experimental)", "33"))
+        torch.cuda.synchronize(device)
+        console.live(None)
+        console.row(
+            "Model",
+            f"{console.paint(args.mode, '1;37')} · {config.attn_kernel} · {config.dtype} · "
+            f"{config.device} · decoder {config.decoder.kind}",
+            f"{console.ok()} {console.dim(f'{time.perf_counter() - load_started:.1f}s')}",
+        )
+        console.row(
+            "Attention",
+            "TURBO / HYBRID-B25" if config.is_hybrid_sliding else "BASE",
+        )
+        console.row("Kernels", " · ".join(kernels))
+        torch.cuda.reset_peak_memory_stats(device)
+
+        # Job --------------------------------------------------------------------
+        console.section("Job")
+        _report_input(console, args.input, input_depth, probe, probe_error)
+        console.row("Output", console.bold(str(output)))
+        size = console.bold(f"{args.width}×{args.height}")
+        if None in given:
+            derived = "height" if given[0] is None else "width"
+            size += " " + console.dim(f"({derived} from aspect)")
+        console.cont(f"{size} · {_encoder_summary(video_encoder)}")
+        for warning in warnings:
+            console.warn(warning)
+
+        # Inference --------------------------------------------------------------
+        console.section("Inference")
+        counted = _input_frame_count(args.input, probe)
+        total_frames = counted[0] if counted else None
+        if args.max_frames:
+            total_frames = min(total_frames or args.max_frames, args.max_frames)
+        bar = console.progress(total_frames)
+        emit = args.progress_json
+        _emit(emit, "start", input=str(Path(args.input).expanduser()),
+              output=None if args.benchmark else str(output),
+              width=args.width, height=args.height, total_frames=total_frames)
+
+        def on_progress(event) -> None:
+            if isinstance(event, ChunkProgress):
+                bar.update(event)
+                _emit(emit, "chunk", index=event.index, frames=event.frames,
+                      produced=event.produced, seconds=round(event.seconds, 3),
+                      total_frames=total_frames)
+            elif str(event) != "Video saved":  # the Done section reports the file
+                console.info(str(event))
+    except BaseException:
+        if early_input is not None:
+            early_input.close()
+        raise
 
     inference_started = time.perf_counter()
     finished_ok = False
     try:
         result = pipeline.infer(
-            InferenceRequest(
-                input_path=args.input,
-                output_path=output,
-                height=args.height,
-                width=args.width,
-                max_frames=args.max_frames,
-                input_depth=input_depth,
-                discard_output=args.benchmark,
-            ),
+            request,
             progress=on_progress,
             video_encoder=video_encoder,
+            prefetched_input=early_input,
         )
         torch.cuda.synchronize(device)
         finished_ok = True
