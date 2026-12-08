@@ -12,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from gui.options import (
-    OPTION_BY_KEY, default_values, diff_from_defaults, preset_keys, sanitize,
+    default_values, diff_from_defaults, preset_keys, sanitize, saved_value_problems,
 )
 
 # FLASHVSR_GUI_STATE overrides the folder (e.g. to test without touching the real queue).
@@ -91,7 +91,7 @@ class Job:
     @classmethod
     def from_json(cls, data: dict) -> "Job":
         values = default_values()
-        values.update({k: v for k, v in data.get("values", {}).items() if k in OPTION_BY_KEY})
+        values.update(data.get("values", {}))  # checked by saved_value_problems
         job = cls(input=data["input"], values=sanitize(values))
         for key in ("preset", "encode_preset", "id", "status", "produced", "total", "started", "finished",
                     "result", "info", "log"):
@@ -100,6 +100,22 @@ class Job:
         if job.status == RUNNING:  # the app was closed mid-run
             job.status = CANCELED
         return job
+
+
+# ---------------------------------------------------------------------------
+# State files written by another version are not converted: a file with
+# anything this version cannot use is renamed aside and left out, and the
+# window reports it at start-up (LOAD_PROBLEMS) so the user can start over.
+# ---------------------------------------------------------------------------
+
+LOAD_PROBLEMS: list[str] = []
+
+
+def _set_aside(path: Path, problems: list[str]) -> None:
+    target = path.with_name(f"{path.stem}.incompatible-{time.strftime('%Y%m%d-%H%M%S')}{path.suffix}")
+    path.replace(target)
+    shown = problems[:8] + ([f"ほか {len(problems) - 8} 件"] if len(problems) > 8 else [])
+    LOAD_PROBLEMS.append(f"{path.name} → {target.name}\n" + "\n".join(f"  ・{p}" for p in shown))
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +132,7 @@ class Job:
 # and the TensorRT decoder (falls back to PyTorch without tensorrt).
 _LOSSLESS = {"color_correction": True, "input_depth": "auto",
              "decoder_fusion": True, "decoder_dtype": "fp16", "lq_proj_dtype": "fp16"}
-_FASTER = {"fast_norm": True, "int8": True, "decoder_tensorrt": True,
+_FASTER = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True,
            "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
 # Tile size chosen per video for the fewest processed pixels (at most
 # 768x3840): 3 full-width 768-row tiles for 16:9, the fastest measured layout
@@ -167,10 +183,20 @@ class PresetStore:
         self.presets: dict[str, dict] = {name: dict(values) for name, values in builtin.items()}
         self.default = default
         if self.path.exists():
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            for name, values in data.get("presets", {}).items():
-                self.presets[name] = self._own(values)
-            self.default = data.get("default", self.default)
+            problems = []
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                saved = data.get("presets", {})
+                for name, values in saved.items():
+                    problems += [f"プリセット「{name}」: {problem}"
+                                 for problem in saved_value_problems(values, self.keys)]
+            except (ValueError, TypeError, AttributeError) as error:
+                problems = [f"ファイルを読めません（{error}）"]
+            if problems:
+                _set_aside(self.path, problems)
+            else:
+                self.presets.update({name: dict(values) for name, values in saved.items()})
+                self.default = data.get("default", self.default)
         if self.default not in self.presets:
             self.default = next(iter(self.presets))
 
@@ -231,11 +257,20 @@ class JobModel(QAbstractTableModel):
         self.path = path
         self.jobs: list[Job] = []
         if path.exists():
+            problems = []
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                self.jobs = [Job.from_json(item) for item in data.get("jobs", [])]
-            except (ValueError, KeyError):
-                self.jobs = []
+                items = data.get("jobs", [])
+                for number, item in enumerate(items, 1):
+                    name = Path(item["input"]).name
+                    problems += [f"ジョブ {number}（{name}）: {problem}"
+                                 for problem in saved_value_problems(item.get("values", {}))]
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                problems = [f"ファイルを読めません（{error!r}）"]
+            if problems:
+                _set_aside(path, problems)
+            else:
+                self.jobs = [Job.from_json(item) for item in items]
 
     # -- Qt model -------------------------------------------------------------
     def rowCount(self, parent=QModelIndex()) -> int:

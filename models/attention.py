@@ -84,7 +84,7 @@ class DenseSelfAttention(nn.Module):
         self.norm_k = RMSNorm(dim, eps)
 
     def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Q, K and V projections; one GEMM when --int8 fused them (column
+        """Q, K and V projections; one GEMM when --dit-quant int8 fused them (column
         slices of its output, bit-identical to the separate layers)."""
         fused = getattr(self, "qkv_fused", None)
         if fused is None:

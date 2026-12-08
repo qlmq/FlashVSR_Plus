@@ -368,10 +368,7 @@ class SettingsPanel(QWidget):
 
     # -- edits ----------------------------------------------------------------
     def _edited(self, key: str, value) -> None:
-        # Switching on an option turns off the ones it excludes (FP8 / INT8), like radio buttons.
         updates = {key: value}
-        if value is True:
-            updates.update({other: False for other in OPTION_BY_KEY[key].excludes})
         # Changing e.g. the codec puts its dependent options back to their defaults.
         resets = {other: OPTION_BY_KEY[other].default for other in OPTION_BY_KEY[key].resets}
         changed = []

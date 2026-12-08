@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
 
 from gui import probe
 from gui.jobs import (
-    CANCELED, COLUMNS, DONE, FAILED, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS, Job, JobModel, PresetStore,
-    format_clock, format_size,
+    CANCELED, COLUMNS, DONE, FAILED, LOAD_PROBLEMS, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS,
+    Job, JobModel, PresetStore, format_clock, format_size,
 )
 from gui.options import PRESET_KINDS, sanitize
 from gui.runner import QueueRunner, environment_note
@@ -219,6 +219,19 @@ class MainWindow(QMainWindow):
             if not job.info:
                 self._probe(job)
         self._selection_changed()
+        if LOAD_PROBLEMS:
+            QTimer.singleShot(0, self._report_load_problems)
+
+    def _report_load_problems(self) -> None:
+        """State files written by another version were set aside, not read."""
+        for problem in LOAD_PROBLEMS:
+            self.log_event("error", "読み込めない設定ファイルを退避しました: " + problem.splitlines()[0])
+        QMessageBox.warning(
+            self, "設定ファイルを読み込めません",
+            "このバージョンでは使えない項目があるため、次の設定ファイルを読み込まず、"
+            "名前を変えて残しました（初期状態で起動しています）。\n"
+            f"場所: {STATE_DIR}\n\n" + "\n\n".join(LOAD_PROBLEMS),
+        )
 
     # -- toolbar ----------------------------------------------------------------
     def _build_toolbar(self) -> None:

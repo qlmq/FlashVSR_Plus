@@ -247,7 +247,7 @@ def convert_dit_linears_to_fp8(dit: nn.Module) -> int:
     """
     device = next(dit.parameters()).device
     if not _fp8_supported(device):
-        raise RuntimeError("--fp8 needs an Ada (sm_89) or newer CUDA GPU")
+        raise RuntimeError("--dit-quant fp8 needs an Ada (sm_89) or newer CUDA GPU")
     return _convert_dit_linears(dit, Fp8Linear)
 
 
@@ -255,10 +255,10 @@ def convert_dit_linears_to_int8(dit: nn.Module) -> int:
     """Like :func:`convert_dit_linears_to_fp8`, with comfy-kitchen INT8 GEMMs."""
     ck = _comfy_kitchen()
     if ck is None:
-        raise RuntimeError("--int8 needs comfy-kitchen: pip install comfy-kitchen")
+        raise RuntimeError("--dit-quant int8 needs comfy-kitchen: pip install comfy-kitchen")
     device = next(dit.parameters()).device
     if device.type != "cuda":
-        raise RuntimeError("--int8 needs a CUDA GPU")
+        raise RuntimeError("--dit-quant int8 needs a CUDA GPU")
     converted = _convert_dit_linears(dit, lambda layer: Int8Linear(layer, ck))
     for block in dit.blocks:
         ffn = block.ffn

@@ -1,6 +1,6 @@
 """LayerNorm (+modulation) fused into the INT8 activation quantizer.
 
-With ``--int8`` every DiT Linear quantizes its input on the fly: comfy-kitchen
+With ``--dit-quant int8`` every DiT Linear quantizes its input on the fly: comfy-kitchen
 rotates each row in groups of 256 with a Hadamard matrix (ConvRot) and
 quantizes it to INT8 with one scale per row. Three of those inputs are
 ``LayerNorm(x)`` (cross-attention), ``modulate(LayerNorm(x))`` (self-attention

@@ -83,7 +83,6 @@ class Option:
     negatable: bool = False     # BooleanOptionalAction: --x / --no-x
     help: str = ""
     enabled: Callable[[dict], bool] | None = None
-    excludes: tuple = ()        # bool options switched off when this one is switched on
     resets: tuple = ()          # options put back to their default when this one changes
 
     def choices_for(self, values: dict) -> tuple:
@@ -190,10 +189,11 @@ OPTIONS: tuple[Option, ...] = (
     Option("lq_proj_dtype", "LQ 射影の精度", "処理方式", "choice", "bf16", "--lq-proj-dtype",
            choices=("fp16", "bf16"),
            help="入力側の畳み込み。bf16 がオリジナル。fp16 は同じ速度でより正確（入力画素も bf16 に丸めない）"),
-    Option("fp8", "FP8（実験的）", "処理方式", "bool", False, "--fp8",
-           help="VRAM 約1.2GiB 減、画質低下あり。INT8 とは排他", excludes=("int8",)),
-    Option("int8", "INT8（実験的）", "処理方式", "bool", False, "--int8",
-           help="comfy-kitchen の INT8 GEMM。FP8 とは排他", excludes=("fp8",)),
+    Option("dit_quant", "DiT 量子化（実験的）", "処理方式", "choice", "none", "--dit-quant",
+           choices=("none", "fp8", "int8"),
+           choice_labels={"none": "なし（オリジナル）", "fp8": "FP8", "int8": "INT8（comfy-kitchen）"},
+           help="DiT の大きな Linear 層を量子化 GEMM で実行します。どちらも VRAM 約1.2GiB 減・画質は少し低下。"
+                "INT8 は約17%、FP8 は約7% 速くなります"),
     Option("seed", "シード", "処理方式", "int", 1, "--seed"),
     # -- color correction -----------------------------------------------------
     Option("color_correction", "色補正（--cf）", "色補正", "bool", False, "--cf", negatable=True),
@@ -333,12 +333,42 @@ def default_values() -> dict:
     return {option.key: option.default for option in OPTIONS}
 
 
+def saved_value_problems(values: dict, keys=None) -> list[str]:
+    """Why ``values`` saved in a state file cannot be used by this version:
+    unknown options (``keys`` limits the allowed ones), wrong types and
+    choices that are not offered. Nothing is converted from older formats."""
+    if not isinstance(values, dict):
+        return ["設定が辞書形式ではありません"]
+    allowed = OPTION_BY_KEY if keys is None else keys
+    context = default_values()
+    context.update({k: v for k, v in values.items() if k in OPTION_BY_KEY})
+    problems = []
+    for key, value in values.items():
+        if key not in allowed:
+            problems.append(f"不明な項目 {key}")
+            continue
+        option = OPTION_BY_KEY[key]
+        if value is None and (option.nullable or option.default is None):
+            continue
+        kind = option.kind
+        if kind == "bool":
+            ok = isinstance(value, bool)
+        elif kind == "int":
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        elif kind == "float":
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        elif kind == "choice":
+            ok = value in option.choices_for(context)
+        else:
+            ok = isinstance(value, str)
+        if not ok:
+            problems.append(f"{key} の値 {value!r} は使えません")
+    return problems
+
+
 def sanitize(values: dict) -> dict:
     """Fill missing keys and drop choices that are no longer valid (e.g. an
     NVENC preset after switching to libx265)."""
-    if isinstance(values.get("benchmark"), bool):
-        # Saved before --benchmark took a mode (it was a switch).
-        values["benchmark"] = "inference" if values["benchmark"] else None
     for option in OPTIONS:
         values.setdefault(option.key, option.default)
         if option.kind == "choice":
@@ -390,8 +420,6 @@ def validate(values: dict) -> list[str]:
     problems = []
     if values.get("height") is None and values.get("width") is None:
         problems.append("高さか幅のどちらかを指定してください")
-    if values.get("fp8") and values.get("int8"):
-        problems.append("FP8 と INT8 は併用できません")
     if values.get("extra_args"):
         try:
             split_extra(values["extra_args"])

@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
-#   and KV options, timing report, GUI progress events, sage_block_sparse kernel choice,
+#   (--dit-quant) and KV options, timing report, GUI progress events, sage_block_sparse kernel choice,
 #   input read-ahead started before model loading.
 from __future__ import annotations
 
@@ -181,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables. "
              "Default: 32768 with --full-frame (about 130k tokens per chunk), otherwise 0 "
              "like the original (tiles of up to 768x3840 have at most 46080 tokens; whole "
-             "slabs are a few %% faster). With --int8 the slab size does not change the "
+             "slabs are a few %% faster). With --dit-quant int8 the slab size does not change the "
              "output; with BF16 Linear layers it can by rounding (PSNR ~58 dB)",
     )
     # Attention reach (trades quality for speed; the defaults are the released model's).
@@ -247,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="with --tile / --full-frame, copy the next layer's KV cache to the GPU while "
              "the current layer computes; needs ~1 GiB extra VRAM: ~3%% faster with "
-             "768x3840 tiles and --int8, slower when VRAM is tight "
+             "768x3840 tiles and --dit-quant int8, slower when VRAM is tight "
              "(default: false, numerically identical)",
     )
     parser.add_argument(
@@ -264,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="run the DiT RMSNorm as a fused Triton kernel (about 6%% faster; rare 1-ulp "
              "BF16 differences, so not bit-identical; --no-fast-norm for the exact "
-             "original numerics); with --int8 the LayerNorm + modulation in front of the "
+             "original numerics); with --dit-quant int8 the LayerNorm + modulation in front of the "
              "INT8 layers also run inside the activation quantizer (DiT about 5%% faster) "
              "(default: false)",
     )
@@ -301,18 +301,13 @@ def build_parser() -> argparse.ArgumentParser:
              "is built once, about a minute, and cached in ckpts/tensorrt) (default: false)",
     )
     parser.add_argument(
-        "--fp8",
-        action="store_true",
-        help="run the DiT's large Linear layers as FP8 (e4m3) GEMMs (Ada or newer): "
-             "about 1.2 GiB less VRAM and ~7%% faster (with comfy-kitchen), with visible "
-             "quality loss (PSNR about 46 dB); experimental (default: false)",
-    )
-    parser.add_argument(
-        "--int8",
-        action="store_true",
-        help="run the DiT's large Linear layers as comfy-kitchen INT8 GEMMs "
-             "(needs comfy-kitchen; ConvRot, per-channel weights); experimental "
-             "(default: false)",
+        "--dit-quant",
+        choices=("none", "fp8", "int8"),
+        default="none",
+        help="run the DiT's 240 large Linear layers as quantized GEMMs (experimental, "
+             "both save about 1.2 GiB of VRAM). int8: comfy-kitchen INT8 GEMMs (ConvRot, "
+             "per-channel weights; about 17%% faster, PSNR about 47 dB). fp8: e4m3 GEMMs "
+             "(Ada or newer; about 7%% faster, PSNR about 46 dB) (default: none)",
     )
     parser.add_argument(
         "--progress-json",
@@ -624,9 +619,7 @@ def main() -> None:
             if model_dtype != torch.float16:
                 projection.use_compute_dtype(torch.float16, model_dtype)
             kernels.append(f"LQ projection {console.paint('fp16', '32')}")
-        if args.fp8 and args.int8:
-            raise SystemExit("--fp8 and --int8 cannot be combined")
-        if args.int8:
+        if args.dit_quant == "int8":
             from models.fast_paths import convert_dit_linears_to_int8
 
             converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
@@ -639,7 +632,7 @@ def main() -> None:
                     kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
                 else:
                     warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
-        if args.fp8:
+        if args.dit_quant == "fp8":
             from models.fast_paths import convert_dit_linears_to_fp8
 
             converted = convert_dit_linears_to_fp8(pipeline.bundle.denoiser)

@@ -69,7 +69,7 @@ class DiTBlock(nn.Module):
             self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device)
             + time_modulation
         ).chunk(6, dim=1)
-        # --fast-norm with --int8: LayerNorm + modulation run inside the INT8
+        # --fast-norm with --dit-quant int8: LayerNorm + modulation run inside the INT8
         # quantizer of the following Linear (models.int8_norm).
         fuse = getattr(self, "int8_layernorm_fusion", False)
         attention_input = (
