@@ -25,6 +25,8 @@ X264_TUNES = (
     "zerolatency",
 )
 _X26X_FORMATS = ("yuv420p10le", "p010le", "yuv420p", "yuv422p10le", "yuv444p10le")
+SVTAV1_PRESETS = tuple(str(level) for level in range(14))
+SVTAV1_TUNES = ("vq", "psnr", "ssim", "ms-ssim", "vmaf")
 # Mirrors inference.output.CODECS (check_options compares them).
 CODECS = {
     "hevc_nvenc": {"family": "nvenc", "presets": NVENC_PRESETS, "tunes": NVENC_TUNES,
@@ -47,6 +49,10 @@ CODECS = {
                 "pixel_formats": _X26X_FORMATS + ("yuv444p",),
                 "preset": "slow", "quality": 16.0, "tune": "film",
                 "pixel_format": "yuv420p", "extension": ".mp4", "threads": 32},
+    "libsvtav1": {"family": "svtav1", "presets": SVTAV1_PRESETS, "tunes": SVTAV1_TUNES,
+                  "pixel_formats": ("yuv420p10le", "p010le", "yuv420p"),
+                  "preset": "2", "quality": 16.0, "tune": "vq",
+                  "pixel_format": "yuv420p10le", "extension": ".mp4", "threads": None},
     "ffv1": {"family": "ffv1", "presets": (), "tunes": (),
              "pixel_formats": _X26X_FORMATS + ("yuv444p",),
              "preset": None, "quality": None, "tune": None,
@@ -56,6 +62,7 @@ CODEC_LABELS = {
     "hevc_nvenc": "hevc_nvenc（HEVC・GPU）", "libx265": "libx265（HEVC・CPU）",
     "h264_nvenc": "h264_nvenc（H.264・GPU）", "libx264": "libx264（H.264・CPU）",
     "av1_nvenc": "av1_nvenc（AV1・GPU、RTX 40 以降）",
+    "libsvtav1": "libsvtav1（AV1・CPU、libsvtav1 入りの ffmpeg が必要）",
     "ffv1": "ffv1（ロスレス・.mkv）",
 }
 SPLIT_LABELS = {"none": "なし", "tile": "tile（タイル分割）", "full_frame": "full-frame（分割なし4K）"}
@@ -242,7 +249,7 @@ OPTIONS: tuple[Option, ...] = (
            enabled=lambda v: _family(v) != "ffv1"),
     Option("video_quality", "品質（CQ/CRF）", "エンコード", "float", None, "--video-quality",
            nullable=True, placeholder=_codec_default("quality"),
-           help="小さいほど高画質。NVENC は 0〜51（av1_nvenc は 0〜63）",
+           help="小さいほど高画質。NVENC は 0〜51（av1_nvenc は 0〜63）、libsvtav1 は整数 0〜63",
            enabled=lambda v: _family(v) != "ffv1"),
     Option("video_tune", "tune", "エンコード", "choice", None, "--video-tune",
            nullable=True, placeholder=_codec_default("tune"),
@@ -254,7 +261,8 @@ OPTIONS: tuple[Option, ...] = (
            help="h264_nvenc の 10bit は RTX 50 シリーズが必要"),
     Option("video_threads", "スレッド", "エンコード", "int", None, "--video-threads",
            nullable=True, placeholder=_codec_default("threads"),
-           help="0 = 自動（libx265 以外）", enabled=lambda v: _family(v) != "nvenc"),
+           help="0 = 自動（libx265 以外）。libsvtav1 は svtav1-params の lp で指定",
+           enabled=lambda v: _family(v) not in ("nvenc", "svtav1")),
     Option("nvenc_options", "NVENC追加オプション", "エンコード", "str", "", "--nvenc-options",
            placeholder="例: -bf 3 -rc-lookahead 48",
            enabled=lambda v: _family(v) == "nvenc"),
@@ -264,6 +272,9 @@ OPTIONS: tuple[Option, ...] = (
     Option("x264_params", "x264-params", "エンコード", "str", "", "--x264-params",
            placeholder="例: aq-mode=2:psy-rd=1.0,0.15",
            enabled=lambda v: _family(v) == "x264"),
+    Option("svtav1_params", "svtav1-params", "エンコード", "str", "", "--svtav1-params",
+           placeholder="例: film-grain=8:lp=4",
+           enabled=lambda v: _family(v) == "svtav1"),
     # -- advanced -------------------------------------------------------------
     Option("device", "デバイス", "詳細", "str", "cuda:0", "--device"),
     Option("hardware_profile", "hardware-profile", "詳細", "choice", "auto",

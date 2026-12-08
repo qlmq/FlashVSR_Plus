@@ -77,7 +77,7 @@ are documented in [Fork Additions](#fork-additions) and [Batch GUI](#batch-gui).
   ...) are off unless given; the
   Batch GUI's `Faster` presets turn them on.
 - **HEVC 10-bit output:** `hevc_nvenc` by default; `libx265`, H.264
-  (`h264_nvenc`, `libx264`), AV1 (`av1_nvenc`) and lossless FFV1 (`.mkv`)
+  (`h264_nvenc`, `libx264`), AV1 (`av1_nvenc`, `libsvtav1`) and lossless FFV1 (`.mkv`)
   optional, with every
   encoder parameter available on the command line.
 - **Easier CLI:** output path and size can be derived from the input, a
@@ -527,6 +527,22 @@ it needs an RTX 40 series or newer GPU. AV1 CQ runs from 0 to 63: on a 4K
 FlashVSR+ output, CQ 20 matched the quality of `hevc_nvenc` CQ 16 with its
 bitrate unrestricted (PSNR-Y 48.6 against 48.7 dB) in a 14% smaller file.
 
+`--video-codec libsvtav1` encodes AV1 on the CPU with SVT-AV1 (Main profile,
+10-bit 4:2:0 by default) using `-preset 2 -crf 16` and
+`-svtav1-params tune=0:enable-variance-boost=1` (visual-quality tune, more bits
+for low-contrast areas); `--svtav1-params` appends to or overrides them, and
+`--video-tune` picks `vq`, `psnr`, `ssim`, `ms-ssim` or `vmaf`. The ffmpeg
+bundled with imageio-ffmpeg has no libsvtav1: point `IMAGEIO_FFMPEG_EXE` (in
+`.env`, see below) to an ffmpeg built with it, such as a gyan.dev "full"
+build; FlashVSR+ then uses that ffmpeg for reading the input too (the
+output was bit-identical with ffmpeg 9.0.2 essentials and 9.1 full). Measured
+at 4K on a 16-core / 32-thread CPU, preset 2 encodes about 3 fps on its own
+(preset 3 4.7, preset 4 8 fps) with about 15 cores and 5-6.5 GiB of RAM, so it
+keeps up with inference; SVT-AV1 holds a few dozen frames for its lookahead,
+so the end of each job waits for them (about 23 s at preset 2, 15 s at preset
+3). On one 4K clip, CRF 16 at preset 3 gave 55 Mbps at PSNR-Y 48.0 dB
+(`av1_nvenc` CQ 20: 69 Mbps, 48.6 dB).
+
 `--video-codec ffv1` writes lossless FFV1 version 3 (range coder, large
 context, every frame a keyframe, 24 slices with CRCs) into `.mkv`, 10-bit 4:2:0
 by default (`yuv422p10le` / `yuv444p10le` keep more chroma). It is meant as an
@@ -725,6 +741,13 @@ names another folder (created when missing), for example:
 FLASHVSR_TEMP_VIDEO_DIR=D:\Temp\flashvsr
 ```
 
+`IMAGEIO_FFMPEG_EXE` (an imageio-ffmpeg setting) selects the ffmpeg used for
+reading and writing, e.g. one with libsvtav1 for `--video-codec libsvtav1`:
+
+```text
+IMAGEIO_FFMPEG_EXE=C:\Enc\FFmpeg\bin\ffmpeg.exe
+```
+
 ### Options added or changed
 
 These rows supersede the corresponding rows of [CLI Options](#cli-options).
@@ -761,14 +784,15 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--fp8` | off | Experimental FP8 Linear layers in the DiT (less VRAM, about 7% faster, lower quality). |
 | `--int8` | off | Experimental comfy-kitchen INT8 Linear layers in the DiT (less VRAM, about 17% faster, lower quality). Not with `--fp8`. |
 | `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
-| `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `ffv1` (lossless, `.mkv`). |
-| `--video-preset NAME` | `p7` / `slow` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265. |
-| `--video-quality N` (`--video-crf`) | `16` / `20` | CQ for NVENC (0-51; `av1_nvenc` 0-63, default 20), CRF for x264 / x265; lower is higher quality and larger. |
-| `--video-tune NAME` | `uhq` / `hq` / `film` / `none` | NVENC: `hq`, `uhq` (HEVC / AV1 only), `ll`, `ull`, `lossless`; x264: `film`, `grain`, `animation`, ...; x265: `grain`, `psnr`, `ssim`, ... |
+| `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). |
+| `--video-preset NAME` | `p7` / `slow` / `2` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265, `0` (slowest)-`13` for libsvtav1. |
+| `--video-quality N` (`--video-crf`) | `16` / `20` | CQ for NVENC (0-51; `av1_nvenc` 0-63, default 20), CRF for x264 / x265, integer CRF 0-63 for libsvtav1 (default 16); lower is higher quality and larger. |
+| `--video-tune NAME` | `uhq` / `hq` / `film` / `none` | NVENC: `hq`, `uhq` (HEVC / AV1 only), `ll`, `ull`, `lossless`; x264: `film`, `grain`, `animation`, ...; x265: `grain`, `psnr`, `ssim`, ...; libsvtav1: `vq` (default), `psnr`, `ssim`, `ms-ssim`, `vmaf`. |
 | `--video-pix-fmt NAME` | per codec | `yuv420p10le` for HEVC / AV1 / FFV1, `yuv420p` for H.264. 10-bit is mapped to `p010le` for NVENC; x264 / x265 / FFV1 also take `yuv422p10le` / `yuv444p10le`, H.264 and FFV1 `yuv444p`. |
 | `--video-threads N` | `32` / `0` | x265 thread pool size (`pools`) and x264 threads (`32`, sized for a 16-core / 32-thread CPU); FFV1 threads (`0`: chosen by ffmpeg). `0` means automatic except for x265. |
 | `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
 | `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
+| `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
 | `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options. |
 | `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`). |
 
@@ -793,7 +817,7 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
   - `4K: Quality`: `--height 2160 --tile --tile-auto` (768x3840 tiles for 16:9), `--kv-prefetch`, plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
   - `4K: Faster` (the default, fastest measured): `4K: Quality` plus `--fast-norm --int8 --decoder-tensorrt --attn-kernel sage_block_sparse --kv-cache-blocks 1`.
   - `FHD: Quality` / `FHD: Faster`: the same without tiling, at `--height 1152`.
-- Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
+- Built-in encoding presets, each codec at its defaults: `HEVC NVENC` (the default), `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `AV1 NVENC`, `AV1 SVT`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets (`presets.json`, `encode_presets.json`) and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
 - `python -m gui.check_options` checks that the GUI option table matches the CLI parser.

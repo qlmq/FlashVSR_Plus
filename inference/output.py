@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): HEVC / H.264 / AV1 (NVENC, x265, x264) and FFV1
+# Modified from the original FlashVSR+ (2026): HEVC / H.264 / AV1 (NVENC, x265, x264, SVT-AV1) and FFV1
 #   encoder settings, 10-bit and BT.709 output, threaded writer, in-place frame quantization.
 """Inference output serialization helpers."""
 
@@ -36,6 +36,12 @@ NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
 NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
 H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")  # uhq is HEVC / AV1 only
 AV1_CQ_DEFAULT = 20.0
+# SVT-AV1 (libsvtav1, CPU): presets 0 (slowest) to 13; the research presets
+# -2 / -1 are left out. Tunes are SVT's own (passed as svtav1-params tune=N);
+# IQ (3) supports only all-intra / low-delay and is not offered.
+SVTAV1_PRESETS = tuple(str(level) for level in range(14))
+SVTAV1_TUNES = ("vq", "psnr", "ssim", "ms-ssim", "vmaf")
+_SVTAV1_TUNE_IDS = {"vq": 0, "psnr": 1, "ssim": 2, "ms-ssim": 4, "vmaf": 5}
 # Without an explicit -maxrate, hevc_nvenc (ffmpeg 9, multipass + uhq) caps a
 # 4K encode near 21 Mbps and ignores CQ (CQ 12-24 gave identical files). An
 # explicit ceiling lets CQ work below it; 80 Mbps leaves CQ 16 nearly unrestricted
@@ -48,7 +54,7 @@ HEVC_NVENC_RATE_LIMIT = ("-maxrate", "80M", "-bufsize", "160M")
 class CodecSpec:
     """What one ``--video-codec`` accepts and defaults to."""
 
-    family: str                      # nvenc | x264 | x265 | ffv1
+    family: str                      # nvenc | x264 | x265 | svtav1 | ffv1
     presets: tuple[str, ...]
     tunes: tuple[str, ...]
     # Accepted --video-pix-fmt names -> the encoder's own pixel format.
@@ -82,6 +88,8 @@ _X26X_FORMATS = {
     "yuv422p10le": "yuv422p10le", "yuv444p10le": "yuv444p10le",
 }
 _X264_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
+# libsvtav1 encodes 4:2:0 only (main profile).
+_SVTAV1_FORMATS = {"yuv420p10le": "yuv420p10le", "p010le": "yuv420p10le", "yuv420p": "yuv420p"}
 _FFV1_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
 
 # Per-codec defaults, aimed at maximum practical quality for live action.
@@ -99,6 +107,11 @@ CODECS: dict[str, CodecSpec] = {
                            "yuv420p10le", "p7", AV1_CQ_DEFAULT, "uhq", ".mp4", max_quality=63),
     "libx264": CodecSpec("x264", X26X_PRESETS, X264_TUNES, _X264_FORMATS,
                          "yuv420p", "slow", 16.0, "film", ".mp4", threads=32),
+    # SVT-AV1 on the CPU (needs an ffmpeg built with libsvtav1, e.g. a "full"
+    # build via IMAGEIO_FFMPEG_EXE). CRF 0-63; VQ tune with variance boost.
+    "libsvtav1": CodecSpec("svtav1", SVTAV1_PRESETS, SVTAV1_TUNES, _SVTAV1_FORMATS,
+                           "yuv420p10le", "2", 16.0, "vq", ".mp4",
+                           max_quality=63),
     # Lossless intra-only archive / editing format; MP4 players rarely know it.
     "ffv1": CodecSpec("ffv1", (), (), _FFV1_FORMATS,
                       "yuv420p10le", None, None, None, ".mkv", threads=0),
@@ -136,6 +149,13 @@ DEFAULT_X265_TUNING = (
 DEFAULT_X264_TUNING = (
     "aq-mode=3",
     "bframes=8",
+)
+
+# SVT-AV1 tuning on top of the preset and tune (VQ by default):
+# - enable-variance-boost=1: more bits for low-contrast blocks (flat skin,
+#   sky), which VQ / PSNR tuning otherwise starves
+DEFAULT_SVTAV1_TUNING = (
+    "enable-variance-boost=1",
 )
 
 # FFV1 version 3: range coder with the large context model (smaller files),
@@ -235,6 +255,7 @@ class VideoEncoderConfig:
     threads: int | None = None
     x265_params: str = ""
     x264_params: str = ""
+    svtav1_params: str = ""
     nvenc_options: str = ""
 
     @property
@@ -302,6 +323,12 @@ class VideoEncoderConfig:
                 f"{self.codec} pixel format must be one of {tuple(spec.pixel_formats)}, "
                 f"got {self.pixel_format!r}"
             )
+        if spec.family == "svtav1":
+            if self.threads is not None:
+                raise ValueError("libsvtav1 does not take --video-threads; "
+                                 "use --svtav1-params lp=N (level of parallelism)")
+            if self.resolved_quality != int(self.resolved_quality):
+                raise ValueError(f"libsvtav1 CRF must be an integer, got {self.resolved_quality:g}")
         if self.resolved_threads is not None and self.resolved_threads < (
                 1 if spec.family == "x265" else 0):
             raise ValueError(f"threads must be >= 1 for x265, >= 0 (0 = auto) otherwise, "
@@ -315,6 +342,11 @@ class VideoEncoderConfig:
     def x264_param_string(self) -> str:
         params = [f"threads={self.resolved_threads}", *DEFAULT_X264_TUNING]
         params += [p.strip() for p in self.x264_params.split(":") if p.strip()]
+        return ":".join(params)
+
+    def svtav1_param_string(self) -> str:
+        params = [f"tune={_SVTAV1_TUNE_IDS[self.resolved_tune]}", *DEFAULT_SVTAV1_TUNING]
+        params += [p.strip() for p in self.svtav1_params.split(":") if p.strip()]
         return ":".join(params)
 
     def _nvenc_default_args(self) -> list[str]:
@@ -361,6 +393,12 @@ class VideoEncoderConfig:
 
     def preflight(self) -> None:
         """Encode a short synthetic clip to fail fast before model loading."""
+        if self.spec.family == "svtav1" and _encoder_help(self.codec) is None:
+            raise RuntimeError(
+                f"{self.codec} is not in this ffmpeg ({imageio_ffmpeg.get_ffmpeg_exe()}). "
+                "Set IMAGEIO_FFMPEG_EXE in .env to an ffmpeg built with libsvtav1 "
+                "(for example a gyan.dev \"full\" build)."
+            )
         command = [
             imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=1",
@@ -397,6 +435,12 @@ class VideoEncoderConfig:
                 "-crf", f"{self.resolved_quality:g}",
                 "-x265-params", self.x265_param_string(),
             ]
+        elif family == "svtav1":
+            params += [
+                "-preset", self.resolved_preset,
+                "-crf", f"{int(self.resolved_quality)}",
+                "-svtav1-params", self.svtav1_param_string(),
+            ]
         else:
             params += [
                 "-preset", self.resolved_preset,
@@ -404,7 +448,8 @@ class VideoEncoderConfig:
                 "-x264-params", self.x264_param_string(),
             ]
         tune = self.resolved_tune
-        if tune not in (None, "none") and self._tune_supported():
+        # SVT-AV1's tune is part of -svtav1-params.
+        if family != "svtav1" and tune not in (None, "none") and self._tune_supported():
             params += ["-tune", tune]
         if self.spec.hevc and destination.suffix.lower() in HVC1_CONTAINERS:
             params += ["-tag:v", "hvc1"]
@@ -424,6 +469,8 @@ class VideoEncoderConfig:
             )
         elif family == "x265":
             info["x265_params"] = self.x265_param_string()
+        elif family == "svtav1":
+            info["svtav1_params"] = self.svtav1_param_string()
         else:
             info["x264_params"] = self.x264_param_string()
         return info
@@ -432,7 +479,8 @@ class VideoEncoderConfig:
         """One line for the console, e.g. 'hevc_nvenc · p7 · uhq · cq 16 · p010le'."""
         if self.spec.lossless:
             return f"{self.codec} · lossless · {self.resolved_pixel_format}"
-        parts = [self.codec, self.resolved_preset]
+        preset = self.resolved_preset
+        parts = [self.codec, f"preset {preset}" if self.spec.family == "svtav1" else preset]
         if self.resolved_tune not in (None, "none"):
             parts.append(self.resolved_tune)
         quality = "cq" if self.spec.family == "nvenc" else "crf"
@@ -824,21 +872,24 @@ def add_video_encoder_args(parser) -> None:
              f"ffv1 (written as .mkv by default) (default: {defaults.codec})",
     )
     group.add_argument(
-        "--video-preset", choices=NVENC_PRESETS + X26X_PRESETS, default=None,
-        help=f"encoder preset; p1-p7 for NVENC, ultrafast-placebo for x264 / x265; "
-             f"not for ffv1 (default: {per_codec('preset')})",
+        "--video-preset", choices=NVENC_PRESETS + X26X_PRESETS + SVTAV1_PRESETS, default=None,
+        help=f"encoder preset; p1-p7 for NVENC, ultrafast-placebo for x264 / x265, 0 "
+             f"(slowest)-13 for libsvtav1; not for ffv1 (default: {per_codec('preset')})",
     )
     group.add_argument(
         "--video-quality", "--video-crf", dest="video_quality", type=float, default=None,
-        help=f"CQ for NVENC (0-51, av1_nvenc 0-63), CRF for x264 / x265; lower is higher "
+        help=f"CQ for NVENC (0-51, av1_nvenc 0-63), CRF for x264 / x265 (0-51) and "
+             f"libsvtav1 (integer 0-63); lower is higher "
              f"quality; not for ffv1 "
              f"(default: {per_codec('quality')})",
     )
     group.add_argument(
         "--video-tune",
-        choices=tuple(dict.fromkeys(NVENC_TUNES + X265_TUNES + X264_TUNES)), default=None,
+        choices=tuple(dict.fromkeys(NVENC_TUNES + X265_TUNES + X264_TUNES + SVTAV1_TUNES)),
+        default=None,
         help=f"encoder tune; hq/uhq/... for NVENC (uhq: HEVC / AV1 only), film/grain/... for "
-             f"x264, grain/... for x265; not for ffv1 (default: {per_codec('tune')})",
+             f"x264, grain/... for x265, vq/psnr/ssim/ms-ssim/vmaf for libsvtav1; not for "
+             f"ffv1 (default: {per_codec('tune')})",
     )
     group.add_argument(
         "--video-pix-fmt", choices=PIXEL_FORMATS, default=None,
@@ -849,7 +900,8 @@ def add_video_encoder_args(parser) -> None:
     group.add_argument(
         "--video-threads", type=int, default=None,
         help="libx265 thread pool size, libx264 / ffv1 threads; 0 = automatic "
-             f"(not for libx265) (default: {per_codec('threads')})",
+             "(not for libx265); libsvtav1 takes --svtav1-params lp=N instead "
+             f"(default: {per_codec('threads')})",
     )
     group.add_argument(
         "--x265-params", default=defaults.x265_params,
@@ -860,6 +912,12 @@ def add_video_encoder_args(parser) -> None:
         "--x264-params", default=defaults.x264_params,
         help="extra libx264 parameters 'key=value:key=value', overriding the built-in "
              f"tuning ({':'.join(DEFAULT_X264_TUNING)})",
+    )
+    group.add_argument(
+        "--svtav1-params", default=defaults.svtav1_params,
+        help="extra libsvtav1 parameters 'key=value:key=value', overriding the built-in "
+             f"tune and tuning ({':'.join(DEFAULT_SVTAV1_TUNING)}); needs an ffmpeg with "
+             "libsvtav1 (IMAGEIO_FFMPEG_EXE)",
     )
     group.add_argument(
         "--nvenc-options", default=defaults.nvenc_options,
@@ -879,6 +937,7 @@ def video_encoder_from_args(args, *, preflight: bool = True) -> VideoEncoderConf
         threads=args.video_threads,
         x265_params=args.x265_params,
         x264_params=getattr(args, "x264_params", ""),
+        svtav1_params=getattr(args, "svtav1_params", ""),
         nvenc_options=args.nvenc_options,
     )
     encoder.validate()
