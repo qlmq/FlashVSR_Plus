@@ -149,6 +149,8 @@ class QueueRunner(QObject):
                 if data.get("total_frames"):
                     job.total = data["total_frames"]
                 job.produced = data.get("produced", job.produced)
+                if kind == "chunk":
+                    job.chunk_seconds += data.get("seconds") or 0.0
             elif kind == "done":
                 job.result = data
                 job.produced = data.get("frames", job.produced)

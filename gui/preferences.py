@@ -1,15 +1,17 @@
-"""Preferences dialog: GUI language and the presets given to newly added jobs."""
+"""Preferences dialog: GUI language, accent color and the presets given to
+newly added jobs."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QLabel, QMessageBox,
-    QVBoxLayout, QWidget,
+    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
-from gui import i18n
+from gui import i18n, theme
 from gui.i18n import tr
 from gui.jobs import PresetStore
 
@@ -32,6 +34,21 @@ class PreferencesDialog(QDialog):
         saved = i18n.saved_language(state_dir)
         self.language.setCurrentIndex(max(0, self.language.findData(saved)))
         form.addRow(tr("Language"), self.language)
+
+        # Accent color: the system's, or one picked here (applied on OK).
+        self.accent = theme.saved_accent(state_dir)
+        self.use_system_accent = QCheckBox(tr("Use the system color"), general)
+        self.use_system_accent.setChecked(not self.accent)
+        self.accent_button = QPushButton(general)
+        self.accent_button.setFixedWidth(90)
+        self.accent_button.clicked.connect(self._pick_accent)
+        self.use_system_accent.toggled.connect(self._show_accent)
+        row = QHBoxLayout()
+        row.addWidget(self.accent_button)
+        row.addWidget(self.use_system_accent)
+        row.addStretch(1)
+        form.addRow(tr("Accent color"), row)
+        self._show_accent()
         layout.addWidget(general)
 
         new_jobs = QGroupBox(tr("Presets for new jobs"), self)
@@ -58,7 +75,30 @@ class PreferencesDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def _current_accent(self) -> str:
+        return "" if self.use_system_accent.isChecked() else (
+            self.accent or theme.system_accent().name())
+
+    def _show_accent(self) -> None:
+        """The button shows the color in use; it picks a color of one's own."""
+        color = self._current_accent() or theme.system_accent().name()
+        self.accent_button.setStyleSheet(
+            f"QPushButton {{ background: {color}; border: 1px solid #888; min-height: 20px; }}")
+        self.accent_button.setToolTip(color)
+
+    def _pick_accent(self) -> None:
+        start = QColor(self._current_accent() or theme.system_accent())
+        color = QColorDialog.getColor(start, self, tr("Accent color"))
+        if color.isValid():
+            self.accent = color.name()
+            self.use_system_accent.setChecked(False)
+            self._show_accent()
+
     def accept(self) -> None:
+        accent = self._current_accent()
+        if accent != theme.saved_accent(self.state_dir):
+            theme.save_accent(self.state_dir, accent)
+            theme.apply_accent(accent)
         for kind, combo in self.presets.items():
             store, name = self.stores[kind], combo.currentText()
             if name and name != store.default:

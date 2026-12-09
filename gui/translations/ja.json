@@ -301,7 +301,14 @@
   "Start": "開始",
   "Started ({note})": "起動しました（{note}）",
   "Started: {name}": "開始: {name}",
+  "Open source video": "元動画を開く",
+  "Show source video in Explorer": "元動画をエクスプローラーで表示",
+  "Open output video": "出力動画を開く",
+  "Show output video in Explorer": "出力動画をエクスプローラーで表示",
+  "Accent color": "アクセントカラー",
+  "Use the system color": "システムの色を使う",
   "Status": "状態",
+  "Status: {status}": "状態: {status}",
   "Stop": "停止",
   "Store the Tiny Decoder's convolutions in channels-last layout.": "Tiny Decoder の畳み込みを channels-last のレイアウトで保持する。",
   "Stream attention backend. sage_block_sparse keeps the trained attention masks and runs Q·K in INT8 and P·V in FP16 (Triton). sol_attn is experimental: it ignores the trained masks.": "ストリーム注意のバックエンド。sage_block_sparse は学習済みの注意マスクのまま Q·K を INT8、P·V を FP16 で計算する（Triton）。sol_attn は実験用で、学習済みのマスクを無視する。",
@@ -399,5 +406,6 @@
   "{name}: recorded as interlaced ({order})": "{name}: インターレース（{order}）として記録されています",
   "{name}: settings error ({problems})": "{name}: 設定エラー（{problems}）",
   "{time} left": "残り {time}",
+  "{time} left (until {clock})": "残り {time}（{clock} 終了予定）",
   "{total} (inference {inference})": "{total}（推論 {inference}）"
 }

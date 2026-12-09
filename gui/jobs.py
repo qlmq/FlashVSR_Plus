@@ -23,6 +23,11 @@ WAITING, RUNNING, DONE, FAILED, CANCELED = "waiting", "running", "done", "failed
 STATUS_LABELS = {  # English; translated when shown
     WAITING: "Waiting", RUNNING: "Running", DONE: "Done", FAILED: "Failed", CANCELED: "Canceled",
 }
+# The dot before each file name in the job list.
+STATUS_COLORS = {
+    WAITING: "#9e9e9e", RUNNING: "#1565c0", DONE: "#2e7d32", FAILED: "#c62828",
+    CANCELED: "#8d6e63",
+}
 
 
 def format_size(size: int | None) -> str:
@@ -51,6 +56,9 @@ class Job:
     total: int | None = None
     started: float | None = None   # epoch seconds
     finished: float | None = None
+    # Wall-clock seconds of the reported chunks: the inference time so far,
+    # without model loading.
+    chunk_seconds: float = 0.0
     result: dict = field(default_factory=dict)
     info: dict = field(default_factory=dict)
     log: list = field(default_factory=list)
@@ -68,17 +76,35 @@ class Job:
             return None
         return (self.finished or time.time()) - self.started
 
+    def fps(self) -> float | None:
+        """Output frames per inference second: the final value once done
+        (as run_stream reports it), else the average over the chunks so far."""
+        if self.status == DONE and self.result.get("fps"):
+            return self.result["fps"]
+        if self.status == RUNNING and self.produced and self.chunk_seconds > 0:
+            return self.produced / self.chunk_seconds
+        return None
+
     def eta(self) -> float | None:
-        elapsed = self.elapsed()
-        if self.status != RUNNING or not self.produced or not self.total or elapsed is None:
+        fps = self.fps()
+        if self.status != RUNNING or not fps or not self.total:
             return None
-        return elapsed / self.produced * max(0, self.total - self.produced)
+        return max(0, self.total - self.produced) / fps
+
+    def time_left_text(self) -> str:
+        """'0:36:47 left (until 16:42)' while the time left is known, else ''."""
+        eta = self.eta()
+        if eta is None:
+            return ""
+        until = time.strftime("%H:%M", time.localtime(time.time() + eta))
+        return tr("{time} left (until {clock})").format(time=format_clock(eta), clock=until)
 
     def add_log(self, line: str) -> None:
         self.log.append(line)  # kept in full, across runs
 
     def reset(self) -> None:
         self.status, self.produced, self.started, self.finished = WAITING, 0, None, None
+        self.chunk_seconds = 0.0
         self.result = {}
 
     def to_json(self) -> dict:
@@ -92,7 +118,7 @@ class Job:
         values.update(data.get("values", {}))  # checked by saved_value_problems
         job = cls(input=data["input"], values=sanitize(values))
         for key in ("preset", "encode_preset", "id", "status", "produced", "total", "started", "finished",
-                    "result", "info", "log"):
+                    "chunk_seconds", "result", "info", "log"):
             if key in data:
                 setattr(job, key, data[key])
         if job.status == RUNNING:  # the app was closed mid-run
@@ -267,8 +293,43 @@ class PresetStore:
 # Job list model
 # ---------------------------------------------------------------------------
 
-COLUMNS = ("File", "Status", "Progress", "Time")  # English; translated when shown
-PROGRESS_COLUMN = 2
+COLUMNS = ("File", "Progress", "Time")  # English; translated when shown
+PROGRESS_COLUMN = 1
+_DOTS: dict[str, object] = {}
+
+
+def _status_dot(status: str):
+    """A small filled circle in the status color (cached QIcon)."""
+    if status not in _DOTS:
+        from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+
+        size = 32  # drawn large and scaled down by the view
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(STATUS_COLORS.get(status, "#9e9e9e")))
+        margin = size * 0.22
+        painter.drawEllipse(margin, margin, size - 2 * margin, size - 2 * margin)
+        painter.end()
+        _DOTS[status] = QIcon(pixmap)
+    return _DOTS[status]
+
+
+def _job_tooltip(job: Job) -> str:
+    lines = [job.input, tr("Status: {status}").format(
+        status=tr(STATUS_LABELS.get(job.status, job.status)))]
+    details = []
+    fps = job.fps()
+    if fps:
+        details.append(f"{fps:.2f} fps")
+    if job.status == RUNNING:
+        details.append(job.time_left_text())
+    details = [d for d in details if d]
+    if details:
+        lines.append(" · ".join(details))
+    return "\n".join(lines)
 
 
 class JobModel(QAbstractTableModel):
@@ -313,27 +374,18 @@ class JobModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if column == 0:
                 return job.name
-            if column == 1:
-                return tr(STATUS_LABELS.get(job.status, job.status))
-            if column == 2:
+            if column == PROGRESS_COLUMN:
                 return job.produced
-            if column == 3:
-                if job.status == RUNNING:
-                    eta = job.eta()
-                    left = " / " + tr("{time} left").format(time=format_clock(eta)) if eta else ""
-                    return format_clock(job.elapsed()) + left
-                return format_clock(job.elapsed()) if job.finished else ""
-        if role == Qt.ItemDataRole.ToolTipRole and column == 0:
-            return job.input
+            if column == 2:
+                if job.status == RUNNING or job.finished:
+                    return format_clock(job.elapsed())
+                return ""
+        if role == Qt.ItemDataRole.DecorationRole and column == 0:
+            return _status_dot(job.status)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return _job_tooltip(job)
         if role == Qt.ItemDataRole.UserRole:
             return job
-        if role == Qt.ItemDataRole.ForegroundRole and column == 1:
-            from PySide6.QtGui import QColor
-
-            return {
-                RUNNING: QColor("#1565c0"), DONE: QColor("#2e7d32"),
-                FAILED: QColor("#c62828"), CANCELED: QColor("#8d6e63"),
-            }.get(job.status)
         return None
 
     # -- edits ----------------------------------------------------------------

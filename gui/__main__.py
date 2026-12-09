@@ -95,6 +95,9 @@ def main() -> int:
     from PySide6.QtGui import QIcon
 
     app.setWindowIcon(QIcon(str(ICON)))
+    from gui import theme
+
+    theme.apply_accent(theme.saved_accent(STATE_DIR))
     problem = i18n.load(i18n.saved_language(STATE_DIR))
     window = MainWindow()
     if problem:

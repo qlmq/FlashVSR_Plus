@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import html
+import subprocess
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QPainter, QPen
+from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QHeaderView, QLabel, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QSizePolicy, QSplitter, QStyle, QStyledItemDelegate,
@@ -17,8 +20,8 @@ from PySide6.QtWidgets import (
 from gui import probe
 from gui.i18n import tr
 from gui.jobs import (
-    CANCELED, COLUMNS, DONE, FAILED, LOAD_PROBLEMS, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS,
-    Job, JobModel, PresetStore, format_clock, format_size,
+    CANCELED, COLUMNS, DONE, FAILED, LOAD_PROBLEMS, PROGRESS_COLUMN, RUNNING, STATE_DIR,
+    STATUS_COLORS, STATUS_LABELS, Job, JobModel, PresetStore, format_clock, format_size,
 )
 from gui.options import PRESET_KINDS, sanitize
 from gui.runner import QueueRunner, environment_note
@@ -58,6 +61,9 @@ class ProgressDelegate(QStyledItemDelegate):
             bar.text = f"{percent}%  {job.produced}/{job.total}"
         else:
             bar.text = f"{job.produced}" if job.produced else ""
+        fps = job.fps()
+        if fps:
+            bar.text += f"  {fps:.2f} fps"
         bar.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_Horizontal
         QApplication.style().drawControl(QStyle.ControlElement.CE_ProgressBar, bar, painter)
 
@@ -162,12 +168,14 @@ class MainWindow(QMainWindow):
         self.table.setItemDelegateForColumn(PROGRESS_COLUMN, ProgressDelegate(self.table))
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((1, 64), (2, 150), (3, 150)):
+        for column, width in ((1, 210), (2, 70)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(column, width)
         self.table.files_dropped.connect(self.add_files)
         self.table.rows_dropped.connect(self._move_selected_to)
         self.table.selectionModel().selectionChanged.connect(self._selection_changed)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._job_menu)
 
         self.settings_panel = SettingsPanel(self.stores, self)
         self.settings_panel.jobs_edited.connect(self._jobs_edited)
@@ -295,8 +303,52 @@ class MainWindow(QMainWindow):
         spacer = QWidget(self)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         bar.addWidget(spacer)
+        # Queue state | job counts, split like the toolbar's button groups.
         self.queue_label = QLabel(self)
+        self.queue_label.setContentsMargins(6, 0, 6, 0)  # like a tool button's padding
         bar.addWidget(self.queue_label)
+        self.counts_separator = bar.addSeparator()
+        self.counts_label = QLabel(self)
+        self.counts_label.setContentsMargins(6, 0, 6, 0)
+        bar.addWidget(self.counts_label)
+
+    # -- job list context menu ----------------------------------------------------
+    @staticmethod
+    def _job_output(job: Job) -> Path | None:
+        """The job's output file if it exists: the saved one, else where it would go."""
+        saved = job.result.get("output")
+        path = Path(saved) if saved else probe.output_path(job.input, job.values)
+        return path if path.is_file() else None
+
+    def _job_menu(self, pos) -> None:
+        jobs = self.selected_jobs()
+        job = jobs[0] if len(jobs) == 1 else None  # one job only: disabled otherwise
+        source = Path(job.input) if job is not None and Path(job.input).is_file() else None
+        output = self._job_output(job) if job is not None else None
+        menu = QMenu(self.table)
+        for path, open_text, show_text in (
+                (source, tr("Open source video"), tr("Show source video in Explorer")),
+                (output, tr("Open output video"), tr("Show output video in Explorer"))):
+            open_action = menu.addAction(open_text, lambda p=path: self._open_file(p))
+            show_action = menu.addAction(show_text, lambda p=path: self._show_in_explorer(p))
+            open_action.setEnabled(path is not None)
+            show_action.setEnabled(path is not None)
+            if path is source:
+                menu.addSeparator()
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _open_file(path: Path) -> None:
+        """Open with the program associated with the file type."""
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    @staticmethod
+    def _show_in_explorer(path: Path) -> None:
+        """Open the folder with the file selected (Windows), else just the folder."""
+        if sys.platform == "win32":
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
     def _preferences(self) -> None:
         PreferencesDialog(self.stores, STATE_DIR, self).exec()
@@ -507,6 +559,7 @@ class MainWindow(QMainWindow):
         job = self.runner.current
         if job is not None:
             self.model.job_changed(job)
+            self._update_queue_label()  # the time left
 
     def _update_queue_label(self) -> None:
         counts = {}
@@ -514,7 +567,26 @@ class MainWindow(QMainWindow):
             counts[job.status] = counts.get(job.status, 0) + 1
         parts = [f"{tr(STATUS_LABELS[s])} {counts[s]}" for s in STATUS_LABELS if counts.get(s)]
         state = tr("Queue running") if self.runner.active else tr("Queue stopped")
-        self.queue_label.setText(f"{state}   " + " · ".join(parts) + " ")
+        self.queue_label.setText(state)
+        # Dots in the job list's status colors; the names are in the tooltip.
+        # The running job's time left follows its count.
+        current = self.runner.current
+        eta = current.eta() if current is not None else None
+        items = []
+        for status in STATUS_LABELS:
+            if not counts.get(status):
+                continue
+            item = f"<span style='color:{STATUS_COLORS[status]}'>●</span>&nbsp;{counts[status]}"
+            if status == RUNNING and eta is not None:
+                item += "&nbsp;(" + html.escape(tr("{time} left").format(time=format_clock(eta))) + ")"
+            items.append(item)
+        self.counts_label.setText("&nbsp;&nbsp;&nbsp;".join(items))
+        tip = "\n".join(parts)
+        if current is not None and current.time_left_text():
+            tip += "\n" + current.name + ": " + current.time_left_text()
+        self.counts_label.setToolTip(tip)
+        self.counts_separator.setVisible(bool(parts))
+        self.counts_label.setVisible(bool(parts))
 
     def _jobs_edited(self, jobs: list[Job]) -> None:
         for job in jobs:
