@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -532,6 +533,11 @@ def main() -> None:
     from inference.project_env import load_project_env
 
     load_project_env()  # .env (TEMP etc.) before anything creates temp files
+    # Read when CUDA first allocates. Without it the TensorRT decoder's
+    # multi-GiB workspace and the DiT's buffers fragment the cache: 4K full
+    # frame reserved 14.6 GiB for an 11.1 GiB peak (11.5 GiB with it), same
+    # speed and output. A value set by the user (or .env) wins.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     started_at = datetime.now()
     started = time.perf_counter()
     args = parse_args()

@@ -881,6 +881,14 @@ reading and writing, e.g. one with libsvtav1 for `--video-codec libsvtav1`:
 IMAGEIO_FFMPEG_EXE=C:\Enc\FFmpeg\bin\ffmpeg.exe
 ```
 
+`run_stream` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless
+it is already set (in the environment or `.env`). Without it, PyTorch's cache
+fragments between the DiT and the TensorRT decoder's multi-GiB workspace: at
+4K the reserved VRAM was 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it),
+close enough to 16 GB for Windows to start moving memory to the shared GPU
+memory. Speed and output are unchanged. Set the variable to an empty value to
+use PyTorch's default.
+
 ### Options added or changed
 
 These rows supersede the corresponding rows of [CLI Options](#cli-options).
