@@ -41,10 +41,13 @@ def partition_heads(
     token_shape: tuple[int, int, int],
     window: tuple[int, int, int],
     dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, tuple[int, int, int], tuple[int, int, int]]:
     """Partition [B,H,S,D] into [B,H,num_blocks,block_tokens,D].
 
     ``dtype`` converts in the same copy (one rounding, like ``.to`` after).
+    ``out`` ([B,H,num_blocks,block_tokens,D] of the result dtype, contiguous
+    over blocks, tokens and D) receives the result instead of a new tensor.
     """
     batch, heads, tokens, dim = value.shape
     frames, height, width = token_shape
@@ -64,6 +67,9 @@ def partition_heads(
     nf, nh, nw = fp // wf, hp // wh, wp // ww
     value = value.view(batch, heads, nf, wf, nh, wh, nw, ww, dim)
     value = value.permute(0, 1, 2, 4, 6, 3, 5, 7, 8)
+    if out is not None:
+        out.view(value.shape).copy_(value)
+        return out, (fp, hp, wp), (nf, nh, nw)
     if dtype is None or dtype == value.dtype:
         value = value.contiguous()
     else:

@@ -44,8 +44,10 @@ def _quantize_k_kernel(k_ptr, mean_ptr, out_ptr, scale_ptr, tokens,
 @triton.jit
 def _sage_block_sparse_kernel(q_ptr, k_ptr, k_scale_ptr, v_ptr, row_counts, col_idx, out_ptr,
                               q_tokens, k_tokens, q_blocks, k_blocks, softmax_scale,
+                              heads, grid_h, grid_w,
                               HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr,
-                              BLOCK_N: tl.constexpr):
+                              BLOCK_N: tl.constexpr, TOKEN_LAYOUT: tl.constexpr,
+                              WIN_F: tl.constexpr, WIN_H: tl.constexpr, WIN_W: tl.constexpr):
     q_block = tl.program_id(0)
     bh = tl.program_id(1)
     offs_m = q_block * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -87,7 +89,26 @@ def _sage_block_sparse_kernel(q_ptr, k_ptr, k_scale_ptr, v_ptr, row_counts, col_
             m_i = m_new
     # A query block without any selected key block yields zeros.
     out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
-    tl.store(out_ptr + q_offsets, out.to(out_ptr.dtype.element_ty))
+    if TOKEN_LAYOUT:
+        # Store each row at its token in [B, S, H*D] (the inverse of the
+        # 3D-window partition of RoPE / partition_heads) instead of the window
+        # layout, so no reverse permute + head transpose copies follow.
+        blocks_h = grid_h // WIN_H
+        blocks_w = grid_w // WIN_W
+        inner = tl.arange(0, BLOCK_M)
+        f = (q_block // (blocks_h * blocks_w)) * WIN_F + inner // (WIN_H * WIN_W)
+        y = ((q_block // blocks_w) % blocks_h) * WIN_H + (inner // WIN_W) % WIN_H
+        x = (q_block % blocks_w) * WIN_W + inner % WIN_W
+        token = ((f * grid_h + y) * grid_w + x).to(tl.int64)
+        batch = (bh // heads).to(tl.int64)
+        head = (bh % heads).to(tl.int64)
+        o_offsets = (
+            (batch * q_tokens + token[:, None]) * (heads * HEAD_DIM)
+            + head * HEAD_DIM + offs_d[None, :]
+        )
+        tl.store(out_ptr + o_offsets, out.to(out_ptr.dtype.element_ty))
+    else:
+        tl.store(out_ptr + q_offsets, out.to(out_ptr.dtype.element_ty))
 
 
 def _packed_mask(block_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -106,8 +127,16 @@ def stream_sage_attention(
     k_windows: torch.Tensor,
     v_windows: torch.Tensor,
     block_mask: torch.Tensor,
+    *,
+    token_shape: tuple[int, int, int] | None = None,
+    window: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
-    """Window layout [B,H,blocks,128,D] in and out; keys may carry a cache prefix."""
+    """Window layout [B,H,blocks,128,D] in; keys may carry a cache prefix.
+
+    Returns the window layout, or with ``token_shape`` (F, H, W, divisible by
+    ``window``) the tokens in order as ``[B, F*H*W, heads*D]``: the same
+    values as ``reverse_heads`` + ``transpose(1, 2).reshape``.
+    """
     batch, heads, query_blocks, block_tokens, head_dim = q_windows.shape
     key_blocks = k_windows.shape[2]
     if block_tokens != BLOCK_TOKENS or head_dim not in (64, 128):
@@ -134,11 +163,26 @@ def stream_sage_attention(
         k, k_mean, k_int8, k_scale, k_tokens, HEAD_DIM=head_dim, BLOCK=BLOCK_N, num_warps=4
     )
     row_counts, col_idx = _packed_mask(block_mask)
-    out = torch.empty_like(q)
+    token_layout = token_shape is not None
+    if token_layout:
+        frames, grid_h, grid_w = token_shape
+        win_f, win_h, win_w = window
+        if (
+            frames * grid_h * grid_w != q_tokens
+            or win_f * win_h * win_w != BLOCK_TOKENS
+            or frames % win_f or grid_h % win_h or grid_w % win_w
+        ):
+            raise ValueError(f"token shape {token_shape} does not match window {window}")
+        out = torch.empty((batch, q_tokens, heads * head_dim), dtype=q.dtype, device=q.device)
+    else:
+        grid_h = grid_w = win_f = win_h = win_w = 1
+        out = torch.empty_like(q)
     _sage_block_sparse_kernel[(query_blocks, bh)](
         q, k_int8, k_scale, v, row_counts, col_idx, out,
         q_tokens, k_tokens, query_blocks, key_blocks, LOG2E / math.sqrt(head_dim),
+        heads, grid_h, grid_w,
         HEAD_DIM=head_dim, BLOCK_M=BLOCK_TOKENS, BLOCK_N=BLOCK_N,
+        TOKEN_LAYOUT=token_layout, WIN_F=win_f, WIN_H=win_h, WIN_W=win_w,
         num_warps=8, num_stages=2,
     )
     return out

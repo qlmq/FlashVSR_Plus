@@ -147,27 +147,29 @@ class DenseSelfAttention(nn.Module):
         return self.o(output), next_cache
 
 
-def _cat_cache(cache: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
-    """Concatenate a (possibly host-resident) cache with current blocks on dim 2.
+def _cache_prefixed(cache: torch.Tensor, current_shape, dtype: torch.dtype, device):
+    """``[B,H,cached+blocks,...]`` holding ``cache`` in its leading blocks.
 
-    Equivalent to ``torch.cat([cache.to(current), current], dim=2)`` but copies
-    the cache straight into the result, avoiding a separate GPU staging copy.
-    The copy is synchronous, as before, so a reused host buffer may be
-    overwritten as soon as this returns.
+    Returns the whole tensor and the view of its trailing ``current_shape``
+    blocks for the caller to fill, so that the whole equals
+    ``torch.cat([cache.to(current), current], dim=2)`` without copying
+    ``current`` a second time.
+
+    The (possibly host-resident) cache is copied synchronously, so a reused
+    host buffer may be overwritten as soon as this returns. The leading part
+    is strided across (batch, head); a host->device copy into a strided
+    target would be staged through a temporary GPU tensor, so each (batch,
+    head) slab, contiguous on both sides, is copied on its own.
     """
-    shape = list(current.shape)
+    shape = list(current_shape)
     cached = cache.shape[2]
     shape[2] += cached
-    output = current.new_empty(shape)
-    # output[:, :, :cached] is strided across (batch, head); a host->device
-    # copy into a strided target would be staged through a temporary GPU
-    # tensor. Copy each (batch, head) slab, which is contiguous on both sides.
+    output = torch.empty(shape, dtype=dtype, device=device)
     leading = output.view(-1, *shape[2:])
     source = cache.reshape(-1, *cache.shape[2:])
     for index in range(leading.shape[0]):
         leading[index, :cached].copy_(source[index])
-    output[:, :, cached:].copy_(current)
-    return output
+    return output, output[:, :, cached:]
 
 
 class BlockSparseSelfAttention(DenseSelfAttention):
@@ -243,12 +245,31 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             window,
             temporal_offset=runtime.temporal_offset,
         )
+        k_heads = self._heads(self.norm_k(k_proj))
+        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
+        k_full = v_full = k_tail = v_tail = None
+        if use_cache and runtime.stream_cache is not None:
+            # The current K/V blocks are written straight behind the cached
+            # ones (RoPE / window partition output) instead of being copied
+            # again to concatenate them. Bit-identical.
+            cache_k, cache_v = runtime.stream_cache
+            block_tokens = window[0] * window[1] * window[2]
+            current = (
+                k_heads.shape[0], self.num_heads, k_heads.shape[2] // block_tokens,
+                block_tokens, self.head_dim,
+            )
+            k_full, k_tail = _cache_prefixed(cache_k, current, k_heads.dtype, k_heads.device)
+            v_full, v_tail = _cache_prefixed(
+                cache_v, current, v_dtype or v_proj.dtype, k_heads.device
+            )
         k_windows = apply_rope_3d_windows(
-            self._heads(self.norm_k(k_proj)),
+            k_heads,
             runtime.token_shape,
             window,
             temporal_offset=runtime.temporal_offset,
+            out=k_tail,
         )
+        del k_heads
         v = self._heads(v_proj)
         del q_proj, k_proj, v_proj
         # sage_block_sparse runs P.V in FP16: partition V straight into FP16
@@ -256,17 +277,15 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         # current V every layer. The single bf16 -> fp16 rounding is the same,
         # so the output is bit-identical.
         v_windows, padded_shape, grid_shape = partition_heads(
-            v, runtime.token_shape, window,
-            dtype=torch.float16 if self.config.kernel == "sage_block_sparse" else None,
+            v, runtime.token_shape, window, dtype=v_dtype, out=v_tail,
         )
         if runtime.stream_release_workspaces:
             # Window partition has its own storage; the unpartitioned V is
             # no longer consumed by this inference-only path.
             del v
-        if use_cache and runtime.stream_cache is not None:
-            cache_k, cache_v = runtime.stream_cache
-            k_windows = _cat_cache(cache_k, k_windows)
-            v_windows = _cat_cache(cache_v, v_windows)
+        if k_full is not None:
+            k_windows, v_windows = k_full, v_full
+            del k_tail, v_tail
         spatial = grid_shape[1] * grid_shape[2]
         ratio = self.config.sparse.topk_ratio or 2.0
         topk = runtime.stream_topk
@@ -298,7 +317,11 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             output = stream_sol_attention(q_windows, k_windows, v_windows, layout.block_mask)
         elif self.config.kernel == "sage_block_sparse":
             # INT8 QK / FP16 P.V with the learned block mask (output changes slightly).
-            output = stream_sage_attention(q_windows, k_windows, v_windows, layout.block_mask)
+            # Stored straight in token order: no reverse permute / transpose.
+            output = stream_sage_attention(
+                q_windows, k_windows, v_windows, layout.block_mask,
+                token_shape=runtime.token_shape, window=window,
+            )
         elif use_triton_stream:
             if stream_block_sparse_attention is None:
                 raise ImportError(
@@ -324,8 +347,10 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 block_mask=layout.block_mask,
                 block_token_size=layout.block_token_size,
             )
-        output = output.reshape(batch, heads, query_blocks, block_tokens, head_dim)
-        output = reverse_heads(output, runtime.token_shape, window, padded_shape)
+        token_ordered = self.config.kernel == "sage_block_sparse"
+        if not token_ordered:
+            output = output.reshape(batch, heads, query_blocks, block_tokens, head_dim)
+            output = reverse_heads(output, runtime.token_shape, window, padded_shape)
         next_cache = None
         if use_cache and runtime.stream_write_cache and runtime.stream_compact_cache:
             # The layout retains a contiguous suffix of complete temporal grids.
@@ -343,7 +368,8 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 torch.gather(k_windows, 2, gather).detach(),
                 torch.gather(v_windows, 2, gather).detach(),
             )
-        output = output.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.dim)
+        if not token_ordered:
+            output = output.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.dim)
         return self.o(output), next_cache
 
 

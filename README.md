@@ -787,11 +787,28 @@ is about 2-3% faster. The output changes slightly (PSNR about 50 dB against
 block mask, and SpargeAttn's block-sparse kernel would need a source build on
 Windows.
 
+In the stream attention the current K/V blocks are written by RoPE and the
+window partition straight behind the cached blocks (no concatenation copy),
+and `sage_block_sparse` stores its output in token order, ready for the output
+projection (no reverse window permute and head transpose). Bit-identical; with
+the 4K: Performance settings the DiT time drops by about 4% (1.625 → 1.665 fps
+for 180 frames).
+
 Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
 `--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
 without prefetch, `cudnn.benchmark`, fusing each DiT LayerNorm with the
 residual add before it and the modulation after it in Triton (about 0.5%
-faster, output changed by about 50 dB PSNR).
+faster, output changed by about 50 dB PSNR), moving the Tiny Decoder's
+temporal memory (0.5 GiB per 2048x768 sub-tile, each way every chunk) on a
+side CUDA stream (the copies then compete with the DiT's KV transfers and the
+DiT slowed down by more than the decoder gained), a Triton GELU + ConvRot +
+INT8 quantizer for the FFN's second Linear (2.8 instead of 3.9 ms per call, no
+change in fps: see the power note below) and tuning the float64 RoPE kernel.
+
+With the power limit set below the card's default (228 of 285 W on the test
+machine), the GPU runs at that limit for most of the 4K inference (86 of 107 s
+for 180 frames). Shorter kernels then often do not raise the fps, while less
+memory traffic does.
 
 The stream DiT keeps its residual tensor row-major (`patchify` returns a
 channels-first view; copying it once lets the fused element-wise kernels

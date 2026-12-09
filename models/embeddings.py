@@ -186,12 +186,17 @@ def _fused_rope(
     *,
     shape: tuple[int, int, int] | None = None,
     window: tuple[int, int, int] | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     batch, heads, tokens, dim = x.shape
     windowed = window is not None
     if windowed:
-        # Written straight into the contiguous window-partitioned layout.
-        output = torch.empty((batch, heads, tokens, dim), dtype=x.dtype, device=x.device)
+        # Written straight into the window-partitioned layout (``out``, a
+        # [B,H,tokens,D] view with unit stride in D, or a new tensor).
+        output = (
+            torch.empty((batch, heads, tokens, dim), dtype=x.dtype, device=x.device)
+            if out is None else out
+        )
         _, grid_h, grid_w = shape
         win_f, win_h, win_w = window
     else:
@@ -217,23 +222,31 @@ def apply_rope_3d_windows(
     window: tuple[int, int, int],
     *,
     temporal_offset: int = 0,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """RoPE followed by 3D-window partitioning, as one pass when possible.
 
     Returns ``[B, H, num_blocks, block_tokens, D]``, identical to
     ``partition_heads(apply_rope_3d(x, ...), shape, window)[0]``. The token
     shape must be divisible by the window (no padding), as in streaming.
+    ``out`` (that shape and dtype, unit stride in D and contiguous over
+    blocks and tokens, e.g. the tail of a KV cache concatenation) receives
+    the result instead of a new tensor.
     """
     if any(size % win for size, win in zip(shape, window)):
         raise ValueError(f"token shape {shape} must be divisible by window {window}")
     batch, heads, tokens, dim = x.shape
     blocks = tokens // (window[0] * window[1] * window[2])
     cos_table, sin_table = _rope_tables(shape, dim, x.device, temporal_offset)
-    if _fused_rope_available(x, cos_table):
-        output = _fused_rope(x, cos_table, sin_table, shape=shape, window=window)
+    if _fused_rope_available(x, cos_table) and (out is None or out.dtype == x.dtype):
+        target = None if out is None else out.view(batch, heads, tokens, dim)
+        output = _fused_rope(x, cos_table, sin_table, shape=shape, window=window, out=target)
         return output.view(batch, heads, blocks, tokens // blocks, dim)
     from .attention_backends.sparse import partition_heads
 
-    return partition_heads(
+    result = partition_heads(
         apply_rope_3d(x, shape, temporal_offset=temporal_offset), shape, window
     )[0]
+    if out is None:
+        return result
+    return out.copy_(result)
