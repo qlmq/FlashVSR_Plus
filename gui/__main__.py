@@ -91,6 +91,13 @@ def main() -> int:
         except (AttributeError, OSError):
             pass
     app = QApplication(sys.argv)
+    from gui import single_instance
+
+    instance = None
+    if not single_instance.disabled():
+        instance = single_instance.SingleInstance(STATE_DIR)
+        if not instance.acquire():
+            return 0  # the running GUI comes to the front instead
     app.setStyle("Fusion")
     from PySide6.QtGui import QIcon
 
@@ -103,7 +110,13 @@ def main() -> int:
     if problem:
         window.log_event("error", f"Cannot read the translation: {problem}")
     window.show()
-    return app.exec()
+    if instance is not None:
+        instance.listen(window.bring_to_front)
+    try:
+        return app.exec()
+    finally:
+        if instance is not None:
+            instance.release()
 
 
 if __name__ == "__main__":

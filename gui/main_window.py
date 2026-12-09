@@ -312,6 +312,14 @@ class MainWindow(QMainWindow):
         self.counts_label.setContentsMargins(6, 0, 6, 0)
         bar.addWidget(self.counts_label)
 
+    def bring_to_front(self) -> None:
+        """Another start of the GUI asked for this window."""
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     # -- job list context menu ----------------------------------------------------
     @staticmethod
     def _job_output(job: Job) -> Path | None:

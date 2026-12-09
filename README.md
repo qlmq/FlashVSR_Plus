@@ -954,7 +954,7 @@ taskbar and the running window share one button. Run it again after moving the f
 venv. Uncaught GUI errors are written to `gui/state/gui-error.log`.
 
 - On Windows the toolbar sits in the title bar, with a Preferences button (gear) next to the minimize button (resizing, moving, Aero Snap, the Windows 11 snap layouts on the maximize button and the window shadow still come from Windows); set `FLASHVSR_GUI_NATIVE_FRAME=1` (e.g. in `.env`) for the normal title bar instead (Preferences is then the last toolbar button).
-- Preferences: the GUI language and the processing / encoding presets that newly added videos start with.
+- Preferences: the GUI language, the accent color (selection and progress bars; the system's by default) and the processing / encoding presets that newly added videos start with.
 - The window and taskbar icon is `gui/assets/icon.svg` (a lightning bolt on a tile); `python -m gui.assets.make_icon` renders it to `icon.png` / `icon.ico`.
 - Left: the job list (drag & drop files or folders). Right: settings, the selected job's log (every run of the job in full, each under a separator with its start time) and input info. Bottom: the overall log.
 - Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(mixed)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
@@ -968,6 +968,7 @@ venv. Uncaught GUI errors are written to `gui/state/gui-error.log`.
 - Built-in encoding presets, each codec at its defaults: `AV1 NVENC` (the default), `AV1 SVT`, `HEVC NVENC`, `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets (`presets.json`, `encode_presets.json`) and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
+- One GUI runs per state folder: starting it again brings the running window to the front instead (a GUI with another `FLASHVSR_GUI_STATE` runs alongside). `FLASHVSR_GUI_MULTI_INSTANCE=1` turns the check off.
 - Hovering over an option's label or field shows its CLI option, what it does and, in the same order for every option, how it changes the output quality, speed, VRAM and RAM against the default (measured values where there are any, on an RTX 4070 Ti Super 16 GB), then what it needs.
 - The GUI is written in English and can be translated: `gui/translations/<code>.json` maps each English text to its translation (`"_language"` holds the language's own name; `ja.json`, Japanese, is included). Pick the language in Preferences; it applies from the next start (Qt's own buttons such as Yes / Cancel follow it too).
 - `python -m gui.check_options` checks that the GUI option table matches the CLI parser and that every translation covers every GUI text (`python -m gui.translation_check --missing <code>` prints the missing entries as JSON).
