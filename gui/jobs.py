@@ -125,7 +125,8 @@ def _set_aside(path: Path, problems: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 # The CLI defaults match the original FlashVSR+. "Quality" presets add only
-# what never degrades the output: 4K tiling, KV prefetch (bit-identical), the
+# what never degrades the output (4K in one piece with --full-frame: VRAM is
+# tight without INT8 but 300 frames completed, 0.870 fps), the
 # fused / FP16 Tiny Decoder and FP16 LQ projection (closer to FP32 than the
 # original BF16) and 16-bit input for 10/12-bit sources. "Performance" presets add the
 # options that trade a little accuracy for speed: fast-norm, INT8 DiT layers,
@@ -162,7 +163,7 @@ _FULL_FRAME_FHD = {"height": 1080, "split": "full_frame"}
 _TILES_FHD = {"height": 1080, "split": "tile"}
 
 BUILTIN_PRESETS = {
-    "4K: Quality": {**_TILES_4K, **_LOSSLESS},
+    "4K: Quality": {**_FULL_FRAME_4K, **_LOSSLESS},
     "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED},
     "4K: Performance": {**_TILES_4K, **_LOSSLESS, **_PERFORMANCE},
     "FHD: Quality": {**_FHD, **_LOSSLESS},
