@@ -9,19 +9,22 @@ from datetime import datetime
 from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHeaderView, QLabel, QMainWindow,
+    QAbstractItemView, QApplication, QFileDialog, QHeaderView, QLabel, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QSizePolicy, QSplitter, QStyle, QStyledItemDelegate,
     QStyleOptionProgressBar, QTableView, QTabWidget, QTextBrowser, QToolBar, QToolButton, QWidget,
 )
 
 from gui import probe
+from gui.i18n import tr
 from gui.jobs import (
     CANCELED, COLUMNS, DONE, FAILED, LOAD_PROBLEMS, PROGRESS_COLUMN, RUNNING, STATE_DIR, STATUS_LABELS,
     Job, JobModel, PresetStore, format_clock, format_size,
 )
 from gui.options import PRESET_KINDS, sanitize
 from gui.runner import QueueRunner, environment_note
-from gui.settings_panel import PRESET_LABELS, SettingsPanel
+from gui.preferences import PreferencesDialog
+from gui.settings_panel import SettingsPanel
+from gui.title_bar import TitleBar, WindowsFrame, custom_frame_wanted
 
 LEVEL_COLORS = {"info": "#1565c0", "ok": "#2e7d32", "warn": "#ef6c00", "error": "#c62828"}
 
@@ -168,23 +171,21 @@ class MainWindow(QMainWindow):
 
         self.settings_panel = SettingsPanel(self.stores, self)
         self.settings_panel.jobs_edited.connect(self._jobs_edited)
-        self.settings_panel.presets_changed.connect(self._reload_preset_choices)
+        self.settings_panel.presets_changed.connect(self._presets_changed)
 
         self.job_log = QPlainTextEdit(self)
         self.job_log.setReadOnly(True)
-        self.job_log.setMaximumBlockCount(20000)
         self.job_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.job_log.setStyleSheet("font-family: Consolas, 'MS Gothic', monospace;")
         self.info = QTextBrowser(self)
 
         self.tabs = QTabWidget(self)
-        self.tabs.addTab(self.settings_panel, "設定")
-        self.tabs.addTab(self.job_log, "ログ")
-        self.tabs.addTab(self.info, "情報")
+        self.tabs.addTab(self.settings_panel, tr("Settings"))
+        self.tabs.addTab(self.job_log, tr("Log"))
+        self.tabs.addTab(self.info, tr("Info"))
 
         self.global_log = QPlainTextEdit(self)
         self.global_log.setReadOnly(True)
-        self.global_log.setMaximumBlockCount(5000)
 
         self.top_split = QSplitter(Qt.Orientation.Horizontal, self)
         self.top_split.addWidget(self.table)
@@ -199,6 +200,20 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.main_split)
 
         self._build_toolbar()
+        # On Windows the toolbar goes into the title bar (gui/title_bar.py),
+        # with the preferences button next to the minimize button.
+        self._frame: WindowsFrame | None = None
+        if custom_frame_wanted():
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+            self.title_bar = TitleBar(self, self.toolbar)
+            self.title_bar.prefs_button.setToolTip(tr("Preferences"))
+            self.title_bar.prefs_button.clicked.connect(self._preferences)
+            self.setMenuWidget(self.title_bar)
+            self._frame = WindowsFrame(self, self.title_bar)
+        else:
+            self.toolbar.addAction("⚙ " + tr("Preferences…"), self._preferences)
+            self.addToolBar(self.toolbar)
+        self._frame_installed = False
 
         # -- runner -----------------------------------------------------------
         self.runner.job_updated.connect(self._job_updated)
@@ -214,7 +229,7 @@ class MainWindow(QMainWindow):
 
         self._restore_window()
         self._running_changed(False)
-        self.log_event("info", f"起動しました（{environment_note()}）")
+        self.log_event("info", tr("Started ({note})").format(note=environment_note()))
         for job in self.model.jobs:
             if not job.info:
                 self._probe(job)
@@ -225,20 +240,21 @@ class MainWindow(QMainWindow):
     def _report_load_problems(self) -> None:
         """State files written by another version were set aside, not read."""
         for problem in LOAD_PROBLEMS:
-            self.log_event("error", "読み込めない設定ファイルを退避しました: " + problem.splitlines()[0])
+            self.log_event("error", tr("Set aside a settings file that cannot be read: ")
+                           + problem.splitlines()[0])
         QMessageBox.warning(
-            self, "設定ファイルを読み込めません",
-            "このバージョンでは使えない項目があるため、次の設定ファイルを読み込まず、"
-            "名前を変えて残しました（初期状態で起動しています）。\n"
-            f"場所: {STATE_DIR}\n\n" + "\n\n".join(LOAD_PROBLEMS),
+            self, tr("Cannot read the settings files"),
+            tr("These settings files have entries this version cannot use. They were not "
+               "read but renamed and kept; the GUI started with the initial settings.")
+            + "\n" + tr("Folder: {path}").format(path=STATE_DIR) + "\n\n"
+            + "\n\n".join(LOAD_PROBLEMS),
         )
 
     # -- toolbar ----------------------------------------------------------------
     def _build_toolbar(self) -> None:
-        bar = QToolBar("main", self)
+        bar = self.toolbar = QToolBar("main", self)
         bar.setMovable(False)
         bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.addToolBar(bar)
 
         def action(text, slot, shortcut=None):
             act = QAction(text, self)
@@ -248,74 +264,60 @@ class MainWindow(QMainWindow):
             bar.addAction(act)
             return act
 
-        action("＋ 追加…", self._add_dialog, "Ctrl+O")
+        action("＋ " + tr("Add…"), self._add_dialog, "Ctrl+O")
         bar.addSeparator()
-        self.start_action = action("▶ 開始", self.runner.start)
-        self.stop_action = action("■ 停止", self._stop)
+        self.start_action = action("▶ " + tr("Start"), self.runner.start)
+        self.stop_action = action("■ " + tr("Stop"), self._stop)
         bar.addSeparator()
         # Delete: the button removes the selected jobs, its menu removes by status.
-        remove_selected = QAction("✕ 削除", self)
+        remove_selected = QAction("✕ " + tr("Remove"), self)
         remove_selected.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
         remove_selected.triggered.connect(self._remove_selected)
         remove_button = QToolButton(self)
         remove_button.setDefaultAction(remove_selected)
         remove_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         menu = QMenu(remove_button)
-        menu.addAction("選択したジョブを削除", self._remove_selected)
+        menu.addAction(tr("Remove selected jobs"), self._remove_selected)
         menu.addSeparator()
-        menu.addAction("完了したジョブを削除", lambda: self._remove_by_status((DONE,), "完了した"))
-        menu.addAction("失敗・中止したジョブを削除",
-                       lambda: self._remove_by_status((FAILED, CANCELED), "失敗・中止した"))
-        menu.addAction("すべてのジョブを削除", lambda: self._remove_by_status(None, "すべての"))
+        menu.addAction(tr("Remove finished jobs"), lambda: self._remove_by_status(
+            (DONE,), tr("No finished jobs"), tr("Remove {count} finished job(s) from the list?"),
+            tr("Removed {count} finished job(s)")))
+        menu.addAction(tr("Remove failed and canceled jobs"), lambda: self._remove_by_status(
+            (FAILED, CANCELED), tr("No failed or canceled jobs"),
+            tr("Remove {count} failed or canceled job(s) from the list?"),
+            tr("Removed {count} failed or canceled job(s)")))
+        menu.addAction(tr("Remove all jobs"), lambda: self._remove_by_status(
+            None, tr("No jobs"), tr("Remove all {count} job(s) from the list?"),
+            tr("Removed {count} job(s)")))
         remove_button.setMenu(menu)
         bar.addWidget(remove_button)
-        action("待機に戻す", self._requeue)
-        bar.addSeparator()
-        bar.addWidget(QLabel(" 追加時のプリセット ", self))
-        self.new_presets: dict[str, QComboBox] = {}
-        for kind in PRESET_KINDS:
-            combo = QComboBox(self)
-            combo.setMinimumWidth(140)
-            combo.setToolTip(f"{PRESET_LABELS[kind]}プリセット")
-            combo.currentTextChanged.connect(
-                lambda name, k=kind: self._new_preset_changed(k, name))
-            bar.addWidget(combo)
-            self.new_presets[kind] = combo
-        self._reload_preset_choices()
+        action("↺ " + tr("Requeue"), self._requeue)
         spacer = QWidget(self)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         bar.addWidget(spacer)
         self.queue_label = QLabel(self)
         bar.addWidget(self.queue_label)
 
-    def _reload_preset_choices(self) -> None:
-        for kind, combo in self.new_presets.items():
-            store = self.stores[kind]
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItems(store.names())
-            combo.setCurrentText(store.default)
-            combo.blockSignals(False)
+    def _preferences(self) -> None:
+        PreferencesDialog(self.stores, STATE_DIR, self).exec()
+
+    def _presets_changed(self) -> None:
+        """A preset was saved or deleted in the settings panel."""
         self.settings_panel.reload_presets()
         self.settings_panel.refresh()
-
-    def _new_preset_changed(self, kind: str, name: str) -> None:
-        store = self.stores[kind]
-        if name and name != store.default:
-            store.default = name
-            store.save()
 
     # -- jobs -------------------------------------------------------------------
     def _add_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "動画を追加", "",
-            "動画 (" + " ".join(f"*{e}" for e in sorted(probe.VIDEO_EXTENSIONS)) + ");;すべて (*)")
+            self, tr("Add videos"), "",
+            tr("Videos") + " (" + " ".join(f"*{e}" for e in sorted(probe.VIDEO_EXTENSIONS))
+            + ");;" + tr("All files") + " (*)")
         if paths:
             self.add_files(paths)
 
     def add_files(self, paths: list[str]) -> None:
         files = probe.expand_inputs(paths)
-        names = {kind: combo.currentText() for kind, combo in self.new_presets.items()}
+        names = {kind: store.default for kind, store in self.stores.items()}
         values = sanitize({})
         for kind, name in names.items():
             self.stores[kind].apply(name, values)
@@ -326,8 +328,8 @@ class MainWindow(QMainWindow):
         for job in jobs:
             self._probe(job)
         if jobs:
-            self.log_event("info", f"{len(jobs)}件追加しました（プリセット: "
-                                   f"{names['process']} / {names['encode']}）")
+            self.log_event("info", tr("Added {count} job(s) (presets: {process} / {encode})").format(
+                count=len(jobs), process=names["process"], encode=names["encode"]))
             first = self.model.jobs.index(jobs[0])
             self.table.selectRow(first)
         self._schedule_save()
@@ -345,9 +347,11 @@ class MainWindow(QMainWindow):
             return
         job.info = info
         if info.get("error"):
-            self.log_event("warn", f"{job.name}: 入力を読めません（{info['error']}）")
+            self.log_event("warn", tr("{name}: cannot read the input ({error})").format(
+                name=job.name, error=tr(info["error"])))
         elif info.get("interlaced"):
-            self.log_event("warn", f"{job.name}: インターレース（{info['interlaced']}）として記録されています")
+            self.log_event("warn", tr("{name}: recorded as interlaced ({order})").format(
+                name=job.name, order=info["interlaced"]))
         self.model.job_changed(job)
         if job in self.selected_jobs():
             self._show_info()
@@ -378,19 +382,20 @@ class MainWindow(QMainWindow):
     def _remove_selected(self) -> None:
         self._remove(self.selected_jobs())
 
-    def _remove_by_status(self, statuses: tuple[str, ...] | None, label: str) -> None:
+    def _remove_by_status(self, statuses: tuple[str, ...] | None, none: str, question: str,
+                          done: str) -> None:
         """Remove every job in ``statuses`` (all but the running one for None), after asking."""
         jobs = [job for job in self.model.jobs
                 if job.status != RUNNING and (statuses is None or job.status in statuses)]
         if not jobs:
-            self.log_event("info", f"{label}ジョブはありません")
+            self.log_event("info", none)
             return
         if QMessageBox.question(
-                self, "ジョブの削除", f"{label}ジョブ {len(jobs)}件を一覧から削除しますか？"
-                "（出力ファイルは削除しません）") != QMessageBox.StandardButton.Yes:
+                self, tr("Remove jobs"), question.format(count=len(jobs)) + "\n"
+                + tr("(Output files are not deleted.)")) != QMessageBox.StandardButton.Yes:
             return
         self._remove(jobs)
-        self.log_event("info", f"{label}ジョブ {len(jobs)}件を削除しました")
+        self.log_event("info", done.format(count=len(jobs)))
 
     def _move_selected_to(self, row: int) -> None:
         jobs = self.selected_jobs()
@@ -410,7 +415,7 @@ class MainWindow(QMainWindow):
 
     def _stop(self) -> None:
         if self.runner.busy and QMessageBox.question(
-                self, "停止", "実行中のジョブを中止しますか？") != QMessageBox.StandardButton.Yes:
+                self, tr("Stop"), tr("Cancel the running job?")) != QMessageBox.StandardButton.Yes:
             return
         self.runner.stop()
 
@@ -433,43 +438,49 @@ class MainWindow(QMainWindow):
             self.info.setHtml("")
             return
         job = jobs[0]
-        rows = [("入力", job.input)]
+        rows = [(tr("Input"), job.input)]
         info = job.info
         if not info:
-            rows.append(("", "調べています…"))
+            rows.append(("", tr("Probing…")))
         elif info.get("error"):
-            rows.append(("エラー", info["error"]))
+            rows.append((tr("Error"), tr(info["error"])))
         else:
             sar = f" · SAR {info['sar']:.4g}" if abs(info.get("sar", 1) - 1) > 1e-3 else ""
-            rows.append(("映像", f"{info['width']}×{info['height']}{sar} · "
-                                 f"{info.get('fps') or '?'} fps · {info.get('codec')}"))
-            rows.append(("フレーム数", f"{info.get('frames') or '?'}"
-                         + (f"（{format_clock(info['duration'])}）" if info.get("duration") else "")))
-            rows.append(("画素形式", f"{info['pixel_format']} · {info['bit_depth']}-bit · "
-                                    f"{info.get('matrix') or '行列タグなし'} {info.get('range')}"))
+            rows.append((tr("Video"), f"{info['width']}×{info['height']}{sar} · "
+                                      f"{info.get('fps') or '?'} fps · {info.get('codec')}"))
+            rows.append((tr("Frames"), f"{info.get('frames') or '?'}"
+                         + (f" ({format_clock(info['duration'])})" if info.get("duration") else "")))
+            rows.append((tr("Pixel format"), f"{info['pixel_format']} · {info['bit_depth']}-bit · "
+                         f"{info.get('matrix') or tr('no matrix tag')} {info.get('range')}"))
             if info.get("interlaced"):
-                rows.append(("注意", f"インターレース（{info['interlaced']}）"))
+                rows.append((tr("Note"), tr("Interlaced ({order})").format(
+                    order=info["interlaced"])))
             size = probe.output_size(info, job.values)
-            rows.append(("出力サイズ", f"{size[0]}×{size[1]}" if size else "（高さか幅を指定してください）"))
-        rows.append(("出力先", "（保存しない: 計測用）" if job.values.get("benchmark")
+            rows.append((tr("Output size"), f"{size[0]}×{size[1]}" if size
+                         else tr("(set the height or the width)")))
+        rows.append((tr("Output"), tr("(nothing saved: benchmark)") if job.values.get("benchmark")
                      else str(probe.output_path(job.input, job.values))))
-        rows.append(("プリセット", job.preset or "-"))
-        rows.append(("エンコード", job.encode_preset or "-"))
-        rows.append(("状態", STATUS_LABELS.get(job.status, job.status)))
+        rows.append((tr("Processing preset"), job.preset or "-"))
+        rows.append((tr("Encoding preset"), job.encode_preset or "-"))
+        rows.append((tr("Status"), tr(STATUS_LABELS.get(job.status, job.status))))
         result = job.result
         if result:
             rows += [
-                ("所要時間", f"{format_clock(result.get('total_seconds'))}（推論 "
-                             f"{format_clock(result.get('inference_seconds'))}）"),
-                ("速度", f"{result.get('fps', 0):.3f} fps · {result.get('frames')} フレーム"),
+                (tr("Time"), tr("{total} (inference {inference})").format(
+                    total=format_clock(result.get("total_seconds")),
+                    inference=format_clock(result.get("inference_seconds")))),
+                (tr("Speed"), tr("{fps} fps · {frames} frames").format(
+                    fps=f"{result.get('fps', 0):.3f}", frames=result.get("frames"))),
                 ("VRAM / RAM", f"{result.get('vram_peak_gib')} GiB / {result.get('ram_peak_gib')} GiB"),
             ]
             if result.get("size_bytes"):
-                rows.append(("ファイルサイズ", format_size(result["size_bytes"])))
+                rows.append((tr("File size"), format_size(result["size_bytes"])))
         body = "".join(
             f"<tr><td style='color:gray;padding-right:14px'>{html.escape(k)}</td>"
             f"<td>{html.escape(str(v))}</td></tr>" for k, v in rows)
-        extra = f"<p style='color:gray'>（{len(jobs)}件選択中・1件目を表示）</p>" if len(jobs) > 1 else ""
+        extra = ("<p style='color:gray'>" + html.escape(tr(
+            "({count} selected; showing the first)").format(count=len(jobs))) + "</p>"
+            if len(jobs) > 1 else "")
         self.info.setHtml(f"<table cellspacing=4>{body}</table>{extra}")
 
     # -- runner callbacks -------------------------------------------------------
@@ -501,9 +512,9 @@ class MainWindow(QMainWindow):
         counts = {}
         for job in self.model.jobs:
             counts[job.status] = counts.get(job.status, 0) + 1
-        parts = [f"{STATUS_LABELS[s]} {counts[s]}" for s in STATUS_LABELS if counts.get(s)]
-        state = "処理中" if self.runner.active else "停止中"
-        self.queue_label.setText(f"{state}　" + " · ".join(parts) + " ")
+        parts = [f"{tr(STATUS_LABELS[s])} {counts[s]}" for s in STATUS_LABELS if counts.get(s)]
+        state = tr("Queue running") if self.runner.active else tr("Queue stopped")
+        self.queue_label.setText(f"{state}   " + " · ".join(parts) + " ")
 
     def _jobs_edited(self, jobs: list[Job]) -> None:
         for job in jobs:
@@ -544,9 +555,22 @@ class MainWindow(QMainWindow):
         if columns and settings.value("job_column_names") == "|".join(COLUMNS):
             header.restoreState(columns)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._frame is not None and not self._frame_installed:
+            self._frame_installed = True
+            self._frame.install()
+
+    def nativeEvent(self, event_type, message):
+        if self._frame is not None and self._frame_installed:
+            handled, result = self._frame.handle(message)
+            if handled:
+                return True, result
+        return super().nativeEvent(event_type, message)
+
     def closeEvent(self, event) -> None:
         if self.runner.busy:
-            if QMessageBox.question(self, "終了", "実行中のジョブを中止して終了しますか？") \
+            if QMessageBox.question(self, tr("Quit"), tr("Cancel the running job and quit?")) \
                     != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return

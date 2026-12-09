@@ -1,6 +1,7 @@
 """Start the GUI:  python -m gui   (from the repository root, in the venv).
 
-Also runs under pythonw.exe (no console, see run-gui.vbs): uncaught errors are
+Also runs under pythonw.exe (no console; make-shortcut.bat creates a shortcut
+that starts it that way): uncaught errors are
 then appended to gui/state/gui-error.log and shown in a message box.
 """
 
@@ -26,11 +27,27 @@ def _load_project_env() -> None:
             os.environ[key] = os.path.expandvars(value)
 
 
+def _activate_venv() -> None:
+    """What activating the venv does, for a start from a shortcut to its
+    pythonw.exe: VIRTUAL_ENV and its Scripts folder first in PATH (jobs and
+    the DLLs they load inherit them)."""
+    if sys.prefix == sys.base_prefix:
+        return
+    os.environ.setdefault("VIRTUAL_ENV", sys.prefix)
+    scripts = str(Path(sys.executable).resolve().parent)
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    if not any(os.path.normcase(p) == os.path.normcase(scripts) for p in paths):
+        os.environ["PATH"] = os.pathsep.join([scripts] + paths)
+
+
+_activate_venv()
 # Before gui.jobs reads FLASHVSR_GUI_STATE; jobs inherit the variables.
 _load_project_env()
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
+from gui import i18n  # noqa: E402
+from gui.i18n import tr  # noqa: E402
 from gui.jobs import STATE_DIR  # noqa: E402
 from gui.main_window import MainWindow  # noqa: E402
 
@@ -53,17 +70,35 @@ def _install_error_handler() -> None:
             pass
         sys.__stderr__ and sys.__stderr__.write(text)
         if QApplication.instance() is not None:
-            QMessageBox.critical(None, "FlashVSR+ GUI エラー",
-                                 f"予期しないエラーが発生しました。\n記録先: {ERROR_LOG}\n\n{value}")
+            QMessageBox.critical(None, tr("FlashVSR+ GUI error"),
+                                 tr("An unexpected error occurred.") + "\n"
+                                 + tr("Logged to: {path}").format(path=ERROR_LOG) + f"\n\n{value}")
 
     sys.excepthook = handle
 
 
+ICON = Path(__file__).resolve().parent / "assets" / "icon.ico"
+
+
 def main() -> int:
     _install_error_handler()
+    if sys.platform == "win32":
+        # Own taskbar entry and icon instead of python(w).exe's.
+        import ctypes
+
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FlashVSRPlus.GUI")
+        except (AttributeError, OSError):
+            pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    from PySide6.QtGui import QIcon
+
+    app.setWindowIcon(QIcon(str(ICON)))
+    problem = i18n.load(i18n.saved_language(STATE_DIR))
     window = MainWindow()
+    if problem:
+        window.log_event("error", f"Cannot read the translation: {problem}")
     window.show()
     return app.exec()
 

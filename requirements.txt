@@ -12,7 +12,7 @@ huggingface_hub>=0.28
 python-dotenv>=1.0
 # RAM peak / total in the run_stream summary; optional.
 psutil>=5.9
-# Batch GUI (python -m gui / run-gui.vbs).
+# Batch GUI (python -m gui, or the shortcut from make-shortcut.bat).
 PySide6-Essentials>=6.8
 # Triton kernels (--fast-norm, fused RoPE/modulation, triton_block_sparse).
 # Linux PyTorch wheels already ship triton; Windows needs this build.

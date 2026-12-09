@@ -970,7 +970,7 @@ def add_video_encoder_args(parser) -> None:
              f"(slowest)-13 for libsvtav1; not for ffv1 (default: {per_codec('preset')})",
     )
     group.add_argument(
-        "--video-quality", "--video-crf", dest="video_quality", type=float, default=None,
+        "--video-quality", type=float, default=None,
         help=f"CQ for NVENC (0-51, av1_nvenc 0-63), CRF for x264 / x265 (0-51) and "
              f"libsvtav1 (integer 0-63); lower is higher "
              f"quality; not for ffv1 "

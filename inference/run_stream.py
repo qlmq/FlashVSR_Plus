@@ -225,13 +225,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="decoder sub-tile width, multiple of 128, 0 disables (default: 2048)")
     parser.add_argument("--decoder-tile-overlap", type=int, default=128,
                         help="minimum decoder sub-tile overlap in pixels, multiple of 8 (default: 128)")
-    parser.add_argument("--tile-color-batch", type=int, default=4,
-                        help="frames per GPU batch for post-merge color correction (default: 4)")
+    parser.add_argument("--color-correction-batch", type=int, default=4,
+                        help="with --tile / --full-frame, frames per GPU batch of the --cf color "
+                             "correction on the merged frames (default: 4)")
     parser.add_argument(
-        "--tile-pin-memory",
+        "--pin-host-memory",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="park inactive tile caches in page-locked host memory (default: true)",
+        help="with --tile / --full-frame, keep the caches parked in host RAM in page-locked "
+             "memory for faster transfers (default: true)",
     )
     parser.add_argument(
         "--kv-resident-layers",
@@ -586,8 +588,8 @@ def main() -> None:
             auto=args.tile_auto,
             auto_max_pixels=args.tile_max_pixels,
             min_overlap=args.tile_overlap,
-            color_batch_frames=args.tile_color_batch,
-            pin_memory=args.tile_pin_memory,
+            color_batch_frames=args.color_correction_batch,
+            pin_memory=args.pin_host_memory,
             kv_prefetch=args.kv_prefetch,
             kv_resident_layers=args.kv_resident_layers,
             decoder_tile_height=args.decoder_tile_height,

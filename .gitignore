@@ -12,3 +12,5 @@ operators/Block-Sparse-Attention
 .claude/
 gui/state/
 .env
+# Shortcut created by make-shortcut.bat (machine-specific paths)
+/FlashVSR+.lnk

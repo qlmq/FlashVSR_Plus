@@ -11,17 +11,17 @@ from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
+from gui.i18n import tr
 from gui.options import (
     default_values, diff_from_defaults, preset_keys, sanitize, saved_value_problems,
 )
 
 # FLASHVSR_GUI_STATE overrides the folder (e.g. to test without touching the real queue).
 STATE_DIR = Path(os.environ.get("FLASHVSR_GUI_STATE") or Path(__file__).resolve().parent / "state")
-LOG_LIMIT = 20000  # lines kept per job
 
 WAITING, RUNNING, DONE, FAILED, CANCELED = "waiting", "running", "done", "failed", "canceled"
-STATUS_LABELS = {
-    WAITING: "待機", RUNNING: "実行中", DONE: "完了", FAILED: "失敗", CANCELED: "中止",
+STATUS_LABELS = {  # English; translated when shown
+    WAITING: "Waiting", RUNNING: "Running", DONE: "Done", FAILED: "Failed", CANCELED: "Canceled",
 }
 
 
@@ -75,9 +75,7 @@ class Job:
         return elapsed / self.produced * max(0, self.total - self.produced)
 
     def add_log(self, line: str) -> None:
-        self.log.append(line)
-        if len(self.log) > LOG_LIMIT:
-            del self.log[: len(self.log) - LOG_LIMIT]
+        self.log.append(line)  # kept in full, across runs
 
     def reset(self) -> None:
         self.status, self.produced, self.started, self.finished = WAITING, 0, None, None
@@ -114,8 +112,9 @@ LOAD_PROBLEMS: list[str] = []
 def _set_aside(path: Path, problems: list[str]) -> None:
     target = path.with_name(f"{path.stem}.incompatible-{time.strftime('%Y%m%d-%H%M%S')}{path.suffix}")
     path.replace(target)
-    shown = problems[:8] + ([f"ほか {len(problems) - 8} 件"] if len(problems) > 8 else [])
-    LOAD_PROBLEMS.append(f"{path.name} → {target.name}\n" + "\n".join(f"  ・{p}" for p in shown))
+    more = len(problems) - 8
+    shown = problems[:8] + ([tr("{count} more").format(count=more)] if more > 0 else [])
+    LOAD_PROBLEMS.append(f"{path.name} → {target.name}\n" + "\n".join(f"  - {p}" for p in shown))
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +208,10 @@ class PresetStore:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 saved = data.get("presets", {})
                 for name, values in saved.items():
-                    problems += [f"プリセット「{name}」: {problem}"
+                    problems += [tr("Preset \"{name}\": {problem}").format(name=name, problem=problem)
                                  for problem in saved_value_problems(values, self.keys)]
             except (ValueError, TypeError, AttributeError) as error:
-                problems = [f"ファイルを読めません（{error}）"]
+                problems = [tr("Cannot read the file ({error})").format(error=error)]
             if problems:
                 _set_aside(self.path, problems)
             else:
@@ -268,7 +267,7 @@ class PresetStore:
 # Job list model
 # ---------------------------------------------------------------------------
 
-COLUMNS = ("ファイル", "状態", "進捗", "時間")
+COLUMNS = ("File", "Status", "Progress", "Time")  # English; translated when shown
 PROGRESS_COLUMN = 2
 
 
@@ -284,10 +283,11 @@ class JobModel(QAbstractTableModel):
                 items = data.get("jobs", [])
                 for number, item in enumerate(items, 1):
                     name = Path(item["input"]).name
-                    problems += [f"ジョブ {number}（{name}）: {problem}"
+                    problems += [tr("Job {number} ({name}): {problem}").format(
+                        number=number, name=name, problem=problem)
                                  for problem in saved_value_problems(item.get("values", {}))]
             except (ValueError, KeyError, TypeError, AttributeError) as error:
-                problems = [f"ファイルを読めません（{error!r}）"]
+                problems = [tr("Cannot read the file ({error})").format(error=repr(error))]
             if problems:
                 _set_aside(path, problems)
             else:
@@ -302,7 +302,7 @@ class JobModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return COLUMNS[section]
+            return tr(COLUMNS[section])
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -314,13 +314,14 @@ class JobModel(QAbstractTableModel):
             if column == 0:
                 return job.name
             if column == 1:
-                return STATUS_LABELS.get(job.status, job.status)
+                return tr(STATUS_LABELS.get(job.status, job.status))
             if column == 2:
                 return job.produced
             if column == 3:
                 if job.status == RUNNING:
                     eta = job.eta()
-                    return format_clock(job.elapsed()) + (f" / 残り {format_clock(eta)}" if eta else "")
+                    left = " / " + tr("{time} left").format(time=format_clock(eta)) if eta else ""
+                    return format_clock(job.elapsed()) + left
                 return format_clock(job.elapsed()) if job.finished else ""
         if role == Qt.ItemDataRole.ToolTipRole and column == 0:
             return job.input

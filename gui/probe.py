@@ -15,6 +15,8 @@ from pathlib import Path
 OUTPUT_SUFFIX = "-flashvsrp"
 TILE_ALIGN = 8        # inference.tiling.TILE_ALIGN
 
+NO_VIDEO_STREAM = "No video stream found"  # English; translated when shown
+
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".mov", ".avi", ".m2ts", ".mts", ".ts", ".webm", ".wmv",
     ".mpg", ".mpeg", ".vob", ".m4v", ".flv",
@@ -68,7 +70,7 @@ def probe(path: str) -> dict:
         return {"error": str(error)}
     line = next((l for l in done.stderr.splitlines() if " Video: " in l), None)
     if line is None:
-        return {"error": "映像ストリームが見つかりません"}
+        return {"error": NO_VIDEO_STREAM}
     # Mirrors inference.preprocessing.input.probe_video: the details may hold
     # one level of nested parentheses ("top coded first (swapped)").
     match = re.search(

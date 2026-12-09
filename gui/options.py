@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import shlex
 from dataclasses import dataclass, field
+from html import escape as _escape
 from typing import Any, Callable
+
+from gui.i18n import tr
 
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
 X26X_PRESETS = (
@@ -59,19 +62,26 @@ CODECS = {
              "pixel_format": "yuv420p10le", "extension": ".mkv", "threads": 0},
 }
 CODEC_LABELS = {
-    "hevc_nvenc": "hevc_nvenc（HEVC・GPU）", "libx265": "libx265（HEVC・CPU）",
-    "h264_nvenc": "h264_nvenc（H.264・GPU）", "libx264": "libx264（H.264・CPU）",
-    "av1_nvenc": "av1_nvenc（AV1・GPU、RTX 40 以降）",
-    "libsvtav1": "libsvtav1（AV1・CPU、libsvtav1 入りの ffmpeg が必要）",
-    "ffv1": "ffv1（ロスレス・.mkv）",
+    "hevc_nvenc": "hevc_nvenc (HEVC, GPU)", "libx265": "libx265 (HEVC, CPU)",
+    "h264_nvenc": "h264_nvenc (H.264, GPU)", "libx264": "libx264 (H.264, CPU)",
+    "av1_nvenc": "av1_nvenc (AV1, GPU, RTX 40 or newer)",
+    "libsvtav1": "libsvtav1 (AV1, CPU, needs an ffmpeg with libsvtav1)",
+    "ffv1": "ffv1 (lossless, .mkv)",
 }
-SPLIT_LABELS = {"none": "なし", "tile": "tile（タイル分割）", "full_frame": "full-frame（分割なし4K）"}
+SPLIT_LABELS = {"none": "None", "tile": "Tiles", "full_frame": "Full frame"}
+
+# Shared wording of the tooltips' impact lines (each is also a translation key).
+SAME = "Bit-identical"
+NO_CHANGE = "No change"
+NOT_MEASURED = "Not measured"
+NEGLIGIBLE = "Negligible"
+IMPACTS = (("quality", "Quality"), ("speed", "Speed"), ("vram", "VRAM"), ("ram", "RAM"))
 
 
 @dataclass(frozen=True)
 class Option:
     key: str                    # argparse dest (or a GUI-only key)
-    label: str
+    label: str                  # English; translated with gui.i18n.tr when shown
     group: str
     kind: str                   # bool | int | float | str | choice | dir | file
     default: Any = None         # the CLI default; None = argument not passed
@@ -79,9 +89,19 @@ class Option:
     choices: tuple | Callable[[dict], tuple] = ()
     choice_labels: dict = field(default_factory=dict)
     nullable: bool = False      # None is a valid value (left to the CLI)
-    placeholder: str = ""       # text shown for None
+    placeholder: str | Callable[[dict], str] = ""   # text shown for None
     negatable: bool = False     # BooleanOptionalAction: --x / --no-x
-    help: str = ""
+    # Tooltip: what it does, then the change in output quality, speed, VRAM and
+    # RAM against the default (measured values where there are any), then
+    # what it needs. Impact lines left empty are not shown.
+    description: str = ""
+    quality: str = ""
+    speed: str = ""
+    vram: str = ""
+    ram: str = ""
+    requires: str = ""
+    cli: str = ""               # command-line text shown when it is not just the flag
+    row: str = ""               # check boxes with the same row title share one line
     enabled: Callable[[dict], bool] | None = None
     resets: tuple = ()          # options put back to their default when this one changes
 
@@ -90,6 +110,34 @@ class Option:
 
     def is_enabled(self, values: dict) -> bool:
         return self.enabled is None or bool(self.enabled(values))
+
+    def cli_text(self) -> str:
+        if self.cli:
+            return self.cli
+        if self.negatable:
+            return f"{self.flag} / --no-{self.flag[2:]}"
+        return self.flag
+
+
+def escape(text: str) -> str:
+    return _escape(text, quote=False)
+
+
+def tooltip(option: Option) -> str:
+    """Rich-text tooltip: CLI option, description, impact lines, requirements."""
+    cli = option.cli_text()
+    parts = [f"<b>{escape(cli)}</b>" if cli else f"<i>{escape(tr('GUI only'))}</i>"]
+    if option.description:
+        parts.append(f"<p>{escape(tr(option.description))}</p>")
+    rows = "".join(
+        f"<tr><td style='padding-right:10px'><b>{escape(tr(caption))}</b></td>"
+        f"<td>{escape(tr(getattr(option, key)))}</td></tr>"
+        for key, caption in IMPACTS if getattr(option, key))
+    if rows:
+        parts.append(f"<table cellspacing=0 cellpadding=1>{rows}</table>")
+    if option.requires:
+        parts.append(f"<p><b>{escape(tr('Requires'))}</b>: {escape(tr(option.requires))}</p>")
+    return "<qt>" + "".join(parts) + "</qt>"
 
 
 def _split(values: dict) -> str:
@@ -115,215 +163,431 @@ def _codec_default(key: str) -> Callable[[dict], str]:
         value = spec[key]
         if value is None:
             if spec["family"] == "ffv1":
-                return "（ロスレスのため不要）"
+                return tr("(not used: lossless)")
             if spec["family"] == "nvenc":
-                return "（GPU エンコードのため不要）"
-            return "（このコーデックでは不要）"
+                return tr("(not used: GPU encoder)")
+            return tr("(not used by this codec)")
         if key == "threads" and value == 0:
-            return "既定（0 = 自動）"
-        return f"既定（{value:g}）" if isinstance(value, float) else f"既定（{value}）"
+            return tr("Default (0 = automatic)")
+        return tr("Default ({value})").format(
+            value=f"{value:g}" if isinstance(value, float) else value)
     return text
 
 
 def _output_name_placeholder(values: dict) -> str:
-    return f"（入力名-flashvsrp{_spec(values)['extension']}）"
+    return tr("(input name{suffix})").format(suffix=f"-flashvsrp{_spec(values)['extension']}")
 
 
-# (group title, collapsed by default)
+def _tiled(values: dict) -> bool:
+    return _split(values) != "none"
+
+
+# Group titles, in display order (every group starts expanded).
 GROUPS = (
-    ("出力", False),
-    ("処理方式", False),
-    ("色補正", False),
-    ("タイル", False),
-    ("時間方向", True),
-    ("エンコード", True),
-    ("詳細", True),
+    "Output",
+    "Model",
+    "Speed & precision",
+    "Color correction",
+    "Frame split",
+    "Memory",
+    "Attention range",
+    "Temporal",
+    "Encoding",
+    "Advanced",
 )
 
 OPTIONS: tuple[Option, ...] = (
     # -- output ---------------------------------------------------------------
-    Option("output_dir", "出力先フォルダ", "出力", "dir", None, "--output-dir", nullable=True,
-           placeholder="（入力と同じフォルダ）",
+    Option("output_dir", "Output folder", "Output", "dir", None, "--output-dir", nullable=True,
+           placeholder="(same folder as the input)",
+           description="Folder for the output file.",
            enabled=lambda v: not v.get("output")),
-    Option("output_name", "ファイル名", "出力", "str", None, "--output-name", nullable=True,
+    Option("output_name", "File name", "Output", "str", None, "--output-name", nullable=True,
            placeholder=_output_name_placeholder,
-           help="拡張子がなければコーデックの既定（.mp4、ffv1 は .mkv）を付けます",
+           description="Output file name. Without an extension the codec's default is added "
+                       "(.mp4; .mkv for ffv1).",
            enabled=lambda v: not v.get("output")),
-    Option("output", "出力パス（直接指定）", "出力", "file", None, "--output", nullable=True,
-           placeholder="（指定するとフォルダ・ファイル名より優先）"),
-    Option("height", "高さ", "出力", "int", None, "--height", nullable=True,
-           placeholder="自動（幅と縦横比から）",
-           help="片方だけ指定すると、もう片方は入力の縦横比から計算します"),
-    Option("width", "幅", "出力", "int", None, "--width", nullable=True,
-           placeholder="自動（高さと縦横比から）"),
-    Option("max_frames", "最大フレーム数", "出力", "int", None, "--max-frames", nullable=True,
-           placeholder="全部"),
-    Option("benchmark", "ベンチマーク（保存しない）", "出力", "choice", None, "--benchmark",
-           choices=("inference", "encode"), nullable=True, placeholder="しない（通常の出力）",
-           choice_labels={"inference": "inference（推論のみ、エンコードしない）",
-                          "encode": "encode（エンコードまで実行、ファイルは作らない）"},
-           help="計測用。何も保存しません。inference は量子化・転送までを実行して結果を捨て、"
-                "encode は選んだエンコーダーでのエンコードまで実行します（音声の合成はしません）"),
-    # -- processing -----------------------------------------------------------
-    Option("split", "分割", "処理方式", "choice", "none",
-           choices=("none", "tile", "full_frame"), choice_labels=SPLIT_LABELS,
-           help="16GB で 4K 出力するには tile か full-frame が必要です"),
-    Option("mode", "モード", "処理方式", "choice", "turbo", "--mode",
-           choices=("turbo", "base", "v1")),
-    Option("ckpt_dir", "チェックポイント", "処理方式", "dir", None, "--ckpt-dir", nullable=True,
-           placeholder="（モードの既定）"),
-    Option("input_depth", "入力深度", "処理方式", "choice", "8", "--input-depth",
+    Option("output", "Output path (overrides)", "Output", "file", None, "--output",
+           nullable=True, placeholder="(overrides the folder and file name)",
+           description="Full output path; overrides the output folder and file name."),
+    Option("height", "Height", "Output", "int", None, "--height", nullable=True,
+           placeholder="Automatic (from the width and aspect ratio)",
+           description="Output height. With only the height or the width given, the other "
+                       "follows the input's aspect ratio (rounded to a multiple of 8). Without "
+                       "a frame split, a size that is not a multiple of 128 is processed at the "
+                       "next larger multiple and shrunk at the end.",
+           quality="Larger outputs are upscaled further",
+           speed="Roughly proportional to the output pixels",
+           vram="Grows with the output size (4K needs a frame split on 16 GB)",
+           ram="Grows with the output size"),
+    Option("width", "Width", "Output", "int", None, "--width", nullable=True,
+           placeholder="Automatic (from the height and aspect ratio)",
+           description="Output width; see Height."),
+    Option("max_frames", "Max frames", "Output", "int", None, "--max-frames", nullable=True,
+           placeholder="All",
+           description="Process at most this many input frames."),
+    Option("benchmark", "Benchmark (save nothing)", "Output", "choice", None, "--benchmark",
+           choices=("inference", "encode"), nullable=True, placeholder="Off (normal output)",
+           choice_labels={"inference": "inference (no encoding)",
+                          "encode": "encode (encode, write no file)"},
+           description="For measuring speed; nothing is saved. inference runs everything up "
+                       "to the quantized frames on the host and discards them; encode also "
+                       "runs the chosen encoder (no audio is muxed)."),
+    # -- model ----------------------------------------------------------------
+    Option("mode", "Mode", "Model", "choice", "turbo", "--mode",
+           choices=("turbo", "base", "v1"),
+           description="Model variant: turbo (the default), base or v1."),
+    Option("ckpt_dir", "Checkpoint folder", "Model", "dir", None, "--ckpt-dir", nullable=True,
+           placeholder="(the mode's default)",
+           description="Checkpoint folder; overrides the selected mode's default."),
+    Option("seed", "Seed", "Model", "int", 1, "--seed",
+           description="Latent initialization seed.",
+           quality="Another seed gives slightly different details",
+           speed=NO_CHANGE, vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("input_depth", "Input bit depth", "Model", "choice", "8", "--input-depth",
            choices=("auto", "8", "16"),
-           choice_labels={"auto": "auto（10bit以上なら16）", "8": "8-bit", "16": "16-bit"}),
-    Option("fast_norm", "fast-norm（Triton RMSNorm）", "処理方式", "bool", False, "--fast-norm",
-           negatable=True,
-           help="約6%高速。INT8 併用時は LayerNorm も量子化に融合（DiT さらに約5%）。ビット単位では一致しません"),
-    Option("decoder_fusion", "デコーダー融合（cuDNN）", "処理方式", "bool", False, "--decoder-fusion",
-           negatable=True, help="デコーダーが約13%高速。ビット単位では一致しません"),
-    Option("decoder_tensorrt", "デコーダー TensorRT", "処理方式", "bool", False, "--decoder-tensorrt",
-           negatable=True,
-           help="デコーダーが約27%高速（tensorrt が必要）。タイルの大きさごとに初回だけエンジンを作成（約1分）"),
-    Option("decoder_int8", "デコーダー INT8（TensorRT）", "処理方式", "bool", False, "--decoder-int8",
-           negatable=True, enabled=lambda v: bool(v.get("decoder_tensorrt")),
-           help="デコーダーの低解像度部分を INT8 で実行（全体で約8〜9%高速、FP16 比 PSNR 約52dB）。"
-                "最初のジョブで値の範囲を計測（そのジョブは FP16）、次のジョブから INT8 エンジンを作成して使用"),
-    Option("decoder_dtype", "デコーダー精度", "処理方式", "choice", "bf16", "--decoder-dtype",
-           choices=("fp16", "bf16"),
-           help="bf16 がオリジナル。fp16 は同じ速度でより正確（TensorRT 使用時は常に fp16）"),
-    Option("lq_proj_dtype", "LQ 射影の精度", "処理方式", "choice", "bf16", "--lq-proj-dtype",
-           choices=("fp16", "bf16", "int8"),
-           choice_labels={"fp16": "fp16", "bf16": "bf16（オリジナル）", "int8": "int8（畳み込みのみ、高速）"},
-           help="入力側の畳み込み。bf16 がオリジナル。fp16 は同じ速度でより正確（入力画素も bf16 に丸めない）。"
-                "int8 は畳み込みを INT8 で実行（全体で約7%高速、fp16 比 PSNR 約48dB、Triton が必要）"),
-    Option("dit_quant", "DiT 量子化（実験的）", "処理方式", "choice", "none", "--dit-quant",
-           choices=("none", "fp8", "int8"),
-           choice_labels={"none": "なし（オリジナル）", "fp8": "FP8", "int8": "INT8（comfy-kitchen）"},
-           help="DiT の大きな Linear 層を量子化 GEMM で実行します。どちらも VRAM 約1.2GiB 減・画質は少し低下。"
-                "INT8 は約17%、FP8 は約7% 速くなります"),
-    Option("seed", "シード", "処理方式", "int", 1, "--seed"),
-    # -- color correction -----------------------------------------------------
-    Option("color_correction", "色補正（--cf）", "色補正", "bool", False, "--cf", negatable=True),
-    Option("color_correction_levels", "レベル", "色補正", "int", 5,
-           "--color-correction-levels", enabled=lambda v: v.get("color_correction")),
-    Option("color_correction_chunk_size", "チャンク", "色補正", "int", 16,
-           "--color-correction-chunk-size",
-           enabled=lambda v: v.get("color_correction") and _split(v) == "none"),
-    # -- tiles ----------------------------------------------------------------
-    Option("tile_auto", "タイルサイズ自動", "タイル", "bool", False, "--tile-auto",
-           negatable=True,
-           help="動画ごとに処理する画素数（重なり・パディング・デコーダの分割込み）が最小のサイズを選ぶ",
-           enabled=lambda v: _split(v) == "tile"),
-    Option("tile_max_pixels", "自動の最大画素数", "タイル", "int", 768 * 3840, "--tile-max-pixels",
-           help="タイル 1 枚の上限（既定 768x3840 = 2949120）",
-           enabled=lambda v: _split(v) == "tile" and v.get("tile_auto")),
-    Option("tile_height", "タイル高さ", "タイル", "int", 1152, "--tile-height",
-           enabled=lambda v: _split(v) == "tile" and not v.get("tile_auto")),
-    Option("tile_width", "タイル幅", "タイル", "int", 2048, "--tile-width",
-           enabled=lambda v: _split(v) == "tile" and not v.get("tile_auto")),
-    Option("tile_overlap", "タイル重なり", "タイル", "int", 32, "--tile-overlap",
-           enabled=lambda v: _split(v) == "tile"),
-    Option("decoder_tile_height", "デコーダ高さ", "タイル", "int", 1152, "--decoder-tile-height",
-           enabled=lambda v: _split(v) != "none"),
-    Option("decoder_tile_width", "デコーダ幅", "タイル", "int", 2048, "--decoder-tile-width",
-           enabled=lambda v: _split(v) != "none"),
-    Option("decoder_tile_overlap", "デコーダ重なり", "タイル", "int", 128,
-           "--decoder-tile-overlap", enabled=lambda v: _split(v) != "none"),
-    Option("tile_color_batch", "色補正バッチ", "タイル", "int", 4, "--tile-color-batch",
-           enabled=lambda v: _split(v) != "none"),
-    Option("tile_pin_memory", "pin memory", "タイル", "bool", True, "--tile-pin-memory",
-           negatable=True, enabled=lambda v: _split(v) != "none"),
-    Option("kv_resident_layers", "KV を GPU に残す層数", "タイル", "int", 0,
-           "--kv-resident-layers", help="0〜30。VRAM を使う代わりに RAM と転送を減らす",
-           enabled=lambda v: _split(v) != "none"),
-    Option("kv_prefetch", "KV prefetch", "タイル", "bool", False, "--kv-prefetch",
-           negatable=True, help="VRAM に余裕がある時に有効（768x3840 タイルで約3%速い）",
-           enabled=lambda v: _split(v) != "none"),
-    # -- temporal -------------------------------------------------------------
-    Option("temporal_compression", "temporal-compression", "時間方向", "choice", 4,
-           "--temporal-compression", choices=(4, 2, 1)),
-    Option("temporal_merge", "merge", "時間方向", "choice", "gaussian", "--temporal-merge",
-           choices=("gaussian", "first"),
-           enabled=lambda v: v.get("temporal_compression", 4) != 4),
-    Option("temporal_gaussian_sigma", "sigma", "時間方向", "float", 1.0,
-           "--temporal-gaussian-sigma",
-           enabled=lambda v: v.get("temporal_compression", 4) != 4
-           and v.get("temporal_merge", "gaussian") == "gaussian"),
-    # -- encoding -------------------------------------------------------------
-    Option("video_codec", "コーデック", "エンコード", "choice", "hevc_nvenc", "--video-codec",
-           choices=tuple(CODECS), choice_labels=CODEC_LABELS,
-           # Settings of one codec rarely suit another (CQ vs CRF, 10-bit H.264).
-           resets=("video_preset", "video_quality", "video_tune", "video_pix_fmt")),
-    Option("video_preset", "preset", "エンコード", "choice", None, "--video-preset",
-           nullable=True, placeholder=_codec_default("preset"),
-           choices=lambda v: _spec(v)["presets"],
-           enabled=lambda v: _family(v) != "ffv1"),
-    Option("video_quality", "品質（CQ/CRF）", "エンコード", "float", None, "--video-quality",
-           nullable=True, placeholder=_codec_default("quality"),
-           help="小さいほど高画質。NVENC は 0〜51（av1_nvenc は 0〜63）、libsvtav1 は整数 0〜63",
-           enabled=lambda v: _family(v) != "ffv1"),
-    Option("video_tune", "tune", "エンコード", "choice", None, "--video-tune",
-           nullable=True, placeholder=_codec_default("tune"),
-           choices=lambda v: _spec(v)["tunes"],
-           enabled=lambda v: _family(v) != "ffv1"),
-    Option("video_pix_fmt", "ピクセル形式", "エンコード", "choice", None, "--video-pix-fmt",
-           nullable=True, placeholder=_codec_default("pixel_format"),
-           choices=lambda v: _spec(v)["pixel_formats"],
-           help="h264_nvenc の 10bit は RTX 50 シリーズが必要"),
-    Option("video_threads", "スレッド", "エンコード", "int", None, "--video-threads",
-           nullable=True, placeholder=_codec_default("threads"),
-           help="0 = 自動（libx265 以外）。libsvtav1 は svtav1-params の lp で指定",
-           enabled=lambda v: _family(v) not in ("nvenc", "svtav1")),
-    Option("nvenc_options", "NVENC追加オプション", "エンコード", "str", "", "--nvenc-options",
-           placeholder="例: -bf 3 -rc-lookahead 48",
-           enabled=lambda v: _family(v) == "nvenc"),
-    Option("x265_params", "x265-params", "エンコード", "str", "", "--x265-params",
-           placeholder="例: aq-mode=3:psy-rd=2.0",
-           enabled=lambda v: _family(v) == "x265"),
-    Option("x264_params", "x264-params", "エンコード", "str", "", "--x264-params",
-           placeholder="例: aq-mode=2:psy-rd=1.0,0.15",
-           enabled=lambda v: _family(v) == "x264"),
-    Option("svtav1_params", "svtav1-params", "エンコード", "str", "", "--svtav1-params",
-           placeholder="例: film-grain=8:lp=4",
-           enabled=lambda v: _family(v) == "svtav1"),
-    # -- advanced -------------------------------------------------------------
-    Option("device", "デバイス", "詳細", "str", "cuda:0", "--device"),
-    Option("hardware_profile", "hardware-profile", "詳細", "choice", "auto",
-           "--hardware-profile", choices=("auto", "generic")),
-    Option("attn_kernel", "attn-kernel", "詳細", "choice", "auto", "--attn-kernel",
+           choice_labels={"auto": "auto (16 for 10-bit or higher)", "8": "8-bit (original)",
+                          "16": "16-bit"},
+           description="Precision of the decoded input. 8: 8-bit RGB (original). 16: 16-bit "
+                       "RGB resized in float. auto: 16 for sources above 8 bits, else 8.",
+           quality="16: keeps the gradations of 10/12-bit sources",
+           speed="16: input decoding about 7% slower (a small part of the total)",
+           vram=NEGLIGIBLE, ram="16: the buffered input frames take twice the memory"),
+    # -- speed & precision ----------------------------------------------------
+    Option("dit_quant", "DiT quantization", "Speed & precision", "choice", "none",
+           "--dit-quant", choices=("none", "fp8", "int8"),
+           choice_labels={"none": "none (original)", "fp8": "FP8", "int8": "INT8"},
+           description="Run the DiT's 240 large Linear layers as quantized matrix "
+                       "multiplications. int8 uses comfy-kitchen INT8 kernels (with rotation); "
+                       "fp8 uses e4m3.",
+           quality="int8: PSNR about 47 dB, fp8: about 46 dB (vs BF16)",
+           speed="int8: about 17% faster, fp8: about 7%",
+           vram="About 1.2 GiB less", ram=NO_CHANGE,
+           requires="int8: comfy-kitchen; fp8: RTX 40 or newer"),
+    Option("attn_kernel", "Attention kernel", "Speed & precision", "choice", "auto",
+           "--attn-kernel",
            choices=("auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn",
                     "sage_block_sparse"),
-           help="sage_block_sparse: INT8 化した注意で DiT 約 13% 高速（画質わずかに変化）。"
-                "sol_attn は実験用（comfy-kitchen が必要・速度向上なし・画質が変わる）"),
-    Option("decode_every", "decode-every", "詳細", "str", "auto", "--decode-every",
-           help="auto か 4 の倍数", enabled=lambda v: _split(v) == "none"),
-    Option("ffn_chunk_tokens", "ffn-chunk-tokens", "詳細", "int", None, "--ffn-chunk-tokens",
-           nullable=True, placeholder="自動（full-frame は 32768、他は 0 = 分割なし）",
-           help="0 = 分割なし（オリジナルと同じ）。INT8 では値を変えても出力は同じ"),
-    Option("sparse_topk_ratio", "sparse-topk-ratio", "詳細", "float", 2.5, "--sparse-topk-ratio",
-           help="元の層（5層）が参照するキーブロックの量。小さいほど速いが画質が変わる"),
-    Option("kv_cache_blocks", "kv-cache-blocks", "詳細", "int", 3, "--kv-cache-blocks",
-           help="元の層（5層）の時間方向キャッシュ長。小さいほど速く RAM も減るが画質が変わる"),
-    Option("sliding_local_range", "sliding-local-range", "詳細", "int", 3, "--sliding-local-range",
-           help="置き換え層（25層）の空間参照範囲。小さいほど速いが画質が変わる"),
-    Option("cache_offload_mode", "KVキャッシュ退避", "詳細", "choice", "auto",
+           description="Stream attention backend. sage_block_sparse keeps the trained "
+                       "attention masks and runs Q·K in INT8 and P·V in FP16 (Triton). "
+                       "sol_attn is experimental: it ignores the trained masks.",
+           quality="sage_block_sparse: PSNR about 50 dB; sol_attn: 39.9 dB",
+           speed="sage_block_sparse: DiT about 12% faster at 4K; sol_attn: no gain",
+           vram=NEGLIGIBLE, ram=NO_CHANGE,
+           requires="sage_block_sparse: Triton; sol_attn: comfy-kitchen"),
+    Option("fast_norm", "Fast normalization", "Speed & precision", "bool", False,
+           "--fast-norm", negatable=True,
+           description="Run the DiT's RMSNorm as one Triton kernel. With INT8 DiT layers, the "
+                       "LayerNorm + modulation and the FFN's GELU are also fused into the INT8 "
+                       "quantizers.",
+           quality="PSNR about 46 dB vs the exact RMSNorm (the INT8 quantization itself "
+                   "becomes more accurate)",
+           speed="About 7% faster; with INT8 layers the DiT another 5%",
+           vram=NO_CHANGE, ram=NO_CHANGE, requires="Triton"),
+    Option("decoder_fusion", "cuDNN fusion", "Speed & precision", "bool", False,
+           "--decoder-fusion", negatable=True, row="Decoder",
+           description="Run the Tiny Decoder's conv + ReLU and conv + residual + ReLU as fused "
+                       "cuDNN calls.",
+           quality="Not bit-identical; slightly closer to FP32",
+           speed="Decoder about 13% faster", vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("decoder_tensorrt", "TensorRT", "Speed & precision", "bool", False,
+           "--decoder-tensorrt", negatable=True, row="Decoder",
+           description="Run the Tiny Decoder through a TensorRT FP16 engine. The engine for "
+                       "each decoder tile size is built once (about a minute) and cached in "
+                       "ckpts/tensorrt.",
+           quality="Decodes in FP16 (as Decoder precision fp16)",
+           speed="Decoder about 27% faster",
+           vram="Engine about 0.06 GiB", ram=NO_CHANGE, requires="the tensorrt package"),
+    Option("decoder_int8", "INT8 MemBlocks", "Speed & precision", "bool", False,
+           "--decoder-int8", negatable=True, row="Decoder",
+           enabled=lambda v: bool(v.get("decoder_tensorrt")),
+           description="Run the decoder's MemBlock convolutions (its three lower-resolution "
+                       "levels) as INT8. The first job measures the activation ranges and "
+                       "decodes in FP16; INT8 engines are built and used from the next job on.",
+           quality="PSNR 52.4 dB vs the FP16 decoder",
+           speed="8-9% faster overall", vram=NO_CHANGE, ram=NO_CHANGE,
+           requires="--decoder-tensorrt"),
+    Option("decoder_dtype", "Decoder precision", "Speed & precision", "choice", "bf16",
+           "--decoder-dtype", choices=("fp16", "bf16"),
+           choice_labels={"fp16": "fp16", "bf16": "bf16 (original)"},
+           description="Tiny Decoder precision. TensorRT always decodes in fp16.",
+           quality="fp16: much closer to an FP32 decode",
+           speed=NO_CHANGE, vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("lq_proj_dtype", "LQ projection precision", "Speed & precision", "choice", "bf16",
+           "--lq-proj-dtype", choices=("fp16", "bf16", "int8"),
+           choice_labels={"fp16": "fp16", "bf16": "bf16 (original)",
+                          "int8": "int8 (convolutions only)"},
+           description="Precision of the LQ projection (the input-side convolutions). fp16 "
+                       "also takes the input pixels without rounding them to bf16. int8 is fp16 "
+                       "with the two convolutions as INT8 matrix multiplications.",
+           quality="fp16: closer to FP32 (final output 58.3 vs 57.8 dB); int8: PSNR 48.5 dB "
+                   "vs fp16",
+           speed="fp16: no change; int8: 7-8% faster overall",
+           vram=NEGLIGIBLE, ram=NO_CHANGE, requires="int8: Triton"),
+    # -- color correction -----------------------------------------------------
+    Option("color_correction", "Color correction", "Color correction", "bool", False, "--cf",
+           negatable=True, cli="--cf / --no-color-correction",
+           description="Wavelet color correction: pulls the low frequencies (colors) of the "
+                       "output toward the input.",
+           quality="Colors follow the input", speed="About 2-3% of the processing time",
+           vram=NEGLIGIBLE, ram=NO_CHANGE),
+    Option("color_correction_levels", "Wavelet levels", "Color correction", "int", 5,
+           "--color-correction-levels", enabled=lambda v: v.get("color_correction"),
+           description="Number of wavelet levels; frequencies below the finest of them are "
+                       "taken from the input.",
+           quality="Changes which details are corrected", speed=NEGLIGIBLE, vram=NEGLIGIBLE,
+           ram=NO_CHANGE),
+    Option("color_correction_chunk_size", "Chunk size (no split)", "Color correction", "int",
+           16, "--color-correction-chunk-size",
+           enabled=lambda v: v.get("color_correction") and _split(v) == "none",
+           description="Frames per color-correction chunk without a frame split.",
+           quality=SAME, speed=NEGLIGIBLE, vram="Larger takes more", ram=NO_CHANGE),
+    Option("color_correction_batch", "Batch size (split)", "Color correction", "int", 4,
+           "--color-correction-batch",
+           enabled=lambda v: v.get("color_correction") and _tiled(v),
+           description="Frames per GPU batch of the color correction on the merged frames, "
+                       "with tiles or full frame.",
+           quality=SAME, speed=NEGLIGIBLE, vram="Larger takes more", ram=NO_CHANGE),
+    # -- frame split ----------------------------------------------------------
+    Option("split", "Split", "Frame split", "choice", "none",
+           choices=("none", "tile", "full_frame"), choice_labels=SPLIT_LABELS,
+           cli="--tile / --full-frame",
+           description="How each frame is processed. None: the whole frame with everything "
+                       "on the GPU (original; 4K does not fit in 16 GB). Tiles: overlapping "
+                       "tiles blended in memory. Full frame: the whole frame in one piece. "
+                       "Both splits keep every layer's KV cache in host RAM between chunks.",
+           quality="Full frame: one piece, more coherent; tiles: blended seams (none seen in "
+                   "tests)",
+           speed="Tiles about 8% faster than full frame at 4K",
+           vram="Both fit 4K in 16 GB",
+           ram="KV caches in RAM (4K Quality with tiles: 26.5 GiB)"),
+    Option("tile_auto", "Automatic tile size", "Frame split", "bool", False, "--tile-auto",
+           negatable=True, enabled=lambda v: _split(v) == "tile",
+           description="Choose the tile size per video so the fewest pixels are processed "
+                       "(overlaps, padding and decoder sub-tiles included): 768x3840 x 3 for "
+                       "16:9, 1024x2176 x 3 for 4:3.",
+           quality="Slightly different tile layout", speed="4:3: about 10% faster than "
+                                                           "fixed 768x3840 strips",
+           vram="Up to the max tile pixels", ram=NO_CHANGE),
+    Option("tile_max_pixels", "Auto: max tile pixels", "Frame split", "int", 768 * 3840,
+           "--tile-max-pixels", enabled=lambda v: _split(v) == "tile" and v.get("tile_auto"),
+           description="Largest tile area the automatic size may choose (default 768x3840 = "
+                       "2949120).",
+           quality=NO_CHANGE, speed="Larger tiles are usually faster",
+           vram="Larger tiles take more", ram=NO_CHANGE),
+    Option("tile_height", "Tile height", "Frame split", "int", 1152, "--tile-height",
+           enabled=lambda v: _split(v) == "tile" and not v.get("tile_auto"),
+           description="Tile height in output pixels, a multiple of 128. A tile that covers "
+                       "an axis is padded to cover it in one piece.",
+           quality="Slightly different tile layout",
+           speed="768x3840 was the fastest measured for 16:9",
+           vram="Grows with the tile area", ram=NO_CHANGE),
+    Option("tile_width", "Tile width", "Frame split", "int", 2048, "--tile-width",
+           enabled=lambda v: _split(v) == "tile" and not v.get("tile_auto"),
+           description="Tile width in output pixels, a multiple of 128; see Tile height."),
+    Option("tile_overlap", "Tile overlap", "Frame split", "int", 32, "--tile-overlap",
+           enabled=lambda v: _split(v) == "tile",
+           description="Minimum overlap between tiles in pixels, a multiple of 8. Tiles are "
+                       "multiples of 128, so the actual overlap is often larger.",
+           quality="More overlap blends seams over a wider band",
+           speed="More overlap processes more pixels (often no change)",
+           vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("decoder_tile_height", "Decoder tile height", "Frame split", "int", 1152,
+           "--decoder-tile-height", enabled=_tiled,
+           description="Decode regions taller than this in overlapping sub-tiles to bound the "
+                       "decoder's VRAM; a multiple of 128, 0 = no sub-tiles.",
+           quality="Slightly different sub-tile layout",
+           speed="Larger sub-tiles were not faster",
+           vram="Larger sub-tiles take more (2176x3840: +2.6-3.5 GiB)", ram=NO_CHANGE),
+    Option("decoder_tile_width", "Decoder tile width", "Frame split", "int", 2048,
+           "--decoder-tile-width", enabled=_tiled,
+           description="Decoder sub-tile width; see Decoder tile height. 3840 ran out of VRAM."),
+    Option("decoder_tile_overlap", "Decoder tile overlap", "Frame split", "int", 128,
+           "--decoder-tile-overlap", enabled=_tiled,
+           description="Minimum decoder sub-tile overlap in pixels, a multiple of 8.",
+           quality="More overlap blends seams over a wider band",
+           speed="More overlap decodes more pixels", vram=NO_CHANGE, ram=NO_CHANGE),
+    # -- memory ---------------------------------------------------------------
+    Option("pin_host_memory", "Pinned host memory", "Memory", "bool", True,
+           "--pin-host-memory", negatable=True, enabled=_tiled,
+           description="With a frame split, keep the caches parked in host RAM in page-locked "
+                       "memory for faster transfers.",
+           quality=SAME, speed="Off: slower transfers", vram=NO_CHANGE,
+           ram="Page-locked memory cannot be swapped out"),
+    Option("kv_prefetch", "KV prefetch", "Memory", "bool", False, "--kv-prefetch",
+           negatable=True, enabled=_tiled,
+           description="With a frame split, copy the next layer's KV cache to the GPU while "
+                       "the current layer computes.",
+           quality=SAME,
+           speed="About 3% faster with VRAM to spare (768x3840 tiles + INT8); slower when "
+                 "VRAM is tight",
+           vram="About 1 GiB more (full frame ran out of VRAM at 90 frames)", ram=NO_CHANGE),
+    Option("kv_resident_layers", "GPU-resident KV layers", "Memory", "int", 0,
+           "--kv-resident-layers", enabled=_tiled,
+           description="With a frame split, keep the KV caches of the first N DiT layers (of "
+                       "30) on the GPU instead of host RAM.",
+           quality=SAME, speed="Not faster (prefetch already hides the transfers)",
+           vram="More per layer (4 layers ran out of VRAM on long videos)",
+           ram="Less per layer"),
+    Option("ffn_chunk_tokens", "FFN token chunk", "Memory", "int", None, "--ffn-chunk-tokens",
+           nullable=True, placeholder="Automatic (32768 for full frame, else 0 = whole)",
+           description="Run the DiT's FFN in slabs of this many tokens to bound VRAM; 0 = "
+                       "whole (original).",
+           quality="BF16 slabs differ slightly (PSNR about 58 dB); identical with INT8 layers",
+           speed="Whole is a few % faster", vram="Slabs take less (needed for full frame)",
+           ram=NO_CHANGE),
+    Option("decode_every", "Decode every", "Memory", "str", "auto", "--decode-every",
+           enabled=lambda v: _split(v) == "none",
+           description="Without a frame split, read and decode in segments of this many "
+                       "frames (a multiple of 4); auto loads the whole input first.",
+           quality=NOT_MEASURED, speed=NOT_MEASURED, vram="Bounded per segment",
+           ram="auto holds the whole input (long videos can run out of RAM); 60 keeps it flat"),
+    Option("cache_offload_mode", "KV cache offload (no split)", "Memory", "choice", "auto",
            "--cache-offload-mode", choices=("auto", "never", "always"),
-           enabled=lambda v: _split(v) == "none"),
-    Option("offload_original_cache", "offload-original-cache", "詳細", "bool", False,
-           "--offload-original-cache", enabled=lambda v: _split(v) == "none"),
-    Option("tiny_decoder_mode", "TinyDecoder", "詳細", "choice", "auto", "--tiny-decoder-mode",
-           choices=("auto", "serial", "parallel")),
-    Option("tiny_decoder_channels_last", "channels-last", "詳細", "bool", True,
-           "--tiny-decoder-channels-last", negatable=True),
-    Option("serial_tiny_decoder", "serial TinyDecoder", "詳細", "bool", False,
-           "--serial-tiny-decoder"),
-    Option("extra_args", "追加引数", "詳細", "str", "", placeholder="自由入力（そのまま末尾に追加）"),
+           enabled=lambda v: _split(v) == "none",
+           description="Without a frame split: whether KV caches stay on the GPU (never) or "
+                       "move to host RAM (always); auto decides by size.",
+           quality=SAME, speed="always: slower (transfers)", vram="always: less",
+           ram="always: more"),
+    Option("offload_original_cache", "Offload original-layer cache", "Memory", "bool", False,
+           "--offload-original-cache", enabled=lambda v: _split(v) == "none",
+           description="Without a frame split, keep the KV caches of the original (sparse) "
+                       "attention layers in host RAM.",
+           quality=SAME, speed=NOT_MEASURED, vram="Less", ram="More"),
+    # -- attention range ------------------------------------------------------
+    Option("sparse_topk_ratio", "Sparse top-k ratio", "Attention range", "float", 2.5,
+           "--sparse-topk-ratio",
+           description="How many key blocks the 5 original (sparse) layers attend to, in "
+                       "spatial-grid units.",
+           quality="Smaller changes the output", speed="About 2% (within the noise)",
+           vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("kv_cache_blocks", "KV cache blocks", "Attention range", "int", 3,
+           "--kv-cache-blocks",
+           description="Temporal KV cache length of the 5 original layers, in 2-frame latent "
+                       "blocks.",
+           quality="Smaller changes the output (1: no visible difference on long videos)",
+           speed="1: a few % faster", vram=NO_CHANGE, ram="1: about 3 GiB less"),
+    Option("sliding_local_range", "Sliding local range", "Attention range", "int", 3,
+           "--sliding-local-range",
+           description="Spatial window of the 25 replacement (sliding) layers.",
+           quality="Smaller changes the output", speed="About 2% (within the noise)",
+           vram=NO_CHANGE, ram=NO_CHANGE),
+    # -- temporal -------------------------------------------------------------
+    Option("temporal_compression", "Temporal compression", "Temporal", "choice", 4,
+           "--temporal-compression", choices=(4, 2, 1),
+           description="Input frames per latent frame; 2 or 1 for large motion.",
+           quality="Lower handles large motion better",
+           speed="Lower is slower (more latent frames)", vram="Lower takes more",
+           ram="Lower takes more"),
+    Option("temporal_merge", "Merge", "Temporal", "choice", "gaussian", "--temporal-merge",
+           choices=("gaussian", "first"),
+           enabled=lambda v: v.get("temporal_compression", 4) != 4,
+           description="How the repeated frames of compression 2 or 1 are merged.",
+           quality="gaussian averages the repeats; first takes the first",
+           speed=NEGLIGIBLE, vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("temporal_gaussian_sigma", "Gaussian sigma", "Temporal", "float", 1.0,
+           "--temporal-gaussian-sigma",
+           enabled=lambda v: v.get("temporal_compression", 4) != 4
+           and v.get("temporal_merge", "gaussian") == "gaussian",
+           description="Gaussian sigma of the gaussian merge.",
+           quality="Larger averages over more frames", speed=NEGLIGIBLE, vram=NO_CHANGE,
+           ram=NO_CHANGE),
+    # -- encoding -------------------------------------------------------------
+    Option("video_codec", "Codec", "Encoding", "choice", "hevc_nvenc", "--video-codec",
+           choices=tuple(CODECS), choice_labels=CODEC_LABELS,
+           # Settings of one codec rarely suit another (CQ vs CRF, 10-bit H.264).
+           resets=("video_preset", "video_quality", "video_tune", "video_pix_fmt"),
+           description="Output encoder. Each starts from its own high-quality defaults for "
+                       "live-action video. libsvtav1 needs an ffmpeg built with it "
+                       "(IMAGEIO_FFMPEG_EXE in .env).",
+           quality="Lossless with ffv1; otherwise per codec",
+           speed="NVENC keeps up with inference; libsvtav1 preset 2 adds about 23 s at the "
+                 "end of a 4K job",
+           vram="NVENC: small", ram="libx265 at 4K can take several GB"),
+    Option("video_preset", "Preset", "Encoding", "choice", None, "--video-preset",
+           nullable=True, placeholder=_codec_default("preset"),
+           choices=lambda v: _spec(v)["presets"],
+           enabled=lambda v: _family(v) != "ffv1",
+           description="Encoder preset: p1-p7 for NVENC, ultrafast-placebo for x264 / x265, "
+                       "0 (slowest)-13 for libsvtav1.",
+           quality="Slower presets compress better", speed="Slower presets encode slower",
+           vram=NEGLIGIBLE, ram="CPU encoders: slower presets take more"),
+    Option("video_quality", "Quality (CQ/CRF)", "Encoding", "float", None, "--video-quality",
+           nullable=True, placeholder=_codec_default("quality"),
+           enabled=lambda v: _family(v) != "ffv1",
+           description="CQ for NVENC (0-51, av1_nvenc 0-63), CRF for x264 / x265 (0-51) and "
+                       "libsvtav1 (integer 0-63).",
+           quality="Lower is higher quality and larger files", speed="Little effect",
+           vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("video_tune", "Tune", "Encoding", "choice", None, "--video-tune",
+           nullable=True, placeholder=_codec_default("tune"),
+           choices=lambda v: _spec(v)["tunes"],
+           enabled=lambda v: _family(v) != "ffv1",
+           description="Encoder tune (uhq: HEVC / AV1 NVENC only).",
+           quality="Per tune", speed="uhq is slower than hq", vram=NEGLIGIBLE, ram=NEGLIGIBLE),
+    Option("video_pix_fmt", "Pixel format", "Encoding", "choice", None, "--video-pix-fmt",
+           nullable=True, placeholder=_codec_default("pixel_format"),
+           choices=lambda v: _spec(v)["pixel_formats"],
+           description="Output pixel format.",
+           quality="10-bit reduces banding; 4:2:2 / 4:4:4 keep more color detail",
+           speed=NEGLIGIBLE, vram=NEGLIGIBLE, ram=NEGLIGIBLE,
+           requires="10-bit h264_nvenc: RTX 50 series"),
+    Option("video_threads", "Threads", "Encoding", "int", None, "--video-threads",
+           nullable=True, placeholder=_codec_default("threads"),
+           enabled=lambda v: _family(v) not in ("nvenc", "svtav1"),
+           description="libx265 thread pool size, libx264 / ffv1 threads; 0 = automatic (not "
+                       "for libx265). libsvtav1 takes lp=N in its parameters instead.",
+           quality=NO_CHANGE, speed="More threads encode faster", vram=NO_CHANGE,
+           ram="More threads take more"),
+    Option("nvenc_options", "Extra NVENC options", "Encoding", "str", "", "--nvenc-options",
+           placeholder="e.g. -bf 3 -rc-lookahead 48",
+           enabled=lambda v: _family(v) == "nvenc",
+           description="Extra raw ffmpeg options for the NVENC encoders; they override the "
+                       "built-in ones."),
+    Option("x265_params", "x265 parameters", "Encoding", "str", "", "--x265-params",
+           placeholder="e.g. aq-mode=3:psy-rd=2.0",
+           enabled=lambda v: _family(v) == "x265",
+           description="Extra libx265 parameters key=value:key=value, overriding the built-in "
+                       "tuning."),
+    Option("x264_params", "x264 parameters", "Encoding", "str", "", "--x264-params",
+           placeholder="e.g. aq-mode=2:psy-rd=1.0,0.15",
+           enabled=lambda v: _family(v) == "x264",
+           description="Extra libx264 parameters key=value:key=value, overriding the built-in "
+                       "tuning."),
+    Option("svtav1_params", "SVT-AV1 parameters", "Encoding", "str", "", "--svtav1-params",
+           placeholder="e.g. film-grain=8:lp=4",
+           enabled=lambda v: _family(v) == "svtav1",
+           description="Extra libsvtav1 parameters key=value:key=value, overriding the "
+                       "built-in tune and tuning."),
+    # -- advanced -------------------------------------------------------------
+    Option("device", "Device", "Advanced", "str", "cuda:0", "--device",
+           description="CUDA device used for inference."),
+    Option("hardware_profile", "Hardware profile", "Advanced", "choice", "auto",
+           "--hardware-profile", choices=("auto", "generic"),
+           description="auto enables the optimized kernels; generic forces PyTorch SDPA.",
+           quality=NOT_MEASURED, speed="generic: slower", vram=NOT_MEASURED, ram=NO_CHANGE),
+    Option("tiny_decoder_mode", "Tiny Decoder mode", "Advanced", "choice", "auto",
+           "--tiny-decoder-mode", choices=("auto", "serial", "parallel"),
+           description="Tiny Decoder execution strategy; serial uses less workspace memory.",
+           quality=SAME, speed=NOT_MEASURED,
+           vram="serial: less; parallel ran out of VRAM at 4K", ram=NO_CHANGE),
+    Option("tiny_decoder_channels_last", "Channels-last decoder", "Advanced", "bool", True,
+           "--tiny-decoder-channels-last", negatable=True,
+           description="Store the Tiny Decoder's convolutions in channels-last layout.",
+           quality=NOT_MEASURED, speed=NOT_MEASURED, vram=NOT_MEASURED, ram=NO_CHANGE),
+    Option("serial_tiny_decoder", "Serial Tiny Decoder", "Advanced", "bool", False,
+           "--serial-tiny-decoder",
+           description="Shorthand for Tiny Decoder mode serial."),
+    Option("extra_args", "Extra arguments", "Advanced", "str", "",
+           placeholder="Free text (appended as is)",
+           description="Arguments appended to the end of the command line as they are."),
 )
 
 OPTION_BY_KEY = {option.key: option for option in OPTIONS}
 
 # Presets come in two independent kinds: "process" (everything but the
-# encoder) and "encode" (the 'エンコード' group).
-ENCODE_GROUP = "エンコード"
+# encoder) and "encode" (the 'Encoding' group).
+ENCODE_GROUP = "Encoding"
 PRESET_KINDS = ("process", "encode")
 
 
@@ -344,14 +608,14 @@ def saved_value_problems(values: dict, keys=None) -> list[str]:
     unknown options (``keys`` limits the allowed ones), wrong types and
     choices that are not offered. Nothing is converted from older formats."""
     if not isinstance(values, dict):
-        return ["設定が辞書形式ではありません"]
+        return [tr("The settings are not a dictionary")]
     allowed = OPTION_BY_KEY if keys is None else keys
     context = default_values()
     context.update({k: v for k, v in values.items() if k in OPTION_BY_KEY})
     problems = []
     for key, value in values.items():
         if key not in allowed:
-            problems.append(f"不明な項目 {key}")
+            problems.append(tr("Unknown option {key}").format(key=key))
             continue
         option = OPTION_BY_KEY[key]
         if value is None and (option.nullable or option.default is None):
@@ -368,7 +632,7 @@ def saved_value_problems(values: dict, keys=None) -> list[str]:
         else:
             ok = isinstance(value, str)
         if not ok:
-            problems.append(f"{key} の値 {value!r} は使えません")
+            problems.append(tr("{key}: value {value} is not allowed").format(key=key, value=repr(value)))
     return problems
 
 
@@ -425,12 +689,12 @@ def validate(values: dict) -> list[str]:
     """Problems that would make run_stream refuse the job."""
     problems = []
     if values.get("height") is None and values.get("width") is None:
-        problems.append("高さか幅のどちらかを指定してください")
+        problems.append(tr("Set the height or the width"))
     if values.get("extra_args"):
         try:
             split_extra(values["extra_args"])
         except ValueError as error:
-            problems.append(f"追加引数を解釈できません: {error}")
+            problems.append(tr("Cannot parse the extra arguments: {error}").format(error=error))
     return problems
 
 

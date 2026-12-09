@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
 
+from gui.i18n import tr
 from gui.jobs import CANCELED, DONE, FAILED, RUNNING, WAITING, Job, format_size
 from gui.options import to_args, validate
 
@@ -80,14 +81,15 @@ class QueueRunner(QObject):
         job = next((j for j in self._jobs() if j.status == WAITING), None)
         if job is None:
             self.active = False
-            self.event.emit("ok", "キューの処理がすべて終わりました")
+            self.event.emit("ok", tr("The queue is finished"))
             self.running_changed.emit(False)
             return
         problems = validate(job.values)
         if problems:
             job.status = FAILED
-            job.add_log("設定エラー: " + " / ".join(problems))
-            self.event.emit("error", f"{job.name}: 設定エラー（{' / '.join(problems)}）")
+            job.add_log(tr("Settings error: ") + " / ".join(problems))
+            self.event.emit("error", tr("{name}: settings error ({problems})").format(
+                name=job.name, problems=" / ".join(problems)))
             self.job_updated.emit(job)
             self._next()
             return
@@ -99,7 +101,11 @@ class QueueRunner(QObject):
         job.total = job.info.get("frames")
         if job.values.get("max_frames") and job.total:
             job.total = min(job.total, job.values["max_frames"])
-        job.log = []
+        # Earlier runs' lines stay above a separator.
+        if job.log:
+            job.add_log("")
+        job.add_log("===== " + tr("Run started {time}").format(
+            time=time.strftime("%Y-%m-%d %H:%M:%S")) + " =====")
         command = command_for(job)
         job.add_log("> " + subprocess.list2cmdline(command))
         self.current, self._buffer, self._canceling = job, b"", False
@@ -116,7 +122,7 @@ class QueueRunner(QObject):
         process.finished.connect(self._finished)
         process.errorOccurred.connect(self._error)
         self.process = process
-        self.event.emit("info", f"開始: {job.name}")
+        self.event.emit("info", tr("Started: {name}").format(name=job.name))
         self.job_updated.emit(job)
         process.start(command[0], command[1:])
 
@@ -153,7 +159,8 @@ class QueueRunner(QObject):
 
     def _error(self, error) -> None:
         if error == QProcess.ProcessError.FailedToStart and self.current is not None:
-            self._complete(FAILED, f"起動できません: {self.process.errorString()}")
+            self._complete(FAILED, tr("Cannot start: {error}").format(
+                error=self.process.errorString()))
 
     def _finished(self, exit_code: int, _status) -> None:
         if self.current is None:
@@ -163,12 +170,12 @@ class QueueRunner(QObject):
             self._line(self._buffer.decode("utf-8", errors="replace"))
             self._buffer = b""
         if self._canceling:
-            self._complete(CANCELED, "中止しました（途中までの出力ファイルが残っている場合があります）")
+            self._complete(CANCELED, tr("Canceled (a partial output file may remain)"))
         elif exit_code == 0 and self.current.result:
             self._complete(DONE, None)
         else:
             last = next((l for l in reversed(self.current.log) if l.strip()), "")
-            self._complete(FAILED, f"終了コード {exit_code}: {last}")
+            self._complete(FAILED, tr("Exit code {code}: {line}").format(code=exit_code, line=last))
 
     def _complete(self, status: str, message: str | None) -> None:
         job = self.current
@@ -178,8 +185,9 @@ class QueueRunner(QObject):
             size_text = f" · {format_size(r.get('size_bytes'))}" if r.get("size_bytes") else ""
             self.event.emit(
                 "ok",
-                f"完了: {job.name} · {r.get('fps', 0):.3f} fps · VRAM {r.get('vram_peak_gib')} GiB"
-                f"{size_text} → {r.get('output') or '（保存なし: 計測用）'}",
+                tr("Done: {name}").format(name=job.name)
+                + f" · {r.get('fps', 0):.3f} fps · VRAM {r.get('vram_peak_gib')} GiB{size_text} → "
+                + (r.get("output") or tr("(nothing saved: benchmark)")),
             )
         else:
             job.add_log(message or "")

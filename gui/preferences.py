@@ -1,0 +1,77 @@
+"""Preferences dialog: GUI language and the presets given to newly added jobs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox, QLabel, QMessageBox,
+    QVBoxLayout, QWidget,
+)
+
+from gui import i18n
+from gui.i18n import tr
+from gui.jobs import PresetStore
+
+RESTART_NOTE = "The language changes when the GUI is started again."
+
+
+class PreferencesDialog(QDialog):
+    def __init__(self, stores: dict[str, PresetStore], state_dir: Path, parent: QWidget):
+        super().__init__(parent)
+        self.stores = stores
+        self.state_dir = state_dir
+        self.setWindowTitle(tr("Preferences"))
+        layout = QVBoxLayout(self)
+
+        general = QGroupBox(tr("General"), self)
+        form = QFormLayout(general)
+        self.language = QComboBox(general)
+        for code, name in i18n.languages().items():
+            self.language.addItem(name, code)
+        saved = i18n.saved_language(state_dir)
+        self.language.setCurrentIndex(max(0, self.language.findData(saved)))
+        form.addRow(tr("Language"), self.language)
+        layout.addWidget(general)
+
+        new_jobs = QGroupBox(tr("Presets for new jobs"), self)
+        form = QFormLayout(new_jobs)
+        self.presets: dict[str, QComboBox] = {}
+        for kind, label in (("process", tr("Processing preset")),
+                            ("encode", tr("Encoding preset"))):
+            combo = QComboBox(new_jobs)
+            combo.setMinimumWidth(200)
+            combo.addItems(stores[kind].names())
+            combo.setCurrentText(stores[kind].default)
+            form.addRow(label, combo)
+            self.presets[kind] = combo
+        note = QLabel(tr("Videos added from now on start with these presets; jobs already in "
+                         "the list keep theirs."), new_jobs)
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        form.addRow(note)
+        layout.addWidget(new_jobs)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self) -> None:
+        for kind, combo in self.presets.items():
+            store, name = self.stores[kind], combo.currentText()
+            if name and name != store.default:
+                store.default = name
+                store.save()
+        code = self.language.currentData()
+        if code != i18n.saved_language(self.state_dir):
+            i18n.save_language(self.state_dir, code)
+            # In the language now shown, then in the chosen one.
+            message = tr(RESTART_NOTE)
+            chosen = RESTART_NOTE if code == i18n.DEFAULT_LANGUAGE else \
+                i18n.read_translation(code).get(RESTART_NOTE)
+            if chosen and chosen != message:
+                message += "\n" + chosen
+            QMessageBox.information(self, tr("Language"), message)
+        super().accept()

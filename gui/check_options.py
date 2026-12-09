@@ -1,4 +1,5 @@
-"""Check that gui/options.py matches the run_stream argument parser.
+"""Check that gui/options.py matches the run_stream argument parser and that
+the translations in gui/translations cover the GUI's strings.
 
 Run from the repository root:  python -m gui.check_options
 (imports run_stream, so torch is loaded; the GUI itself never does this).
@@ -84,6 +85,10 @@ def main() -> int:
             values = default_values()
             values.update(preset)
             parser.parse_args(to_args(values, "in.mp4"))
+    # Every translation covers every GUI string (see gui.translation_check).
+    from gui.translation_check import problems as translation_problems
+
+    problems += translation_problems()
     for line in problems:
         print("NG", line)
     print("OK" if not problems else f"{len(problems)} problem(s)")

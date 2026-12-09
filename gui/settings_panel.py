@@ -1,6 +1,6 @@
 """Settings form generated from gui.options, editing one or many jobs at once.
 
-With several jobs selected, a field shows the shared value or "(混在)" when
+With several jobs selected, a field shows the shared value or "(mixed)" when
 they differ; changing a field writes only that option to every selected,
 editable job. Labels marked ● differ from the job's preset (right-click to
 restore the preset value). Processing and encoding presets are chosen,
@@ -19,17 +19,28 @@ from PySide6.QtWidgets import (
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
+from gui.i18n import tr
 from gui.jobs import Job, PresetStore
 from gui.options import (
     ENCODE_GROUP, GROUPS, OPTION_BY_KEY, OPTIONS, PRESET_KINDS, Option, preset_kind, sanitize,
-    validate,
+    tooltip, validate,
 )
 from gui.runner import command_for
 
 MIXED = object()        # several jobs with different values
-MIXED_TEXT = "(混在)"
+MIXED_TEXT = "(mixed)"
 MARK_COLOR = "#e67e22"
-PRESET_LABELS = {"process": "処理", "encode": "エンコード"}
+PRESET_LABELS = {"process": "Processing", "encode": "Encoding"}
+
+
+def preset_label(kind: str) -> str:
+    return tr(PRESET_LABELS[kind])
+
+
+def by_kind(kind: str, process: str, encode: str) -> str:
+    """The translated text for a processing or an encoding preset (whole
+    sentences, so each translation can word them its own way)."""
+    return tr(process if kind == "process" else encode)
 
 
 def job_preset(job: Job, kind: str) -> str:
@@ -45,7 +56,7 @@ def set_job_preset(job: Job, kind: str, name: str) -> None:
 
 def _placeholder(option: Option, context: dict) -> str:
     text = option.placeholder
-    return text(context) if callable(text) else text
+    return text(context) if callable(text) else tr(text)
 
 
 class Field(QObject):
@@ -77,14 +88,13 @@ class Field(QObject):
                 layout = QHBoxLayout(box)
                 layout.setContentsMargins(0, 0, 0, 0)
                 layout.addWidget(self.edit, 1)
-                browse = QPushButton("参照…", box)
+                browse = QPushButton(tr("Browse…"), box)
                 browse.clicked.connect(self._browse)
                 layout.addWidget(browse)
                 self.widget = box
             else:
                 self.widget = self.edit
-        if option.help:
-            self.widget.setToolTip(option.help)
+        self.widget.setToolTip(tooltip(option))
 
     # -- display --------------------------------------------------------------
     def show_value(self, value, context: dict) -> None:
@@ -103,11 +113,11 @@ class Field(QObject):
             combo.blockSignals(True)
             combo.clear()
             if value is MIXED:
-                combo.addItem(MIXED_TEXT, "__mixed__")
+                combo.addItem(tr(MIXED_TEXT), "__mixed__")
             if option.nullable:
                 combo.addItem(_placeholder(option, context), None)
             for choice in option.choices_for(context):
-                combo.addItem(option.choice_labels.get(choice, str(choice)), choice)
+                combo.addItem(tr(option.choice_labels.get(choice, str(choice))), choice)
             if value is MIXED:
                 combo.setCurrentIndex(0)
             else:
@@ -117,7 +127,7 @@ class Field(QObject):
             combo.blockSignals(False)
         else:
             if value is MIXED:
-                text, placeholder = "", MIXED_TEXT
+                text, placeholder = "", tr(MIXED_TEXT)
             else:
                 text = "" if value is None else (f"{value:g}" if isinstance(value, float) else str(value))
                 placeholder = _placeholder(option, context)
@@ -141,7 +151,7 @@ class Field(QObject):
     def _text_finished(self) -> None:
         text = self.edit.text().strip()
         if text == self._shown_text:
-            return  # unchanged (keeps "(混在)" fields untouched)
+            return  # unchanged (keeps "(mixed)" fields untouched)
         option = self.option
         if text == "":
             if option.nullable:
@@ -163,27 +173,42 @@ class Field(QObject):
     def _browse(self) -> None:
         start = self.edit.text() or ""
         if self.option.kind == "dir":
-            path = QFileDialog.getExistingDirectory(self.widget, self.option.label, start)
+            path = QFileDialog.getExistingDirectory(self.widget, tr(self.option.label), start)
         else:
             path, _ = QFileDialog.getSaveFileName(
-                self.widget, self.option.label, start, "動画 (*.mp4 *.mkv *.mov);;すべて (*)")
+                self.widget, tr(self.option.label), start,
+                tr("Videos") + " (*.mp4 *.mkv *.mov);;" + tr("All files") + " (*)")
         if path:
             self.edit.setText(path.replace("/", "\\"))
             self._text_finished()
 
 
+class _CheckLabel(QLabel):
+    """Label beside a check box in a shared row: clicking it toggles the box."""
+
+    def __init__(self, text: str, check: QCheckBox, parent: QWidget):
+        super().__init__(text, parent)
+        self.check = check
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.check.isEnabled() \
+                and self.rect().contains(event.position().toPoint()):
+            self.check.click()
+        super().mouseReleaseEvent(event)
+
+
 class _Group(QWidget):
     """Collapsible titled section."""
 
-    def __init__(self, title: str, collapsed: bool, parent: QWidget):
+    def __init__(self, title: str, parent: QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
         self.button = QToolButton(self)
-        self.button.setText(title)
+        self.button.setText(title.replace("&", "&&"))  # not a mnemonic
         self.button.setCheckable(True)
-        self.button.setChecked(not collapsed)
+        self.button.setChecked(True)
         self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.button.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
         self.button.toggled.connect(self._toggle)
@@ -194,7 +219,7 @@ class _Group(QWidget):
         self.grid.setColumnStretch(1, 1)
         self.grid.setHorizontalSpacing(12)
         layout.addWidget(self.body)
-        self._toggle(not collapsed)
+        self._toggle(True)
 
     def _toggle(self, expanded: bool) -> None:
         self.button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
@@ -221,8 +246,8 @@ class SettingsPanel(QWidget):
         self.notice.setWordWrap(True)
         self.notice.setStyleSheet("color: #c62828;")
         layout.addWidget(self.notice)
-        legend = QLabel(f"<span style='color:{MARK_COLOR}'>●</span> = プリセットと異なる値"
-                        "（ラベルを右クリックで戻す）", self)
+        legend = QLabel(f"<span style='color:{MARK_COLOR}'>●</span> = "
+                        + tr("differs from the preset (right-click the label to restore)"), self)
         legend.setStyleSheet("color: gray;")
         layout.addWidget(legend)
 
@@ -236,17 +261,19 @@ class SettingsPanel(QWidget):
             page_layout = QVBoxLayout(page)
             page_layout.setContentsMargins(6, 6, 6, 6)
             row = QHBoxLayout()
-            row.addWidget(QLabel(f"{PRESET_LABELS[kind]}プリセット", page))
+            row.addWidget(QLabel(by_kind(kind, "Processing preset", "Encoding preset"), page))
             combo = QComboBox(page)
             combo.setMinimumWidth(160)
-            combo.setToolTip(
-                f"選ぶと選択中のジョブの{PRESET_LABELS[kind]}設定をこのプリセットで上書きします")
+            combo.setToolTip(by_kind(
+                kind, "Choosing a preset overwrites the selected jobs' processing settings",
+                "Choosing a preset overwrites the selected jobs' encoding settings"))
             # activated: user choices only (also re-choosing the current one),
             # not the programmatic updates in refresh().
             combo.activated.connect(lambda _index, k=kind: self._apply_preset(k))
             row.addWidget(combo)
             self.preset_combos[kind] = combo
-            for text, slot in (("保存…", self._save_preset), ("削除", self._delete_preset)):
+            for text, slot in ((tr("Save…"), self._save_preset),
+                               (tr("Delete"), self._delete_preset)):
                 button = QPushButton(text, page)
                 button.clicked.connect(lambda _=False, k=kind, f=slot: f(k))
                 row.addWidget(button)
@@ -258,41 +285,64 @@ class SettingsPanel(QWidget):
             content = QWidget(scroll)
             content_layout = QVBoxLayout(content)
             content_layout.setSpacing(4)
-            for title, collapsed in GROUPS:
+            for title in GROUPS:
                 if (title == ENCODE_GROUP) != (kind == "encode"):
                     continue
-                # The encoding tab holds a single group: show it expanded.
-                groups[title] = _Group(title, collapsed and kind != "encode", content)
+                groups[title] = _Group(tr(title), content)
                 content_layout.addWidget(groups[title])
             content_layout.addStretch(1)
             scroll.setWidget(content)
             page_layout.addWidget(scroll, 1)
-            self.kind_tabs.addTab(page, PRESET_LABELS[kind])
+            self.kind_tabs.addTab(page, preset_label(kind))
 
+        first_column: list[QLabel] = []
+        # Shared rows: row title -> (its title label, the row's layout, its options).
+        self.rows: dict[str, tuple[QLabel, QHBoxLayout, list[str]]] = {}
         for option in OPTIONS:
             group = groups[option.group]
-            row = group.grid.rowCount()
-            label = QLabel(option.label, group.body)
-            label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            label.customContextMenuRequested.connect(
-                lambda pos, key=option.key, lab=label: self._label_menu(key, lab, pos))
-            if option.help:
-                label.setToolTip(option.help)
             field = Field(option, group.body)
             field.edited.connect(lambda value, key=option.key: self._edited(key, value))
             field.widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            group.grid.addWidget(label, row, 0)
-            group.grid.addWidget(field.widget, row, 1, Qt.AlignmentFlag.AlignLeft
-                                 if option.kind in ("bool", "choice") else Qt.AlignmentFlag(0))
+            if option.row:
+                # Several check boxes on one line, each with its label after it.
+                label = _CheckLabel(tr(option.label), field.check, group.body)
+                if option.row not in self.rows:
+                    title = QLabel(tr(option.row), group.body)
+                    holder = QWidget(group.body)
+                    line = QHBoxLayout(holder)
+                    line.setContentsMargins(0, 0, 0, 0)
+                    line.setSpacing(4)
+                    row = group.grid.rowCount()
+                    group.grid.addWidget(title, row, 0)
+                    group.grid.addWidget(holder, row, 1, Qt.AlignmentFlag.AlignLeft)
+                    self.rows[option.row] = (title, line, [])
+                    first_column.append(title)
+                title, line, keys = self.rows[option.row]
+                if keys:
+                    line.addSpacing(16)
+                line.addWidget(field.widget)
+                line.addWidget(label)
+                keys.append(option.key)
+            else:
+                label = QLabel(tr(option.label), group.body)
+                row = group.grid.rowCount()
+                group.grid.addWidget(label, row, 0)
+                group.grid.addWidget(field.widget, row, 1, Qt.AlignmentFlag.AlignLeft
+                                     if option.kind in ("bool", "choice") else Qt.AlignmentFlag(0))
+                first_column.append(label)
+            label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            label.customContextMenuRequested.connect(
+                lambda pos, key=option.key, lab=label: self._label_menu(key, lab, pos))
+            label.setToolTip(tooltip(option))
             self.fields[option.key] = field
             self.labels[option.key] = label
 
         # One label column width for every group so the fields line up.
-        label_width = max(label.sizeHint().width() for label in self.labels.values()) + 16
+        label_width = max(label.sizeHint().width() for label in first_column) + 16
         for group in groups.values():
             group.grid.setColumnMinimumWidth(0, label_width)
 
-        layout.addWidget(QLabel("コマンド", self))
+        layout.addWidget(QLabel(tr("Command"), self))
         self.command = QPlainTextEdit(self)
         self.command.setReadOnly(True)
         self.command.setMaximumHeight(64)
@@ -320,11 +370,12 @@ class SettingsPanel(QWidget):
         jobs = self.jobs
         editable = [job for job in jobs if job.editable]
         if not jobs:
-            self.selection_label.setText("ジョブを選択してください")
+            self.selection_label.setText(tr("Select jobs"))
         else:
-            text = f"選択中: {len(jobs)}件"
+            text = tr("{count} selected").format(count=len(jobs))
             if len(editable) < len(jobs):
-                text += f"（うち {len(jobs) - len(editable)}件は実行中・完了のため変更されません）"
+                text += " " + tr("({count} running or finished: not changed)").format(
+                    count=len(jobs) - len(editable))
             self.selection_label.setText(text)
         context = jobs[0].values if jobs else sanitize({})
         contexts = [job.values for job in jobs] or [context]
@@ -344,13 +395,15 @@ class SettingsPanel(QWidget):
             differs = any(self._preset_value(job, option.key) is not _NONE
                           and self._preset_value(job, option.key) != job.values.get(option.key)
                           for job in jobs)
-            label.setText(f"<span style='color:{MARK_COLOR}'>●</span> {option.label}"
-                          if differs else option.label)
+            label.setText(f"<span style='color:{MARK_COLOR}'>●</span> {tr(option.label)}"
+                          if differs else tr(option.label))
             if differs:
                 marked.add(preset_kind(option.key))
+        for title, _line, keys in self.rows.values():
+            title.setEnabled(any(self.labels[key].isEnabled() for key in keys))
         for index, kind in enumerate(PRESET_KINDS):
             self.kind_tabs.setTabText(
-                index, PRESET_LABELS[kind] + (" ●" if kind in marked else ""))
+                index, preset_label(kind) + (" ●" if kind in marked else ""))
         # Preset combos: the selection's common presets.
         for kind, combo in self.preset_combos.items():
             names = {job_preset(job, kind) for job in jobs}
@@ -361,7 +414,8 @@ class SettingsPanel(QWidget):
         self.notice.setVisible(bool(problems))
         if jobs:
             line = subprocess.list2cmdline(command_for(jobs[0]))
-            suffix = f"\n（{len(jobs)}件中1件目）" if len(jobs) > 1 else ""
+            suffix = ("\n" + tr("(job 1 of {count})").format(count=len(jobs))
+                      if len(jobs) > 1 else "")
             self.command.setPlainText(line + suffix)
         else:
             self.command.setPlainText("")
@@ -392,7 +446,7 @@ class SettingsPanel(QWidget):
     def _label_menu(self, key: str, label: QLabel, pos) -> None:
         kind = preset_kind(key)
         menu = QMenu(self)
-        action = menu.addAction("プリセットの値に戻す")
+        action = menu.addAction(tr("Restore the preset value"))
         action.setEnabled(any(job.editable and job_preset(job, kind) for job in self.jobs))
         if menu.exec(label.mapToGlobal(pos)) is action:
             changed = []
@@ -418,9 +472,12 @@ class SettingsPanel(QWidget):
         edited = [job for job in editable if job_preset(job, kind) in store.names()
                   and not store.matches(job_preset(job, kind), job.values)]
         if edited and QMessageBox.question(
-                self, f"{PRESET_LABELS[kind]}プリセットの適用",
-                f"{len(edited)}件のジョブでプリセットから変更した{PRESET_LABELS[kind]}設定が"
-                f"あります。「{name}」で上書きしますか？") != QMessageBox.StandardButton.Yes:
+                self, by_kind(kind, "Apply processing preset", "Apply encoding preset"),
+                by_kind(kind, "{count} job(s) have processing settings changed from their "
+                              "preset. Overwrite them with \"{name}\"?",
+                        "{count} job(s) have encoding settings changed from their preset. "
+                        "Overwrite them with \"{name}\"?").format(
+                    count=len(edited), name=name)) != QMessageBox.StandardButton.Yes:
             self.refresh()  # put the combo back to the jobs' preset
             return
         changed = []
@@ -438,17 +495,19 @@ class SettingsPanel(QWidget):
         if not self.jobs:
             return
         store, combo = self.stores[kind], self.preset_combos[kind]
-        title = f"{PRESET_LABELS[kind]}プリセットの保存"
+        title = by_kind(kind, "Save processing preset", "Save encoding preset")
         source = self.jobs[0]
         if len(self.jobs) > 1:
-            QMessageBox.information(self, title,
-                                    f"複数選択中のため、1件目（{source.name}）の設定を保存します。")
-        name, ok = QInputDialog.getText(self, title, "名前:", text=combo.currentText())
+            QMessageBox.information(
+                self, title, tr("Several jobs are selected: the settings of the first one "
+                                "({name}) are saved.").format(name=source.name))
+        name, ok = QInputDialog.getText(self, title, tr("Name:"), text=combo.currentText())
         name = name.strip()
         if not ok or not name:
             return
         if name in store.names() and QMessageBox.question(
-                self, title, f"「{name}」を上書きしますか？") != QMessageBox.StandardButton.Yes:
+                self, title, tr("Overwrite \"{name}\"?").format(name=name)
+        ) != QMessageBox.StandardButton.Yes:
             return
         store.put(name, source.values)
         for job in self.jobs:
@@ -463,12 +522,12 @@ class SettingsPanel(QWidget):
     def _delete_preset(self, kind: str) -> None:
         store = self.stores[kind]
         name = self.preset_combos[kind].currentText()
-        title = f"{PRESET_LABELS[kind]}プリセットの削除"
+        title = by_kind(kind, "Delete processing preset", "Delete encoding preset")
         if name in store.builtin:
-            QMessageBox.information(self, title, "組み込みのプリセットは削除できません。")
+            QMessageBox.information(self, title, tr("Built-in presets cannot be deleted."))
             return
-        if QMessageBox.question(self, title,
-                                f"「{name}」を削除しますか？") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, title, tr("Delete \"{name}\"?").format(name=name)
+                                ) != QMessageBox.StandardButton.Yes:
             return
         store.remove(name)
         self.reload_presets()

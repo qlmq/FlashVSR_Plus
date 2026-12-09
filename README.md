@@ -518,7 +518,7 @@ problems are reported immediately. The input's audio stream is copied as
 before.
 
 `--video-codec libx265` switches to CPU encoding (`--video-preset slow
---video-crf 16` plus
+--video-quality 16` plus
 `aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:rc-lookahead=60:bframes=8`).
 x265 at 4K can use several GB of RAM; lower it with e.g.
 `--x265-params "rc-lookahead=20:bframes=4:frame-threads=3"`.
@@ -526,7 +526,7 @@ x265 at 4K can use several GB of RAM; lower it with e.g.
 H.264 is available for players without HEVC support, 8-bit 4:2:0 by default:
 `--video-codec h264_nvenc` (`-preset p7 -tune hq -cq 16` and the NVENC options
 above, High profile) or `--video-codec libx264` (`--video-preset slow
---video-tune film --video-crf 16` plus `aq-mode=3:rc-lookahead=60:bframes=8`;
+--video-tune film --video-quality 16` plus `aq-mode=3:rc-lookahead=60:bframes=8`;
 extra parameters with `--x264-params`). libx264 also writes 10-bit
 (`--video-pix-fmt yuv420p10le`, High 10), which many hardware decoders cannot
 play; 10-bit `h264_nvenc` needs an RTX 50 series GPU.
@@ -566,7 +566,7 @@ expect several GB per minute. `--video-preset`, `--video-quality` and
 ```bash
 python -m inference.run_stream ... --video-quality 18 --nvenc-options "-bf 3"
 python -m inference.run_stream ... --video-codec libx265 --x265-params "psy-rd=1.5"
-python -m inference.run_stream ... --video-codec libx264 --video-crf 18
+python -m inference.run_stream ... --video-codec libx264 --video-quality 18
 python -m inference.run_stream ... --video-codec ffv1 --video-pix-fmt yuv444p10le
 ```
 
@@ -898,8 +898,8 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--tile-auto` | off | Choose the tile size per video: the fewest pixels processed by the DiT and the decoder (tile count x (tile area + decoder sub-tile area), overlaps and padding included), shortest side at least 512, ties to fewer tiles. `--tile-height` / `--tile-width` are ignored. 16:9 4K gets three 768x3840 tiles; 4:3 4K (2880x2160) gets three 1024x2176 tiles, about 10% faster than 2944x768 strips (1.39 vs 1.25 fps, 4K: Performance settings) with less VRAM (7.9 vs 9.1 GiB), because the decoder no longer splits each tile into overlapping 2048-wide sub-tiles. |
 | `--tile-max-pixels N` | `2949120` | Largest tile area (768x3840) `--tile-auto` may choose. |
 | `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
-| `--tile-color-batch N` | `4` | Frames per GPU batch for post-merge color correction. |
-| `--tile-pin-memory/--no-tile-pin-memory` | on | Store host-resident caches in page-locked RAM. |
+| `--color-correction-batch N` | `4` | With `--tile` / `--full-frame`: frames per GPU batch of the `--cf` color correction on the merged frames. |
+| `--pin-host-memory/--no-pin-host-memory` | on | With `--tile` / `--full-frame`: keep the caches parked in host RAM in page-locked memory. |
 | `--ffn-chunk-tokens N` | `32768` with `--full-frame`, else `0` | FFN token slab size; `0` disables slabbing (as in the original). Tiles of up to 768x3840 have at most 46080 tokens per chunk, and running them as one slab made the DiT about 4% faster than 32768-token slabs with no change in peak VRAM. With `--dit-quant int8` the slab size does not change the output; with BF16 Linear layers cuBLAS rounds differently by slab size (PSNR about 58 dB). |
 | `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
@@ -919,7 +919,7 @@ These rows supersede the corresponding rows of [CLI Options](#cli-options).
 | `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the backends listed above. |
 | `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). |
 | `--video-preset NAME` | `p7` / `slow` / `2` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265, `0` (slowest)-`13` for libsvtav1. |
-| `--video-quality N` (`--video-crf`) | `16` / `20` | CQ for NVENC (0-51; `av1_nvenc` 0-63, default 20), CRF for x264 / x265, integer CRF 0-63 for libsvtav1 (default 16); lower is higher quality and larger. |
+| `--video-quality N` | `16` / `20` | CQ for NVENC (0-51; `av1_nvenc` 0-63, default 20), CRF for x264 / x265, integer CRF 0-63 for libsvtav1 (default 16); lower is higher quality and larger. |
 | `--video-tune NAME` | `uhq` / `hq` / `film` / `none` | NVENC: `hq`, `uhq` (HEVC / AV1 only), `ll`, `ull`, `lossless`; x264: `film`, `grain`, `animation`, ...; x265: `grain`, `psnr`, `ssim`, ...; libsvtav1: `vq` (default), `psnr`, `ssim`, `ms-ssim`, `vmaf`. |
 | `--video-pix-fmt NAME` | per codec | `yuv420p10le` for HEVC / AV1 / FFV1, `yuv420p` for H.264. 10-bit is mapped to `p010le` for NVENC; x264 / x265 / FFV1 also take `yuv422p10le` / `yuv444p10le`, H.264 and FFV1 `yuv444p`. |
 | `--video-threads N` | `32` / `0` | x265 thread pool size (`pools`) and x264 threads (`32`, sized for a 16-core / 32-thread CPU); FFV1 threads (`0`: chosen by ffmpeg). `0` means automatic except for x265. |
@@ -939,12 +939,18 @@ started from the repository root inside the venv:
 python -m gui
 ```
 
-On Windows, double-click `run-gui.vbs` to start it with `pythonw` and no console window (jobs run hidden
-as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
+On Windows, double-click `make-shortcut.bat` once: it creates a `FlashVSR+` shortcut in the repository
+folder (and, if you answer `y` to its questions, on the desktop and in the Start menu) that starts the GUI with the venv's `pythonw` and no console window (jobs run hidden as well;
+the GUI sets up the venv's `PATH` itself). They carry the GUI's taskbar ID, so a shortcut pinned to the
+taskbar and the running window share one button. Run it again after moving the folder or recreating the
+venv. Uncaught GUI errors are written to `gui/state/gui-error.log`.
 
-- Left: the job list (drag & drop files or folders). Right: settings, the selected job's log and input info. Bottom: the overall log.
-- Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(混在)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
-- The settings tab has two sub-tabs, 処理 (processing) and エンコード (encoding), each with its own preset row above its options (choosing a preset applies it to the selected jobs at once, after a confirmation if that would discard edited values); a sub-tab title shows ● when one of its options differs from the preset.
+- On Windows the toolbar sits in the title bar, with a Preferences button (gear) next to the minimize button (resizing, moving, Aero Snap, the Windows 11 snap layouts on the maximize button and the window shadow still come from Windows); set `FLASHVSR_GUI_NATIVE_FRAME=1` (e.g. in `.env`) for the normal title bar instead (Preferences is then the last toolbar button).
+- Preferences: the GUI language and the processing / encoding presets that newly added videos start with.
+- The window and taskbar icon is `gui/assets/icon.svg` (a lightning bolt on a tile); `python -m gui.assets.make_icon` renders it to `icon.png` / `icon.ico`.
+- Left: the job list (drag & drop files or folders). Right: settings, the selected job's log (every run of the job in full, each under a separator with its start time) and input info. Bottom: the overall log.
+- Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(mixed)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
+- The settings tab has two sub-tabs, Processing and Encoding, each with its own preset row above its options (choosing a preset applies it to the selected jobs at once, after a confirmation if that would discard edited values); a sub-tab title shows ● when one of its options differs from the preset.
 - Presets come in two independent kinds: processing presets (every option except the encoder's) and encoding presets (the encoder options only). Each job records one of each; applying one overwrites only its own options. Your own presets are stored as differences from the CLI defaults.
 - Built-in processing presets (without the `tensorrt` package the decoder runs in PyTorch):
   - `4K: Quality`: `--height 2160 --full-frame` (the whole frame in one piece; VRAM is tight without INT8 layers, but 307 frames completed at 0.870 fps), plus the options that do not degrade the output: `--cf --decoder-fusion --decoder-dtype fp16 --lq-proj-dtype fp16 --input-depth auto`.
@@ -954,7 +960,9 @@ as well); uncaught GUI errors are then written to `gui/state/gui-error.log`.
 - Built-in encoding presets, each codec at its defaults: `AV1 NVENC` (the default), `AV1 SVT`, `HEVC NVENC`, `HEVC x265`, `H.264 NVENC`, `H.264 x264`, `FFV1`. Changing the codec in the GUI resets preset, quality, tune and pixel format to the new codec's defaults.
 - Stopping a job ends the inference process together with its encoder.
 - The queue, presets (`presets.json`, `encode_presets.json`) and window layout are saved in `gui/state/` (git-ignored); `FLASHVSR_GUI_STATE` overrides the folder.
-- `python -m gui.check_options` checks that the GUI option table matches the CLI parser.
+- Hovering over an option's label or field shows its CLI option, what it does and, in the same order for every option, how it changes the output quality, speed, VRAM and RAM against the default (measured values where there are any, on an RTX 4070 Ti Super 16 GB), then what it needs.
+- The GUI is written in English and can be translated: `gui/translations/<code>.json` maps each English text to its translation (`"_language"` holds the language's own name; `ja.json`, Japanese, is included). Pick the language in Preferences; it applies from the next start (Qt's own buttons such as Yes / Cancel follow it too).
+- `python -m gui.check_options` checks that the GUI option table matches the CLI parser and that every translation covers every GUI text (`python -m gui.translation_check --missing <code>` prints the missing entries as JSON).
 
 ## Attention Backend Examples
 
@@ -1046,7 +1054,7 @@ operators/       optional attention operators
 prompt_tensor/   released context tensor
 ckpts/           local model weights
 gui/             PySide6 batch GUI (this fork; runs inference.run_stream as a subprocess)
-run-gui.vbs      starts the GUI on Windows without a console window (this fork)
+make-shortcut.bat creates a Windows shortcut that starts the GUI without a console window (this fork)
 ```
 
 ## Citation
