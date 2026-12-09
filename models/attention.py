@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import fused_ops
 from .config import AttentionConfig
 from .embeddings import apply_rope_3d, apply_rope_3d_windows
 from .attention_backends import (
@@ -50,6 +51,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Same values with the element-wise steps fused (Triton, CUDA).
+        fused = fused_ops.rms_norm(x, self.weight, self.eps)
+        if fused is not None:
+            return fused
         value = x.float()
         value = value * torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return value.to(dtype=x.dtype) * self.weight

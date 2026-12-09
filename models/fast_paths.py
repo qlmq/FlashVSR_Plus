@@ -228,8 +228,20 @@ class Int8GeluFfn(nn.Module):
         self.up = up
         self.down = down
 
+    # Set by int8_norm.enable_int8_layernorm_fusion (--fast-norm): GELU,
+    # rotation and quantization in one Triton kernel (int8_norm.quantize_gelu).
+    fused_gelu_quantize = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down(self.up(x), input_act="gelu_tanh")
+        hidden = self.up(x)
+        if self.fused_gelu_quantize:
+            from .int8_norm import quantize_gelu
+
+            activation = quantize_gelu(hidden)
+            if activation is not None:
+                del hidden
+                return self.down(activation)
+        return self.down(hidden, input_act="gelu_tanh")
 
 
 def _fp8_supported(device: torch.device) -> bool:

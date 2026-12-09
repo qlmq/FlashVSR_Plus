@@ -50,6 +50,69 @@ if triton is not None:
         tl.store(out_ptr + (batch * sob + token * son)[:, None] + col[None, :], result, mask=mask)
 
 
+    @triton.jit
+    def _square_kernel(x_ptr, out_ptr, rows, cols, x_row_stride, BLOCK: tl.constexpr):
+        # float32(x) ** 2 (PyTorch's pow(2) is x * x) into a contiguous buffer.
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.arange(0, BLOCK)
+        mask = col < cols
+        x = tl.load(x_ptr + row * x_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + row * cols + col, x * x, mask=mask)
+
+    @triton.jit
+    def _rms_scale_kernel(
+        x_ptr, rstd_ptr, w_ptr, out_ptr, rows, cols, x_row_stride, BLOCK: tl.constexpr,
+    ):
+        # rnd(rnd(float32(x) * rstd) * weight), the two roundings of eager RMSNorm.
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.arange(0, BLOCK)
+        mask = col < cols
+        dtype = out_ptr.dtype.element_ty
+        x = tl.load(x_ptr + row * x_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+        normalized = (x * tl.load(rstd_ptr + row)).to(dtype)
+        weight = tl.load(w_ptr + col, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + row * cols + col, (normalized.to(tl.float32) * weight).to(dtype),
+                 mask=mask)
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """Eager RMSNorm (``models.attention.RMSNorm``) with its element-wise steps
+    fused, or None when unsupported.
+
+    The squares and the final scaling run as two Triton passes; the mean and
+    rsqrt stay PyTorch ops on the same float32 values, so the reduction order
+    and the result are bit-identical. Eager needs about 7 passes over a
+    float32 copy of the tensor.
+    """
+    if (
+        triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16)
+        or weight.dtype != x.dtype or x.shape[-1] > 16384 or not x.numel()
+    ):
+        return None
+    cols = x.shape[-1]
+    try:
+        rows_2d = x.view(-1, cols)
+    except RuntimeError:
+        return None
+    if rows_2d.stride(1) != 1:
+        return None
+    rows = rows_2d.shape[0]
+    stride = rows_2d.stride(0) if rows > 1 else cols
+    block = triton.next_power_of_2(cols)
+    squares = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    _square_kernel[(rows,)](
+        x, squares, rows, cols, stride, BLOCK=block, num_warps=4, enable_fp_fusion=False,
+    )
+    rstd = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
+    del squares
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    _rms_scale_kernel[(rows,)](
+        x, rstd, weight, out, rows, cols, stride, BLOCK=block, num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return out
+
+
 def _rows_ok(value: torch.Tensor) -> bool:
     return value.ndim == 3 and value.stride(-1) == 1
 

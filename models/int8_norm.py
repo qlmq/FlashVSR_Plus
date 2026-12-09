@@ -15,6 +15,13 @@ rotation is exact on BF16 inputs (H256 = H16 x H16, applied as two 16-wide
 tensor-core products: BF16 then TF32), where comfy-kitchen rounds on the
 way; against a float64 reference 99.3% of the INT8 values match, versus
 91.3% for the unfused path. The output is therefore not bit-identical.
+
+:func:`quantize_gelu` does the same for the FFN's second Linear, whose input
+is GELU(tanh) of the first one's output (comfy-kitchen applies it inside its
+quantizer): float32 GELU rounded to BF16 like eager ``F.gelu``, then the
+exact rotation. For a 4K tile (46080 x 8960) the kernel takes 2.8 ms instead
+of 3.9 ms, and 99.4% of the INT8 values match a float64 reference, versus
+90.6%. With the GPU at its power limit the fps does not change.
 """
 
 from __future__ import annotations
@@ -117,6 +124,43 @@ if triton is not None:
                      mask=rmask[:, None])
 
 
+    @triton.jit
+    def _gelu_group(x_ptr, x_stride, row, rmask, col, g):
+        x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                    mask=rmask[:, None], other=0.0)
+        # F.gelu(approximate="tanh") in float32, rounded to the input dtype.
+        v = x.to(tl.float32)
+        cube = v * v * v
+        inner = 0.7978845608028654 * (v + 0.044715 * cube)
+        y = 0.5 * v * (1.0 + tl.extra.cuda.libdevice.tanh(inner))
+        return y.to(x_ptr.dtype.element_ty)
+
+    @triton.jit
+    def _gelu_quantize_kernel(
+        x_ptr, x_stride, h_ptr, q_ptr, s_ptr, rows,
+        K: tl.constexpr, BM: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        col = tl.arange(0, 256)
+        hi = tl.arange(0, 16)
+        h = tl.load(h_ptr + hi[:, None] * 16 + hi[None, :])
+        # Row absmax of the rotated values, then quantize (GELU and rotation
+        # recomputed; the rows are still in L2).
+        amax = tl.zeros((BM,), tl.float32)
+        for g in tl.range(0, K // 256):
+            y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
+            amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
+        scale = tl.maximum(amax / 127.0, 1e-30)
+        tl.store(s_ptr + row, scale, mask=rmask)
+        for g in tl.range(0, K // 256):
+            y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
+            r = _rotate256(y, h, BM)
+            q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
+            tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
+                     mask=rmask[:, None])
+
+
 _HADAMARD16: dict = {}
 
 
@@ -162,6 +206,28 @@ def quantize_layernorm(
             _hadamard16(x.device), qdata, row_scale, rows, float(norm.eps),
             K=features, BM=_BLOCK_ROWS, AFFINE=affine, MODULATE=modulate,
             num_warps=4, enable_fp_fusion=False,
+        )
+    return Int8Activation(qdata, row_scale, x.shape)
+
+
+def quantize_gelu(x: torch.Tensor) -> Int8Activation | None:
+    """``gelu_tanh(x)`` as an Int8Activation, or None when unsupported."""
+    if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    features = x.shape[-1]
+    if features % GROUP or x.stride(-1) != 1:
+        return None
+    flat = x.reshape(-1, features)
+    if flat.stride(-1) != 1:
+        return None
+    rows = flat.shape[0]
+    qdata = torch.empty((rows, features), dtype=torch.int8, device=x.device)
+    row_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    if rows:
+        block_rows = 4  # fastest for 8960-wide rows on an RTX 4070 Ti Super
+        _gelu_quantize_kernel[(triton.cdiv(rows, block_rows),)](
+            flat, flat.stride(0), _hadamard16(x.device), qdata, row_scale, rows,
+            K=features, BM=block_rows, num_warps=4, enable_fp_fusion=False,
         )
     return Int8Activation(qdata, row_scale, x.shape)
 
@@ -233,10 +299,12 @@ def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
             and isinstance(block.ffn, Int8GeluFfn) and block.ffn.up.convrot
         ):
             block.int8_layernorm_fusion = True
+            block.ffn.fused_gelu_quantize = True
             enabled += 1
     return None if enabled else "no block qualifies"
 
 
 __all__ = [
-    "Int8Activation", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_layernorm",
+    "Int8Activation", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_gelu",
+    "quantize_layernorm",
 ]

@@ -754,6 +754,13 @@ dB). 4K: Performance settings, 45 frames, AV1 NVENC, two rounds:
 | 1080p 16:9 (3 x 3840x768) | 1.084 / 1.083 fps, DiT 15.0 / 14.4 s | 1.094 / 1.093, 14.5 / 14.3 s | 1.105 / 1.106, 13.7 / 13.3 s |
 | SD 4:3 (3 x 1024x2176) | 1.426 / 1.445 fps, DiT 10.6 / 10.6 s | 1.437 / 1.436, 10.4 / 10.5 s | 1.452 / 1.459, 10.0 / 10.0 s |
 
+The same two options also quantize the input of the FFN's second Linear
+(GELU(tanh) of the first one's output) in one Triton kernel with the exact
+rotation: 2.8 instead of 3.9 ms per call for a 4K tile, and 99.4% instead of
+90.6% of the INT8 values match a float64 reference (PSNR against the
+4K: Quality output 48.57 vs 48.56 dB). The fps does not change on the test
+machine, whose GPU runs at its power limit (see below).
+
 `--kv-prefetch` copies the next layer's KV cache to the GPU while the current
 layer computes (numerically identical). It needs about 1 GiB more VRAM, which
 made it slower in an earlier 4K measurement without INT8 (0.587 against 0.677
@@ -794,6 +801,14 @@ projection (no reverse window permute and head transpose). Bit-identical; with
 the 4K: Performance settings the DiT time drops by about 4% (1.625 → 1.665 fps
 for 180 frames).
 
+Without `--fast-norm`, the DiT's Q/K RMSNorm keeps the exact eager result but
+runs its element-wise steps as two Triton passes (squares, then the two
+rounding steps of the scaling); only the mean and rsqrt stay PyTorch ops, so
+the reduction order is unchanged and the output is bit-identical. One call
+on a full 4K frame takes 4.6 instead of 11.9 ms; with the 4K: Balanced
+settings 1.192 → 1.250 fps for 180 frames (DiT 86.7 → 79.7 s), with
+FHD: Quality 3.08 → 3.19 fps for 300 frames.
+
 Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
 `--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
 without prefetch, `cudnn.benchmark`, fusing each DiT LayerNorm with the
@@ -801,9 +816,8 @@ residual add before it and the modulation after it in Triton (about 0.5%
 faster, output changed by about 50 dB PSNR), moving the Tiny Decoder's
 temporal memory (0.5 GiB per 2048x768 sub-tile, each way every chunk) on a
 side CUDA stream (the copies then compete with the DiT's KV transfers and the
-DiT slowed down by more than the decoder gained), a Triton GELU + ConvRot +
-INT8 quantizer for the FFN's second Linear (2.8 instead of 3.9 ms per call, no
-change in fps: see the power note below) and tuning the float64 RoPE kernel.
+DiT slowed down by more than the decoder gained) and tuning the float64 RoPE
+kernel.
 
 With the power limit set below the card's default (228 of 285 W on the test
 machine), the GPU runs at that limit for most of the 4K inference (86 of 107 s
