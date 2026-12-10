@@ -755,6 +755,14 @@ few seconds more, 55-92 MB files that load in well under a second and about
 0.06 GiB of VRAM. Engine file names end in `_r2`; older cached engines are
 rebuilt once and the old files can be deleted.
 
+Whether the cached build drops the block varies from build to build: two
+cached INT8 engines (1536x1152 and 1920x1152, used at FHD) still had it after
+the second build (341 and 414 MB files, 0.35 and 0.41 GiB of VRAM). The
+builder now keeps rebuilding from the timing cache, up to four times, while
+the file still shrinks, and keeps the smallest result. If a file in
+`ckpts/tensorrt/` is much larger than the others (about 52 MB for the INT8
+engines), delete it and it is rebuilt.
+
 `--dit-quant fp8` and `--dit-quant int8` (experimental, off) run the DiT's 240 large Linear
 layers as quantized GEMMs and save about 1.2 GiB of VRAM. `--dit-quant int8` needs
 `comfy-kitchen`: INT8 weights with per-channel scales, activations rotated
@@ -791,6 +799,11 @@ rotation: 2.8 instead of 3.9 ms per call for a 4K tile, and 99.4% instead of
 90.6% of the INT8 values match a float64 reference (PSNR against the
 4K: Quality output 48.57 vs 48.56 dB). The fps does not change on the test
 machine, whose GPU runs at its power limit (see below).
+
+With the same two options, the cross-attention's residual add runs inside the
+FFN input's LayerNorm + quantizer kernel, which writes the sum for the
+residual path and reads it back from L2 instead of a separate addition pass
+(the same float32 sum and rounding as the eager add, bit-identical).
 
 `--kv-prefetch` copies the next layer's KV cache to the GPU while the current
 layer computes (numerically identical). It needs about 1 GiB more VRAM, which
@@ -840,6 +853,17 @@ on a full 4K frame takes 4.6 instead of 11.9 ms; with the 4K: Balanced
 settings 1.192 → 1.250 fps for 180 frames (DiT 86.7 → 79.7 s), with
 FHD: Quality 3.08 → 3.19 fps for 300 frames.
 
+RoPE keeps the original float64 rotation, but for BF16 Q/K the Triton kernel
+evaluates it without float64 (slow on GeForce GPUs): cos and sin are split
+into two float32 parts, the products are made exact with FMA and the sums
+with TwoSum, which carries about 44 significant bits before the float32 and
+BF16 roundings. Against the float64 kernel, 3.7e9 random elements at four
+scales gave no bit difference, and the 4K: Performance, 4K: Quality and
+FHD: Quality outputs are bit-identical. One call on a 4K tile takes 0.83
+instead of 1.90 ms. Together with the residual add above: 4K: Performance
+1.983 → 2.004-2.010 fps (DiT 23.6 → 23.0 s), 4K: Balanced 1.448-1.450 →
+1.462-1.463 fps (DiT 35.6 → 35.2 s), 90 frames, `--benchmark`, two rounds.
+
 Tried without benefit: decoding a 3840x768 tile without decoder sub-tiles,
 `--tiny-decoder-mode parallel` at 4K (out of memory), asynchronous KV copies
 without prefetch, `cudnn.benchmark`, fusing each DiT LayerNorm with the
@@ -849,6 +873,17 @@ temporal memory (0.5 GiB per 2048x768 sub-tile, each way every chunk) on a
 side CUDA stream (the copies then compete with the DiT's KV transfers and the
 DiT slowed down by more than the decoder gained) and tuning the float64 RoPE
 kernel.
+
+Also tried without benefit (2026-12-10): TensorRT builder optimization level 5
+and full tiling optimization for the decoder engine (same speed); the INT8
+LQ projection convolutions as an implicit GEMM in Triton without the im2col
+copy (slower: the copy saves 1-3 ms per call, but the GEMM is 2-4 ms slower
+than cuBLAS); NVIDIA flashdreams' Triton block-sparse attention instead of
+`block_sparse_attn` (about 1.9 times slower on an RTX 4070 Ti Super); and
+W4A4 (INT4 weights and activations) for the DiT Linear layers: a hand-written
+INT4 tensor-core GEMM was 1.4-1.5 times as fast as cuBLAS INT8, but even with
+rotation, 64-element groups and a rank-32 low-rank branch the output was 37.9
+dB PSNR against BF16 Linear layers (INT8 with rotation: 53.4 dB).
 
 With the power limit set below the card's default (228 of 285 W on the test
 machine), the GPU runs at that limit for most of the 4K inference (86 of 107 s

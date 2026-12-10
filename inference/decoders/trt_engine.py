@@ -60,6 +60,8 @@ BUILD_WORKSPACE = 8 << 30  # the fused full-graph tactic needs about 4.4 GiB at 
 # block out (55-92 MB files, 0.06 GiB of VRAM). Part of the file name, so
 # engines cached before this are rebuilt.
 ENGINE_FORMAT = "r2"
+# Builds in all: the first (times the tactics) and up to four from its timing cache.
+BUILD_PASSES = 5
 
 
 def tensorrt_available() -> bool:
@@ -449,15 +451,25 @@ class TensorRTDecoderRunner:
             free = torch.cuda.mem_get_info(device)[0]
             workspace = int(min(BUILD_WORKSPACE, max(free - (1 << 30), 1 << 30)))
             timing = b""
-            for _ in range(2):  # see ENGINE_FORMAT
+            blob = None
+            # See ENGINE_FORMAT. Whether a build from the timing cache drops
+            # the zero block varies from build to build (a 1920x1152 INT8
+            # engine came out at 414 MB once and 52 MB another time), so keep
+            # rebuilding while the result still shrinks and keep the smallest.
+            for attempt in range(BUILD_PASSES):
                 config = builder.create_builder_config()
                 config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace)
                 cache = config.create_timing_cache(timing)
                 config.set_timing_cache(cache, False)
-                blob = builder.build_serialized_network(network, config)
-                if blob is None:
+                built = builder.build_serialized_network(network, config)
+                if built is None:
                     raise RuntimeError("TensorRT could not build the decoder engine")
                 timing = bytes(cache.serialize())
+                if attempt == 0:
+                    continue
+                if blob is not None and built.nbytes >= blob.nbytes * 0.99:
+                    break
+                blob = built
         partial = path.with_suffix(".tmp")
         partial.write_bytes(bytes(blob))
         partial.replace(path)

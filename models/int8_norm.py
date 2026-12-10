@@ -85,8 +85,9 @@ if triton is not None:
     @triton.jit
     def _layernorm_quantize_kernel(
         x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr, h_ptr, q_ptr, s_ptr,
-        rows, eps,
+        rows, eps, a_ptr, a_stride, r_ptr, r_stride,
         K: tl.constexpr, BM: tl.constexpr, AFFINE: tl.constexpr, MODULATE: tl.constexpr,
+        RESIDUAL: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
         rmask = row < rows
@@ -96,9 +97,24 @@ if triton is not None:
         # Two-pass float32 statistics (the row stays in L2 between passes).
         total = tl.zeros((BM,), tl.float32)
         for g in tl.static_range(K // 256):
-            x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
-                        mask=rmask[:, None], other=0.0)
+            if RESIDUAL:
+                # x = a + r as eager BF16/FP16 addition (float32 sum, one
+                # rounding), written out for the caller and read back below.
+                a = tl.load(a_ptr + row[:, None] * a_stride + g * 256 + col[None, :],
+                            mask=rmask[:, None], other=0.0)
+                r = tl.load(r_ptr + row[:, None] * r_stride + g * 256 + col[None, :],
+                            mask=rmask[:, None], other=0.0)
+                x = (a.to(tl.float32) + r.to(tl.float32)).to(x_ptr.dtype.element_ty)
+                tl.store(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :], x,
+                         mask=rmask[:, None])
+            else:
+                x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                            mask=rmask[:, None], other=0.0)
             total += tl.sum(x.to(tl.float32), axis=1)
+        if RESIDUAL:
+            # The later passes read the sum back; make every thread's stores
+            # visible to the whole block (each block owns its rows).
+            tl.debug_barrier()
         mean = total / K
         squares = tl.zeros((BM,), tl.float32)
         for g in tl.static_range(K // 256):
@@ -180,13 +196,28 @@ def quantize_layernorm(
     norm: torch.nn.LayerNorm,
     shift: torch.Tensor | None = None,
     scale: torch.Tensor | None = None,
+    *,
+    residual: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> Int8Activation | None:
     """``norm(x)`` (``* (1 + scale) + shift`` when given) as an Int8Activation,
-    or None when the inputs are not supported (the caller falls back)."""
+    or None when the inputs are not supported (the caller falls back).
+
+    With ``residual`` the input is ``x + residual``, computed like eager
+    addition and also stored to ``out`` (same shape and dtype as ``x``), which
+    saves the separate addition pass and one read of the sum. Nothing is
+    written when None is returned."""
     if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
         return None
     batch, tokens, features = x.shape
     if batch != 1 or features % GROUP or x.stride(-1) != 1 or tuple(norm.normalized_shape) != (features,):
+        return None
+    use_residual = residual is not None
+    if use_residual and (
+        out is None or residual.shape != x.shape or out.shape != x.shape
+        or residual.dtype != x.dtype or out.dtype != x.dtype
+        or residual.stride(-1) != 1 or out.stride(-1) != 1
+    ):
         return None
     affine = norm.weight is not None
     modulate = shift is not None
@@ -199,13 +230,16 @@ def quantize_layernorm(
     qdata = torch.empty((rows, features), dtype=torch.int8, device=x.device)
     row_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
     if rows:
+        source = out if use_residual else x
         _layernorm_quantize_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
-            x, x.stride(1),
+            source, source.stride(1),
             norm.weight if affine else x, norm.bias if affine and norm.bias is not None else x,
             vec if modulate else x, shift if modulate else x,
             _hadamard16(x.device), qdata, row_scale, rows, float(norm.eps),
+            x, x.stride(1), residual if use_residual else x,
+            residual.stride(1) if use_residual else x.stride(1),
             K=features, BM=_BLOCK_ROWS, AFFINE=affine, MODULATE=modulate,
-            num_warps=4, enable_fp_fusion=False,
+            RESIDUAL=use_residual, num_warps=4, enable_fp_fusion=False,
         )
     return Int8Activation(qdata, row_scale, x.shape)
 

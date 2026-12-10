@@ -84,11 +84,43 @@ class DiTBlock(nn.Module):
             next_cache = None
         x = fused_ops.gated_residual(x, gate_msa, attention_output)
         del attention_output
-        x = x + self.cross_attn(
+        cross = self.cross_attn(
             (fuse and quantize_layernorm(x, self.norm3)) or self.norm3(x), context, context_mask
         )
         chunk_tokens = runtime.stream_ffn_chunk_tokens
-        if chunk_tokens is not None and x.shape[1] > chunk_tokens:
+        chunked = chunk_tokens is not None and x.shape[1] > chunk_tokens
+        if fuse and not chunked:
+            # The cross-attention residual is added inside the FFN input's
+            # LayerNorm + INT8 quantizer (same bits as ``x + cross``).
+            summed = torch.empty_like(x)
+            activation = quantize_layernorm(
+                x, self.norm2, shift_mlp, scale_mlp, residual=cross, out=summed
+            )
+            if activation is not None:
+                del cross
+                return fused_ops.gated_residual(summed, gate_mlp, self.ffn(activation)), next_cache
+        if fuse and chunked:
+            summed = torch.empty_like(x)
+            output = torch.empty_like(x)
+            for start in range(0, x.shape[1], chunk_tokens):
+                stop = min(start + chunk_tokens, x.shape[1])
+                slab = summed[:, start:stop]
+                activation = quantize_layernorm(
+                    x[:, start:stop], self.norm2, shift_mlp, scale_mlp,
+                    residual=cross[:, start:stop], out=slab,
+                )
+                if activation is None:
+                    break
+                part = self.ffn(activation)
+                fused_ops.gated_residual(slab, gate_mlp, part, out=output[:, start:stop])
+                del part
+            else:
+                del cross
+                return output, next_cache
+            del summed, output
+        x = x + cross
+        del cross
+        if chunked:
             # The FFN expansion (8960 channels in Wan/FlashVSR+) is the
             # largest transient in long-sequence stream inference. Process
             # token slabs independently and concatenate only the final
