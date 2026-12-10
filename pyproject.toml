@@ -15,6 +15,62 @@ requires-python = ">=3.10"
 # installation when installed by a host application such as ComfyUI.
 dependencies = []
 
+# uv setup for this fork (Windows, Python 3.14, CUDA 13.2). Dependency groups are
+# not package metadata, so `pip install -e .` keeps installing nothing.
+# `uv sync` installs every group; skip one with e.g. `--no-group tensorrt`.
+[dependency-groups]
+runtime = [
+  "torch>=2.15",
+  "einops>=0.8",
+  "imageio>=2.37",
+  "imageio-ffmpeg>=0.6",
+  "numpy>=2.0",
+  "opencv-python-headless>=4.10",
+  "Pillow>=10.0",
+  "safetensors>=0.5",
+  "tqdm>=4.66",
+  "huggingface_hub>=0.28",
+  "python-dotenv>=1.0",
+  "psutil>=5.9",
+]
+gui = ["PySide6-Essentials>=6.8"]
+# Triton kernels and the INT8 / FP8 DiT layers.
+kernels = [
+  "triton-windows",
+  "comfy-kitchen>=0.2.42",
+]
+# --decoder-tensorrt (CUDA 13 build to match the PyTorch wheel).
+tensorrt = [
+  "tensorrt-cu13",
+  "onnx",
+  "onnxscript",
+]
+# Sparse-attention backends (README "Install an attention backend").
+attn = [
+  "block-sparse-attn",
+  "flash-attn",
+  "flashvsr-attn",
+]
+
+[tool.uv]
+default-groups = "all"
+# The prebuilt attention wheels exist only for Windows + CPython 3.14.
+environments = ["sys_platform == 'win32' and python_version == '3.14'"]
+# flashvsr-attn requires "triton", which on Windows is provided by triton-windows.
+override-dependencies = ["triton; sys_platform != 'win32'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+# Unofficial Windows wheels (same files as the existing pip-built venv).
+flash-attn = { url = "https://huggingface.co/Wildminder/AI-windows-whl/resolve/main/flash_attn-2.8.4+d20260328cu130torch2.12.0cxx11abiTRUE-cp314-cp314-win_amd64.whl" }
+block-sparse-attn = { url = "https://huggingface.co/Wildminder/AI-windows-whl/resolve/main/block_sparse_attn/block_sparse_attn-0.0.2.post2+d20260117.cu132torch2.14.0cxx11abi1-cp314-cp314-win_amd64.whl" }
+flashvsr-attn = { path = "operators/flashvsr_attn", editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
 [tool.setuptools.packages.find]
 include = ["inference*", "model_io*", "models*", "flashvsr_plus*"]
 

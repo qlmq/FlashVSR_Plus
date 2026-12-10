@@ -227,6 +227,37 @@ of them are optional for plain inference:
 | `python-dotenv` | Reading the [`.env` file](#environment-file-env). |
 | `tensorrt-cu13` (or `-cu12`), `onnx`, `onnxscript` | `--decoder-tensorrt` only. Not listed as a requirement (large, and tied to the CUDA major version of your PyTorch build). |
 
+### 4. uv (this fork, Windows)
+
+On Windows with Python 3.14 and a CUDA 13 driver, [uv](https://docs.astral.sh/uv/)
+can build the whole environment, including the optional packages above and the
+attention backends, from the lock file `uv.lock`:
+
+```bash
+uv sync
+```
+
+This creates `.venv` in the repository root (the [Batch GUI](#batch-gui)
+shortcut uses it as before) and installs:
+
+- PyTorch `+cu132` from the PyTorch package index.
+- The project itself (`flashvsr-plus`) and `operators/flashvsr_attn`, both
+  editable.
+- Prebuilt Windows wheels of `flash-attn` and `block-sparse-attn` from a
+  third-party Hugging Face repository.
+- Every dependency group in `pyproject.toml`: `runtime`, `gui`, `kernels`,
+  `tensorrt` and `attn`.
+
+Leave out a group with `--no-group`, e.g. `uv sync --no-group tensorrt`. The
+groups are not package dependencies, so `pip install -e .` still installs
+nothing, and `requirements.txt` stays available for pip.
+
+- `uv sync` removes packages from `.venv` that are not in the lock file.
+- After changing a group, run `uv lock`.
+- `uv lock --upgrade` moves everything to newer versions.
+- `uv run python -m gui` runs a command in the environment without activating
+  it.
+
 ## Model Files
 
 Download the Turbo and Base model weights from
