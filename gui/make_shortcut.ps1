@@ -15,7 +15,7 @@ $appId = 'FlashVSRPlus.GUI'   # gui/__main__.py sets the same ID
 
 if (-not (Test-Path $pythonw)) {
     Write-Host "Not found: $pythonw"
-    Write-Host 'Create the venv first (see README: Installation).'
+    Write-Host 'Create the venv first (see docs/installation.md).'
     exit 1
 }
 function Confirm-Yes([string]$question) {

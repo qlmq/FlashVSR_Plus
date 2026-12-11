@@ -45,7 +45,7 @@ tensorrt = [
   "onnx",
   "onnxscript",
 ]
-# Sparse-attention backends (README "Install an attention backend").
+# Sparse-attention backends (docs/README_ORIGINAL.md "Install an attention backend").
 attn = [
   "block-sparse-attn",
   "flash-attn",

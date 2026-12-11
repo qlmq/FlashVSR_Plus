@@ -1,0 +1,328 @@
+# Command-line usage
+
+[← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Batch GUI](gui.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
+
+The fork keeps the original command line (`python -m inference.run_stream`,
+modes `turbo` / `base` / `v1`, `--decode-every`, `--temporal-compression`; see
+the [original README](README_ORIGINAL.md#command-line-inference)) and adds the
+options below. Measurements are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM,
+16-core CPU, upscaling 1080p sources to 3840x2160; run-to-run variation is about
+±5%.
+
+## Quick start: 4K on a 16 GB GPU
+
+```bash
+# Default tiles (2x2 of 2048x1152), color correction
+python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
+
+# Fastest measured settings (the GUI's 4K: Performance preset): tile
+# size chosen per video (three full-width 768x3840 tiles for 16:9, three
+# 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
+# attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
+# MemBlocks (needs tensorrt), INT8 LQ projection convolutions, 16-bit input
+# for 10/12-bit sources
+python -m inference.run_stream --input input.mp4 --height 2160 --tile \
+    --tile-auto --dit-quant int8 --cf --kv-prefetch \
+    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
+    --decoder-int8 --lq-proj-dtype int8 --input-depth auto \
+    --attn-kernel sage_block_sparse \
+    --kv-cache-blocks 1
+
+# Whole frame, no tiling (no tile seams, about 7% slower than --tile)
+python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
+```
+
+The output goes next to the input as `<input name>-flashvsrp.mp4` and the width
+follows the input's display aspect ratio (3840 for 16:9).
+
+Run `python -m inference.run_stream --help` for every option.
+
+## Full frame and tiles
+
+Both modes keep every DiT layer's KV cache in host RAM between stream chunks:
+each layer copies its new cache to an exact-size, reused page-locked buffer
+on a side CUDA stream (overlapped with compute) and pulls it back just before
+it runs. The GPU therefore holds only the weights, the active layer's cache and
+the chunk workspace. With `--full-frame` the DiT FFN is also processed in
+token slabs (`--ffn-chunk-tokens`, 32768 tokens by default there).
+
+`--full-frame` processes the whole frame as a single tile. The frame is padded
+to the model's 128-pixel grid (3840x2160 runs as 3840x2176) and cropped back.
+For 4K this needs about 16 GB of page-locked host RAM for the KV caches.
+The DiT always sees the whole frame; only the TinyDecoder, which needs several
+GB per full-resolution activation, works on overlapping sub-tiles (default
+2048x1152 with at least 128 px overlap, each with its own temporal memory,
+feather-blended). The decoder is purely convolutional with a local receptive
+field, so the blend is seamless.
+
+`--tile` splits each frame into overlapping tiles (default 2048x1152, minimum
+overlap 32 px; 2x2 tiles for 3840x2160). All tiles advance through the video
+together, one stream chunk at a time; each tile keeps its own KV cache,
+LQ-projection cache and TinyDecoder memory in host RAM while the other tiles
+run. Decoded tiles are feather-blended in memory.
+
+In both modes there are no intermediate files, `--cf` color correction runs on
+the complete frame, the output size only needs to be a multiple of 8, the input
+is always read in segments, and `--decode-every` is ignored
+(`--cache-offload-mode` / `--offload-original-cache` are ignored with a
+warning).
+
+Tile size, measured with `--dit-quant int8 --cf` (45 frames):
+
+| Tiles (height x width) | Count | fps | DiT | VRAM peak |
+|---|---:|---:|---:|---:|
+| 768 x 3840 | 3 | **0.863** (avg of 3) | 21.7 s | 7.58 GiB |
+| 768 x 2048 | 6 | 0.849 | 22.1 s | 6.96 GiB |
+| 1152 x 2048 (default) | 4 | 0.839 (avg of 3) | 22.8 s | 8.60 GiB |
+| 1152 x 3840 | 2 | 0.837 | 23.4 s | 9.49 GiB |
+| 1152 x 1408 | 6 | 0.824 | 23.0 s | 7.06 GiB |
+| 640 x 3840 | 4 | 0.799 | 23.3 s | 6.95 GiB |
+
+Three full-width tiles process the least area (2160 is not a multiple of 128,
+so a single tile row is not possible). Seam visibility has not been compared.
+
+## Input decoding
+
+Input video is decoded with ffmpeg using the stream's own YUV matrix and
+range (untagged sources: BT.709 from 720 lines up, BT.601 below), and the
+center crop honours the sample aspect ratio, so anamorphic DVDs fill a 16:9
+target. Inputs flagged as interlaced produce a warning: deinterlace them first.
+The YUV to RGB conversion uses zimg (`zscale`), which honours the chroma
+siting tag (swscale assumed centered chroma, shifting color edges by half a
+pixel for the usual left-sited 4:2:0). The original reader (OpenCV) converted
+BT.709 HD sources with the BT.601 matrix, shifting their colors.
+
+`--input-depth 16` decodes the input as 16-bit RGB and resizes it in float, so 10/12-bit
+sources reach the model without rounding to 8 bits (window stored as float16,
+twice the RAM of uint8). It is about 7% slower than the default 8-bit path
+(0.65 vs 0.70 fps, 1080p 10-bit to 4K `--tile`). `auto` picks 16
+for sources above 8 bits; the default is 8 (the original behavior). The startup report shows the source pixel format and chosen depth.
+
+The total frame count is read exactly (the container's frame count, or a
+packet count without decoding) so the progress bar and ETA are correct.
+
+## Output path and size
+
+- `--output` is optional. Without it the file is written to `--output-dir`
+  (default: the input's folder) as `--output-name` (default:
+  `<input name>-flashvsrp.mp4`, `.mkv` for `--video-codec ffv1`). Writing over
+  the input is refused.
+- `--height` or `--width` alone is enough: the other side follows the input's
+  display aspect ratio (sample aspect ratio applied), rounded to a multiple of
+  8.
+- Without `--tile` / `--full-frame` the model needs multiples of 128. Other
+  sizes are processed at a larger multiple of 128 and downscaled at the end
+  (bicubic with antialiasing on the GPU, never enlarged): 1920x1080 runs at
+  2048x1152 and 1440x1080 at 1536x1152. The aspect ratio is kept when that
+  costs at most 25% more pixels than rounding each side up; otherwise each
+  side is rounded up (1280x720 runs at 1280x768) and the downscale undoes the
+  slight stretch. The console shows the processing size next to the output
+  size.
+
+## Output encoding
+
+By default the output is encoded as HEVC Main 10 (BT.709, `hvc1` tag for `.mp4`/`.mov`).
+For 10-bit output formats the frames are piped to ffmpeg as 16-bit RGB
+(`rgb48le`), so gradations finer than 8 bits survive into the 10-bit encode;
+8-bit formats (`--video-pix-fmt yuv420p`) use `rgb24`.
+The default encoder is `hevc_nvenc`, which keeps CPU and RAM usage low and
+needs about 2 GiB of VRAM at 4K (`av1_nvenc` about 2.2 GiB; with constant
+quality, `-rc-lookahead` 8 to 60 gave the same size and PSNR, while 32 needs
+about 0.45 GiB and 60 about 1 GiB more than the default 20):
+`-preset p7 -tune uhq -rc vbr -cq 16 -b:v 0 -multipass fullres -spatial_aq 1 -temporal_aq 1 -aq-strength 8 -rc-lookahead 20 -b_ref_mode middle -bf 4 -maxrate 80M -bufsize 160M`.
+Without an explicit `-maxrate`, `hevc_nvenc` capped a 4K encode near 21 Mbps
+and ignored the CQ value (CQ 12 to 24 gave identical files, PSNR-Y 44.7 dB
+on a FlashVSR+ output). The 80 Mbps ceiling lets CQ work below it: on the
+same clip CQ 16 gives 81 Mbps (PSNR-Y 48.7 dB, about the same as without any
+ceiling), CQ 20 49 Mbps (47.1 dB), CQ 24 30 Mbps (45.6 dB). Change it with
+e.g. `--nvenc-options "-maxrate 40M -bufsize 80M"`. `h264_nvenc` and `av1_nvenc`
+showed no such cap and get no ceiling.
+
+Option spellings differ between ffmpeg builds (e.g. `-spatial_aq` vs
+`-spatial-aq`), so the built-in NVENC options are matched against
+`ffmpeg -h encoder=hevc_nvenc`; any the bundled ffmpeg lacks are skipped with a
+warning. A one-second test encode runs before the model is loaded, so encoder
+problems are reported immediately. The input's audio stream is copied as
+before.
+
+`--video-codec libx265` switches to CPU encoding (`--video-preset slow
+--video-quality 16` plus
+`aq-mode=3:aq-strength=0.8:psy-rd=2.0:psy-rdoq=1.0:sao=0:deblock=-1,-1:rc-lookahead=60:bframes=8`).
+x265 at 4K can use several GB of RAM; lower it with e.g.
+`--x265-params "rc-lookahead=20:bframes=4:frame-threads=3"`.
+
+H.264 is available for players without HEVC support, 8-bit 4:2:0 by default:
+`--video-codec h264_nvenc` (`-preset p7 -tune hq -cq 16` and the NVENC options
+above, High profile) or `--video-codec libx264` (`--video-preset slow
+--video-tune film --video-quality 16` plus `aq-mode=3:rc-lookahead=60:bframes=8`;
+extra parameters with `--x264-params`). libx264 also writes 10-bit
+(`--video-pix-fmt yuv420p10le`, High 10), which many hardware decoders cannot
+play; 10-bit `h264_nvenc` needs an RTX 50 series GPU.
+
+`--video-codec av1_nvenc` writes AV1 (Main profile, 10-bit 4:2:0 by default)
+into `.mp4` with `-preset p7 -tune uhq -cq 20` and the NVENC options above;
+it needs an RTX 40 series or newer GPU. AV1 CQ runs from 0 to 63: on a 4K
+FlashVSR+ output, CQ 20 matched the quality of `hevc_nvenc` CQ 16 with its
+bitrate unrestricted (PSNR-Y 48.6 against 48.7 dB) in a 14% smaller file.
+
+`--video-codec libsvtav1` encodes AV1 on the CPU with SVT-AV1 (Main profile,
+10-bit 4:2:0 by default) using `-preset 2 -crf 16` and
+`-svtav1-params tune=0:enable-variance-boost=1` (visual-quality tune, more bits
+for low-contrast areas); `--svtav1-params` appends to or overrides them, and
+`--video-tune` picks `vq`, `psnr`, `ssim`, `ms-ssim` or `vmaf`. The ffmpeg
+bundled with imageio-ffmpeg has no libsvtav1: point `IMAGEIO_FFMPEG_EXE` (in
+`.env`, see below) to an ffmpeg built with it, such as a gyan.dev "full"
+build; FlashVSR+ then uses that ffmpeg for reading the input too (the
+output was bit-identical with ffmpeg 9.0.2 essentials and 9.1 full). Measured
+at 4K on a 16-core / 32-thread CPU, preset 2 encodes about 3 fps on its own
+(preset 3 4.7, preset 4 8 fps) with about 15 cores and 5-6.5 GiB of RAM, so it
+keeps up with inference; SVT-AV1 holds a few dozen frames for its lookahead,
+so the end of each job waits for them (about 23 s at preset 2, 15 s at preset
+3). On one 4K clip, CRF 16 at preset 3 gave 55 Mbps at PSNR-Y 48.0 dB
+(`av1_nvenc` CQ 20: 69 Mbps, 48.6 dB). SVT-AV1's own `Svt[info]` log lines
+(version and settings, printed regardless of ffmpeg's log level) are hidden
+by setting `SVT_LOG=2` (warnings and errors only) unless `SVT_LOG` is already
+set.
+
+`--video-codec ffv1` writes lossless FFV1 version 3 (range coder, large
+context, every frame a keyframe, 24 slices with CRCs) into `.mkv`, 10-bit 4:2:0
+by default (`yuv422p10le` / `yuv444p10le` keep more chroma). It is meant as an
+intermediate for editing or re-encoding: a 4K frame takes about 5 MB, so
+expect several GB per minute. `--video-preset`, `--video-quality` and
+`--video-tune` do not apply.
+
+```bash
+python -m inference.run_stream ... --video-quality 18 --nvenc-options "-bf 3"
+python -m inference.run_stream ... --video-codec libx265 --x265-params "psy-rd=1.5"
+python -m inference.run_stream ... --video-codec libx264 --video-quality 18
+python -m inference.run_stream ... --video-codec ffv1 --video-pix-fmt yuv444p10le
+```
+
+## Console report and progress
+
+`inference.run_stream` prints a sectioned report: **Setup** (GPU, kernels,
+model load time), **Job** (input format and color interpretation, exact frame
+count, output size and path, encoder, warnings), **Inference** (a progress bar
+with frames, fps, elapsed time and ETA, redrawn in place on a terminal and one
+line per chunk otherwise) and **Done** (start / end time, total and inference
+time, fps, output file size, peak VRAM and RAM against the installed amounts,
+and a per-stage timing chart). Colors are used on terminals only; set
+`NO_COLOR` to disable them.
+
+Without `--tile` / `--full-frame` the progress counts the frames through the
+DiT, reported at most every 10 seconds (chunks take about 3 s at FHD): decoded frames only appear once per `--decode-every`
+segment (or at the very end with `auto`), so the bar can reach the total while
+the last segment is still being decoded.
+
+`--progress-json` additionally prints `@@progress {json}` lines (`start`,
+`chunk`, `done` events) for front ends such as the [Batch GUI](gui.md).
+
+## Environment file (`.env`)
+
+Machine-specific environment variables such as `TEMP` go in a `.env` file in
+the repository root, one `KEY=VALUE` per line (`.env` is git-ignored):
+
+```text
+TEMP=D:\Temp
+TMP=%TEMP%
+```
+
+`inference.run_stream`, `inference.cli` and the GUI load it with python-dotenv
+when they start (the GUI's jobs inherit the variables). Values in `.env`
+override the environment (Windows always sets `TEMP` and `TMP`), and `${VAR}` /
+`%VAR%` are expanded in file order. Importing the
+`inference` package does not read it, so host applications are unaffected.
+
+The video is first encoded without audio to a temporary file
+(`.<output name>.<random><ext>`), and the source audio is then muxed into the
+output. That file goes next to the output unless `FLASHVSR_TEMP_VIDEO_DIR`
+names another folder (created when missing), for example:
+
+```text
+FLASHVSR_TEMP_VIDEO_DIR=D:\Temp\flashvsr
+```
+
+`IMAGEIO_FFMPEG_EXE` (an imageio-ffmpeg setting) selects the ffmpeg used for
+reading and writing, e.g. one with libsvtav1 for `--video-codec libsvtav1`:
+
+```text
+IMAGEIO_FFMPEG_EXE=C:\Enc\FFmpeg\bin\ffmpeg.exe
+```
+
+`run_stream` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless
+it is already set (in the environment or `.env`). Without it, PyTorch's cache
+fragments between the DiT and the TensorRT decoder's multi-GiB workspace: at
+4K the reserved VRAM was 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it),
+close enough to 16 GB for Windows to start moving memory to the shared GPU
+memory. Speed and output are unchanged. Set the variable to an empty value to
+use PyTorch's default.
+
+## Options added or changed
+
+These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#cli-options).
+
+| Option | Default | Description |
+|---|---:|---|
+| `--output PATH` | none | Output file path; takes precedence over the two options below. |
+| `--output-dir DIR` | input's folder | Output folder. |
+| `--output-name NAME` | `<input name>-flashvsrp.mp4` | Output file name (the codec's extension, `.mp4` or `.mkv` for FFV1, is added when it has none). |
+| `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8. Untiled sizes that are not multiples of 128 are processed at a larger multiple of 128 and downscaled at the end. |
+| `--benchmark [inference\|encode]` | off | Benchmark mode, nothing is saved (no warm-up or repeated runs). `inference` (also plain `--benchmark`): run everything up to the encoder (color correction, quantization to the codec's bit depth, copy to the host) and drop the frames, leaving out the encoder's share of the run (about 6% faster than an `av1_nvenc` encode at 45 frames). `encode`: also encode with the selected encoder into ffmpeg's null muxer (no file, no audio mux), to include the encoder's cost. |
+| `--full-frame` | off | Process the whole frame without tiling. |
+| `--tile` | off | Enable tiled inference. |
+| `--tile-height N` / `--tile-width N` | `1152` / `2048` | Tile size, multiples of 128. When the output fits in one tile along an axis, that axis is padded to a multiple of 128 and covered by one tile (cropped after blending), so 768x3840 tiles give three full-width tiles for both 16:9 (3840x2160) and 4:3 (2880x2160, padded to 2944) output. |
+| `--tile-auto` | off | Choose the tile size per video: the fewest pixels processed by the DiT and the decoder (tile count x (tile area + decoder sub-tile area), overlaps and padding included), shortest side at least 512, ties to fewer tiles. `--tile-height` / `--tile-width` are ignored. 16:9 4K gets three 768x3840 tiles; 4:3 4K (2880x2160) gets three 1024x2176 tiles, about 10% faster than 2944x768 strips (1.39 vs 1.25 fps, 4K: Performance settings) with less VRAM (7.9 vs 9.1 GiB), because the decoder no longer splits each tile into overlapping 2048-wide sub-tiles. |
+| `--tile-max-pixels N` | `2949120` | Largest tile area (768x3840) `--tile-auto` may choose. |
+| `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
+| `--color-correction-batch N` | `4` | With `--tile` / `--full-frame`: frames per GPU batch of the `--cf` color correction on the merged frames. |
+| `--pin-host-memory/--no-pin-host-memory` | on | With `--tile` / `--full-frame`: keep the caches parked in host RAM in page-locked memory. |
+| `--ffn-chunk-tokens N` | `32768` with `--full-frame`, else `0` | FFN token slab size; `0` disables slabbing (as in the original). Tiles of up to 768x3840 have at most 46080 tokens per chunk, and running them as one slab made the DiT about 4% faster than 32768-token slabs with no change in peak VRAM. With `--dit-quant int8` the slab size does not change the output; with BF16 Linear layers cuBLAS rounds differently by slab size (PSNR about 58 dB). |
+| `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
+| `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
+| `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
+| `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
+| `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
+| `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
+| `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
+| `--input-depth {8,16,auto}` | `8` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
+| `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical); with `--dit-quant int8` also LayerNorm + modulation fused into the INT8 activation quantizer. |
+| `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
+| `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
+| `--lq-proj-dtype {fp16,bf16,int8}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). |
+| `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](performance.md)). |
+| `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
+| `--dit-quant {none,fp8,int8}` | `none` | Experimental quantized Linear layers in the DiT, both with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster) or `fp8` (about 7% faster). |
+| `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the original backends (`auto`, `sdpa`, `block_sparse`, `triton_block_sparse`). |
+| `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). |
+| `--video-preset NAME` | `p7` / `slow` / `2` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265, `0` (slowest)-`13` for libsvtav1. |
+| `--video-quality N` | `16` / `20` | CQ for NVENC (0-51; `av1_nvenc` 0-63, default 20), CRF for x264 / x265, integer CRF 0-63 for libsvtav1 (default 16); lower is higher quality and larger. |
+| `--video-tune NAME` | `uhq` / `hq` / `film` / `none` | NVENC: `hq`, `uhq` (HEVC / AV1 only), `ll`, `ull`, `lossless`; x264: `film`, `grain`, `animation`, ...; x265: `grain`, `psnr`, `ssim`, ...; libsvtav1: `vq` (default), `psnr`, `ssim`, `ms-ssim`, `vmaf`. |
+| `--video-pix-fmt NAME` | per codec | `yuv420p10le` for HEVC / AV1 / FFV1, `yuv420p` for H.264. 10-bit is mapped to `p010le` for NVENC; x264 / x265 / FFV1 also take `yuv422p10le` / `yuv444p10le`, H.264 and FFV1 `yuv444p`. |
+| `--video-threads N` | `32` / `0` | x265 thread pool size (`pools`) and x264 threads (`32`, sized for a 16-core / 32-thread CPU); FFV1 threads (`0`: chosen by ffmpeg). `0` means automatic except for x265. |
+| `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
+| `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
+| `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
+| `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options. |
+| `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`). |
+
+## Attention backends
+
+The original backends (`block_sparse`, `triton_block_sparse`, `--hardware-profile
+generic` for SDPA) are described in the
+[original README](README_ORIGINAL.md#attention-backend-examples). This fork adds:
+
+Try comfy-kitchen's Sol-Attn instead of the learned sparse mask (this fork,
+experimental, see [Speed and memory](performance.md)):
+
+```bash
+python -m inference.run_stream ... \
+    --attn-kernel sol_attn
+```
+
+Use the SageAttention-style INT8 kernel with the learned sparse mask (this
+fork, faster, output changes slightly):
+
+```bash
+python -m inference.run_stream ... \
+    --attn-kernel sage_block_sparse
+```
