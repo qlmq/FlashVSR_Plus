@@ -80,12 +80,41 @@ def tensorrt_available() -> bool:
 class DecoderStep(nn.Module):
     """forward(x, *mems) -> (frame_0..frame_3, *new_mems) for one latent frame."""
 
-    def __init__(self, decoder: nn.Sequential):
+    def __init__(self, decoder: nn.Sequential, split_grow: bool = False):
         super().__init__()
         self.decoder = decoder
         self.mem_index = [i for i, b in enumerate(decoder) if isinstance(b, MemBlock)]
         if any(isinstance(b, TPool) for b in decoder):
             raise ValueError("DecoderStep does not support TPool blocks")
+        # split_grow: each TGrow output frame from its own 1x1 convolution
+        # (the matching rows of the weight) instead of one convolution sliced
+        # by channel. With every convolution in INT8, TensorRT copies those
+        # channel slices (4 x 0.65 ms per step at 2048x768); split, they go.
+        self.grow_parts = nn.ModuleDict()
+        if split_grow:
+            for index, block in enumerate(decoder):
+                if isinstance(block, TGrow):
+                    weight = block.conv.weight.detach()
+                    channels = weight.shape[0] // block.stride
+                    parts = nn.ModuleList()
+                    for k in range(block.stride):
+                        part = nn.Conv2d(weight.shape[1], channels, 1, bias=False).to(weight)
+                        part.weight.data.copy_(weight[k * channels:(k + 1) * channels])
+                        parts.append(part)
+                    self.grow_parts[str(index)] = parts
+
+    def int8_targets(self, targets: dict[str, nn.Conv2d], amax: dict[str, float]):
+        """The INT8 targets and ranges with each split TGrow convolution
+        replaced by its parts (same input, so the same range)."""
+        targets, amax = dict(targets), dict(amax)
+        for index, parts in self.grow_parts.items():
+            name = f"decoder.{index}.conv"
+            if name in targets:
+                del targets[name]
+                for k, part in enumerate(parts):
+                    targets[f"grow_parts.{index}.{k}"] = part
+                    amax[f"grow_parts.{index}.{k}"] = amax[name]
+        return targets, amax
 
     def forward(self, x, *mems):
         state = dict(zip(self.mem_index, mems))
@@ -100,6 +129,10 @@ class DecoderStep(nn.Module):
                     xt = new
                     i += 1
                 elif isinstance(block, TGrow):
+                    if str(i) in self.grow_parts:
+                        for conv in self.grow_parts[str(i)]:
+                            run(i + 1, conv(xt))
+                        return
                     grown = block(xt)
                     n, c, h, w = xt.shape
                     for part in grown.view(n, block.stride * c, h, w).chunk(block.stride, 1):
@@ -206,8 +239,8 @@ class _RangeObserver:
         self._handles = []
 
 
-def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float],
-                     all_layers: bool = False) -> None:
+def _insert_int8_qdq(onnx_path: Path, targets: dict[str, nn.Conv2d],
+                     amax: dict[str, float]) -> None:
     """Rewrite the exported FP16 graph so the INT8 targets run quantized:
     QuantizeLinear/DequantizeLinear on each target's input (per-tensor scale
     from the calibrated range) and an INT8 weight with a per-output-channel
@@ -218,7 +251,6 @@ def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float],
 
     model = onnx.load(str(onnx_path))
     graph = model.graph
-    targets = int8_targets(module, all_layers)
     by_weight = {f"{name}.weight": name for name in targets}
     initializers = {init.name: init for init in graph.initializer}
     # Weights renamed by the exporter are matched by value.
@@ -427,7 +459,8 @@ class TensorRTDecoderRunner:
         precision = "fp16"
         if self.precision != "FP16":
             ranges = json.dumps(self.amax, sort_keys=True).encode()
-            kind = "int8all" if self.int8_all else "int8"
+            # int8all2: TGrow split into per-frame convolutions (DecoderStep).
+            kind = "int8all2" if self.int8_all else "int8"
             precision = f"{kind}-{hashlib.sha1(ranges).hexdigest()[:8]}"
         name = (f"tcdecoder_{width * 8}x{height * 8}_{precision}_{self._fingerprint}_"
                 f"trt{self.trt.__version__}_{gpu}_sm{props.major}{props.minor}_{ENGINE_FORMAT}.plan")
@@ -459,6 +492,9 @@ class TensorRTDecoderRunner:
         path.parent.mkdir(parents=True, exist_ok=True)
         fused = tiny_model.FUSE_CONV_RELU
         layout = getattr(self.module, "use_channels_last", False)
+        # The calibration hooks need the unsplit step (self.step); the
+        # exported one splits the TGrow convolutions for INT8 (all layers).
+        step = DecoderStep(self.module.decoder, split_grow=self.precision == "INT8 (all layers)")
         with tempfile.TemporaryDirectory(dir=path.parent) as temp:
             onnx_path = Path(temp) / "step.onnx"
             try:
@@ -466,14 +502,18 @@ class TensorRTDecoderRunner:
                 tiny_model.FUSE_CONV_RELU = False
                 with torch.inference_mode():
                     torch.onnx.export(
-                        self.step, (x, *mems), str(onnx_path), input_names=names_in,
+                        step, (x, *mems), str(onnx_path), input_names=names_in,
                         output_names=names_out, opset_version=20, dynamo=False,
                     )
             finally:
                 tiny_model.FUSE_CONV_RELU = fused
                 self.module.use_channels_last = layout
             if self.precision != "FP16":
-                _insert_int8_qdq(onnx_path, self.module, self.amax, self.int8_all)
+                targets, amax = step.int8_targets(
+                    int8_targets(self.module, self.int8_all), self.amax
+                )
+                _insert_int8_qdq(onnx_path, targets, amax)
+            del step
             del x, mems
             torch.cuda.empty_cache()
             builder = trt.Builder(self.logger)

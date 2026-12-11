@@ -204,7 +204,12 @@ class TinyDecoder:
         else:
             saved = list(self.module.mem)
         for name, use_parallel in candidates:
-            self.module.mem = [None if x is None else x.to(device) for x in saved]
+            # Page-locked memories (stash buffers) upload asynchronously; a
+            # blocking copy waited for the whole queued GPU work first. The
+            # stash writes back into the same buffers later on this stream.
+            self.module.mem = [
+                None if x is None else x.to(device, non_blocking=x.is_pinned()) for x in saved
+            ]
             try:
                 value = self._decode_chunks(
                     latents, lq_video, device=device, dtype=dtype,
@@ -225,7 +230,7 @@ class TinyDecoder:
             # tensors so the snapshot never aliases the live memory.
             if memory_stash is not None:
                 # The previous contents of each stash buffer were consumed by
-                # the synchronous host->device copies above.
+                # the host->device copies above (earlier on this stream).
                 self.module.mem = [
                     x if not isinstance(x, torch.Tensor) else memory_stash(index, x.detach())
                     for index, x in enumerate(self.module.mem)

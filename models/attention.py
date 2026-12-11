@@ -1,5 +1,6 @@
 # Modified from the original FlashVSR+ (2026): direct KV cache concatenation, RoPE into the
-#   window layout, sol_attn and sage_block_sparse backends (FP16 V cache), fused Q/K/V projection.
+#   window layout, sol_attn and sage_block_sparse backends (FP16 V cache), fused Q/K/V projection,
+#   Q/K RMSNorm inside RoPE, cached prompt K/V, deduplicated prompt keys.
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ import torch.nn.functional as F
 from . import fused_ops
 from .config import AttentionConfig
 from .embeddings import apply_rope_3d, apply_rope_3d_windows
+from .fast_paths import rms_row_scale
 from .attention_backends import (
     build_sparse_layout,
     build_temporal_local_sparse_layout,
@@ -244,13 +246,19 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         # RoPE writes Q/K straight into the window-partitioned layout (one
         # pass instead of rotate + permute copy; bit-identical).
         q_proj, k_proj, v_proj = self._project_qkv(x)
+        # With --fast-norm the Q/K RMSNorm is applied inside the RoPE kernel
+        # (only the per-token rstd is computed first; same values).
+        q_scale = rms_row_scale(self.norm_q, q_proj)
+        k_scale = rms_row_scale(self.norm_k, k_proj) if q_scale is not None else None
         q_windows = apply_rope_3d_windows(
-            self._heads(self.norm_q(q_proj)),
+            self._heads(q_proj if q_scale is not None else self.norm_q(q_proj)),
             runtime.token_shape,
             window,
             temporal_offset=runtime.temporal_offset,
+            norm=None if q_scale is None else (q_scale, self.norm_q.weight),
         )
-        k_heads = self._heads(self.norm_k(k_proj))
+        del q_scale
+        k_heads = self._heads(k_proj if k_scale is not None else self.norm_k(k_proj))
         v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
         k_full = v_full = k_tail = v_tail = None
         if use_cache and runtime.stream_cache is not None:
@@ -273,7 +281,9 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             window,
             temporal_offset=runtime.temporal_offset,
             out=k_tail,
+            norm=None if k_scale is None else (k_scale, self.norm_k.weight),
         )
+        del k_scale
         del k_heads
         v = self._heads(v_proj)
         del q_proj, k_proj, v_proj
@@ -422,7 +432,93 @@ class SlidingLocalSelfAttention(BlockSparseSelfAttention):
         )
 
 
+_COUNT_BIASES: dict = {}
+
+
+def _count_biases(count: int, dtype: torch.dtype) -> list[float]:
+    """Logit biases, exactly representable in ``dtype``, whose exponentials
+    sum to ``count`` as closely as one to three slots allow (a single
+    log(count) rounded to bfloat16 is up to 1.6% off)."""
+    key = (count, dtype)
+    if key in _COUNT_BIASES:
+        return _COUNT_BIASES[key]
+    if count == 1:
+        return [0.0]
+    import math
+
+    target = float(count)
+    bits = torch.arange(-(2 ** 15), 2 ** 15, dtype=torch.int32).to(torch.int16)
+    values = bits.view(dtype).double()
+    values = values[torch.isfinite(values)]
+    values = values[(values > math.log(target) - 6) & (values <= math.log(target))].unique()
+
+    def rounded_log(x: torch.Tensor) -> torch.Tensor:
+        return torch.log(x.clamp_min(1e-30)).to(dtype).double()
+
+    one = rounded_log(torch.tensor(target, dtype=torch.float64))
+    best = (abs(float(one.exp()) - target), [float(one)])
+    rest = target - values.exp()
+    ok = rest > 0
+    second = rounded_log(rest)
+    err = (values.exp() + second.exp() - target).abs().masked_fill(~ok, float("inf"))
+    i = int(err.argmin())
+    if float(err[i]) < best[0]:
+        best = (float(err[i]), [float(values[i]), float(second[i])])
+    if best[0] > 1e-5 * target:
+        small = values[:: max(1, len(values) // 1500)]
+        pair = small[:, None].exp() + small[None, :].exp()
+        rest = target - pair
+        third = rounded_log(rest)
+        err = (pair + third.exp() - target).abs().masked_fill(rest <= 0, float("inf"))
+        i = int(err.argmin())
+        if float(err.flatten()[i]) < best[0]:
+            a, b = divmod(i, len(small))
+            best = (float(err.flatten()[i]), [float(small[a]), float(small[b]), float(third.flatten()[i])])
+    _COUNT_BIASES[key] = best[1]
+    return best[1]
+
+
+_CONTEXT_PLAN: list = []
+
+
+def _context_plan(context: torch.Tensor):
+    """Gather indices and logit bias that attend to each distinct context row
+    once, weighted by how often it occurs (the prompt is 61 tokens padded
+    with 451 identical rows). None when there is little to gain."""
+    if _CONTEXT_PLAN and _CONTEXT_PLAN[0] is context:
+        return _CONTEXT_PLAN[2]
+    plan = None
+    if context.shape[0] == 1:
+        rows = context[0]
+        unique, inverse, counts = torch.unique(
+            rows, dim=0, return_inverse=True, return_counts=True
+        )
+        if unique.shape[0] * 2 <= rows.shape[0]:
+            first = torch.full((unique.shape[0],), rows.shape[0], dtype=torch.long, device=rows.device)
+            first = first.scatter_reduce(
+                0, inverse, torch.arange(rows.shape[0], device=rows.device), "amin"
+            )
+            slots, biases = [], []
+            for row, count in zip(first.tolist(), counts.tolist()):
+                for bias in _count_biases(count, context.dtype):
+                    slots.append(row)
+                    biases.append(bias)
+            while len(slots) % 8:
+                slots.append(slots[0])
+                biases.append(float("-inf"))
+            index = torch.tensor(slots, dtype=torch.long, device=context.device)
+            bias = torch.tensor(biases, dtype=context.dtype, device=context.device)
+            plan = (index, bias.view(1, 1, 1, -1))
+    _CONTEXT_PLAN[:] = [context, None, plan]
+    return plan
+
+
 class CrossAttention(nn.Module):
+    # --cross-attn-dedup: attend to repeated context rows once, with a logit
+    # bias of log(count). Mathematically the same; the result changes by
+    # rounding (relative 7e-4, like flash vs math attention).
+    dedup_context = False
+
     def __init__(self, dim: int, context_dim: int, num_heads: int, eps: float = 1e-6):
         super().__init__()
         self.num_heads = num_heads
@@ -439,13 +535,37 @@ class CrossAttention(nn.Module):
         q = self.norm_q(self.q(x)).view(
             batch, tokens, self.num_heads, self.head_dim
         ).transpose(1, 2)
-        k = self.norm_k(self.k(context)).view(
-            batch, -1, self.num_heads, self.head_dim
-        ).transpose(1, 2)
-        v = self.v(context).view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        mask = None if context_mask is None else context_mask[:, None, None, :].bool()
+        k, v, bias = self._context_kv(context, context_mask)
+        if bias is not None:
+            mask = bias.expand(batch, self.num_heads, tokens, -1)
+        else:
+            mask = None if context_mask is None else context_mask[:, None, None, :].bool()
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.o(out.transpose(1, 2).reshape(batch, tokens, dim))
+
+    def _context_kv(self, context: torch.Tensor, context_mask: torch.Tensor | None):
+        """K/V of the context, kept while the same context tensor comes back
+        (every chunk and tile of a job; DiT.forward_stream embeds it once)."""
+        cached = getattr(self, "_context_cache", None)
+        if (
+            cached is not None and cached[0] is context and cached[2] is context_mask
+        ):
+            return cached[3:]
+        bias = None
+        source = context
+        if self.dedup_context and context_mask is None and not torch.is_grad_enabled():
+            plan = _context_plan(context)
+            if plan is not None:
+                index, bias = plan
+                source = context.index_select(1, index)
+        batch = source.shape[0]
+        k = self.norm_k(self.k(source)).view(
+            batch, -1, self.num_heads, self.head_dim
+        ).transpose(1, 2)
+        v = self.v(source).view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        if not torch.is_grad_enabled():
+            self._context_cache = (context, None, context_mask, k, v, bias)
+        return k, v, bias
 
 
 def build_self_attention(dim: int, num_heads: int, config: AttentionConfig, eps: float):

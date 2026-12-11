@@ -272,6 +272,27 @@ instead of 1.90 ms. Together with the cross-attention residual add above,
 4K: Performance runs about 1.2% faster (DiT 23.6 → 23.0 s) and 4K: Balanced
 about 0.9% (DiT 35.6 → 35.2 s), 90 frames, `--benchmark`, two rounds.
 
+With `--fast-norm`, the self-attention's Q/K RMSNorm runs inside the RoPE
+kernel: a small kernel computes each token's scale first, and the RoPE kernel
+normalizes Q/K as it reads them, with the same two roundings as the fused
+RMSNorm kernel (bit-identical). This saves writing and re-reading Q and K
+once per layer (RMSNorm + RoPE kernels 661 → 538 ms per 45 frames at 4K).
+
+The prompt is the same for every chunk and tile, so the DiT embeds it once
+per job and each cross-attention layer keeps its K/V instead of projecting
+the 512 prompt tokens again every chunk (bit-identical).
+
+Host-to-device uploads of the LQ windows, the color-correction reference and
+the decoder's temporal memories no longer wait for the GPU queue. The pinned
+staging buffers used to be reused after waiting for an event recorded on the
+compute stream (or the memories were copied with a blocking call), so the CPU
+waited until all queued GPU work had finished and the GPU then idled while
+the next window was gathered (about 37 ms per 4-frame color batch at 4K). The
+copies now run on their own stream into two alternating buffers. Together
+with the two items above, 4K: Performance runs about 1% faster and 4K:
+Balanced about 0.4% (90 frames, `--benchmark`, two rounds against the
+previous version); all outputs are bit-identical.
+
 ## Speed-first options (Fastest presets)
 
 These trade visible quality for speed. All are off by default; the GUI's
@@ -299,11 +320,25 @@ convolution to INT8 like `--decoder-int8`, including the head and the
 full-resolution layers that carry the pixel detail. It has its own
 calibration file (`tcdecoder_int8all_ranges_*.json`, made by the first job)
 and engines. Its output is 39.6 dB PSNR against `--decoder-int8` (32.5 dB
-against an FP32 decode), visibly softer.
+against an FP32 decode), visibly softer. With every convolution in INT8,
+TensorRT copied the channel slices that split the TGrow convolution's output
+into frames, so that convolution is exported as one 1x1 convolution per
+output frame: the engine step takes 50.7 instead of 53.3 ms at 2048x768
+(71.7 vs 75.4 at 1920x1152) with bit-identical engine outputs.
 
 `--sparse-topk-ratio 1.5` (default 2.5) lets the 5 sparse attention layers
 attend to fewer key blocks: the DiT took 19.6 instead of 20.9 s for 45 frames
 and the output is 59.2 dB PSNR against the default (lowest frame 41.4 dB).
+
+`--cross-attn-dedup` attends to each distinct prompt token once. The prompt
+is 61 tokens padded with 451 identical rows; the padding row is kept once
+with a logit bias of log(451), so the cross-attention sees 64 keys instead
+of 512. The bias is split over up to three slots whose exponentials sum to
+the count within 1e-5 (a single log(451) rounded to BF16 is 1.6% off). It
+is the same computation up to rounding, but the differences build up over
+the layers and chunks: 52.4 dB PSNR against the default (4K: Performance
+settings, 29 frames). The DiT took 19.5 instead of 20.1 s for 90 frames
+(4K: Fastest settings, about 1.5% faster, two rounds).
 
 Not added: the LQ projection's convolutions through TensorRT FP16 (about 10%
 faster than PyTorch FP16, but slower than `--lq-proj-dtype int8`), and

@@ -263,6 +263,14 @@ def build_parser() -> argparse.ArgumentParser:
              "(about 7%% slower); auto = 16 for sources above 8 bits, else 8 (default: 8)",
     )
     parser.add_argument(
+        "--cross-attn-dedup",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="attend to each distinct prompt token once in cross-attention, weighting "
+             "repeated (padding) tokens by their count: 64 keys instead of 512; the same "
+             "math, but the result differs by rounding (default: false)",
+    )
+    parser.add_argument(
         "--fast-norm",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -677,6 +685,11 @@ def main() -> None:
             kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
         else:
             kernels.append("RMSNorm standard")
+        if args.cross_attn_dedup:
+            from models.attention import CrossAttention
+
+            CrossAttention.dedup_context = True
+            kernels.append(f"cross-attention {console.paint('deduplicated prompt', '32')}")
         from inference.decoders import tiny_model
 
         tiny_model.FUSE_CONV_RELU = args.decoder_fusion

@@ -284,20 +284,37 @@ class TiledStreamRunner(StreamRunner):
         it from pageable memory (and converting on the CPU) took about 4x
         longer than staging it in a reused page-locked buffer and converting
         on the GPU. Bit-identical: lq_to does the same arithmetic on device.
+
+        The upload runs on its own stream into one of two alternating
+        buffers: waiting before reusing a buffer then waits only for that
+        copy, not for the color correction queued ahead of it on the compute
+        stream (that wait emptied the GPU queue every batch, about 37 ms of
+        idle GPU per 4 frames at 4K).
         """
         if host is None or device.type != "cuda" or reference.device.type != "cpu":
             return lq_to(reference, device=device, dtype=torch.float32)
+        if getattr(self, "_reference_stream", None) is None:
+            self._reference_stream = torch.cuda.Stream(device)
+            self._reference_copied = [None, None]
+            self._reference_slot = 0
+        slot = self._reference_slot = 1 - self._reference_slot
         shape = (*reference.shape[:2], batch, *reference.shape[3:])
         staging = host.get(
-            ("color_reference",), torch.empty(shape, dtype=reference.dtype, device="meta")
+            ("color_reference", slot), torch.empty(shape, dtype=reference.dtype, device="meta")
         )[:, :, :reference.shape[2]]
-        if getattr(self, "_reference_copied", None) is not None:
-            # The previous batch's upload must finish before the buffer is reused.
-            self._reference_copied.synchronize()
+        if self._reference_copied[slot] is not None:
+            # This buffer's previous upload must finish before it is reused.
+            self._reference_copied[slot].synchronize()
         staging.copy_(reference)
-        on_device = staging.to(device, non_blocking=True)
-        self._reference_copied = torch.cuda.Event()
-        self._reference_copied.record()
+        stream = self._reference_stream
+        with torch.cuda.stream(stream):
+            on_device = staging.to(device, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record(stream)
+        self._reference_copied[slot] = copied
+        current = torch.cuda.current_stream(device)
+        current.wait_event(copied)
+        on_device.record_stream(current)
         return lq_to(on_device, device=device, dtype=torch.float32)
 
     @torch.inference_mode()

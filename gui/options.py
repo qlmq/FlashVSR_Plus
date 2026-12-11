@@ -473,6 +473,13 @@ OPTIONS: tuple[Option, ...] = (
                        "spatial-grid units.",
            quality="Smaller changes the output", speed="About 2% (within the noise)",
            vram=NO_CHANGE, ram=NO_CHANGE),
+    Option("cross_attn_dedup", "Deduplicate prompt", "Attention range", "bool", False,
+           "--cross-attn-dedup",
+           description="Cross-attention attends to each distinct prompt token once: the 451 "
+                       "identical padding tokens become one key weighted by their count (64 "
+                       "keys instead of 512).",
+           quality="The same math, but rounding differs: PSNR 52.4 dB",
+           speed="About 1.5% faster (4K: Fastest)", vram=NEGLIGIBLE, ram=NO_CHANGE),
     Option("kv_cache_blocks", "KV cache blocks", "Attention range", "int", 3,
            "--kv-cache-blocks",
            description="Temporal KV cache length of the 5 original layers, in 2-frame latent "

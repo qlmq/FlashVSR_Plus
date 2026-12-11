@@ -171,9 +171,10 @@ _BALANCED = {"dit_quant": "int8", "decoder_tensorrt": True, "decoder_int8": True
              "attn_kernel": "sage_block_sparse"}
 # "Fastest": everything that makes it faster, whatever it costs in quality
 # (all of it visible): W4A4 DiT layers, every decoder convolution in INT8 and
-# a smaller top-k budget for the 5 sparse attention layers.
+# a smaller top-k budget for the 5 sparse attention layers and the prompt's
+# padding tokens attended to as one in cross-attention.
 _FASTEST = {**_PERFORMANCE, "dit_quant": "w4a4", "decoder_int8_all": True,
-            "sparse_topk_ratio": 1.5}
+            "sparse_topk_ratio": 1.5, "cross_attn_dedup": True}
 _FULL_FRAME_4K = {"height": 2160, "split": "full_frame"}
 # Tile size chosen per video for the fewest processed pixels (at most
 # 768x3840): 3 full-width 768-row tiles for 16:9, the fastest measured layout

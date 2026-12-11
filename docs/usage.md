@@ -29,14 +29,14 @@ python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --kv-cache-blocks 1
 
 # Speed first, visibly lower quality (the GUI's 4K: Fastest preset): the
-# above plus INT4 DiT layers, every decoder convolution in INT8 and a smaller
-# sparse-attention budget
+# above plus INT4 DiT layers, every decoder convolution in INT8, a smaller
+# sparse-attention budget and a deduplicated prompt in cross-attention
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-auto --dit-quant w4a4 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
     --decoder-int8 --decoder-int8-all --lq-proj-dtype int8 --input-depth auto \
     --attn-kernel sage_block_sparse \
-    --kv-cache-blocks 1 --sparse-topk-ratio 1.5
+    --kv-cache-blocks 1 --sparse-topk-ratio 1.5 --cross-attn-dedup
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -292,6 +292,7 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
 | `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
 | `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
+| `--cross-attn-dedup` | off | Attend to each distinct prompt token once (the 451 padding tokens as one, weighted by their count); about 1.5% faster, PSNR 52 dB. |
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
 | `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
 | `--input-depth {8,16,auto}` | `8` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |

@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): KV cache offload to reusable pinned buffers, H2D
-#   prefetch, GPU-resident layers, row-major residual stream.
+#   prefetch, GPU-resident layers, row-major residual stream, prompt embedded once per job.
 from __future__ import annotations
 
 import copy
@@ -170,7 +170,16 @@ class FlashVSRDiT(nn.Module):
             sinusoidal_embedding_1d(self.freq_dim, timestep).to(dtype=x.dtype)
         )
         time_modulation = self.time_projection(time_embedding).unflatten(1, (6, self.dim))
-        context = self.text_embedding(context)
+        # The prompt is the same tensor for every chunk and tile: embed it
+        # once and hand the cross-attention layers the same object, so they
+        # can keep its K/V too (see CrossAttention._context_kv). Same values.
+        cached = getattr(self, "_context_cache", None)
+        if cached is not None and cached[0] is context:
+            context = cached[2]
+        else:
+            source = context
+            context = self.text_embedding(context)
+            self._context_cache = (source, None, context)
         x, token_shape = self.patchify(x)
         # patchify returns a channels-first view. Without this copy every
         # residual tensor inherits that layout, so the fused Triton

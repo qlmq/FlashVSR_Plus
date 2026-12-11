@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): fused Triton RoPE, slab-wise RoPE tables.
+# Modified from the original FlashVSR+ (2026): fused Triton RoPE (optionally with the Q/K
+#   RMSNorm), slab-wise RoPE tables.
 from __future__ import annotations
 
 import math
@@ -138,8 +139,9 @@ if triton is not None:
         heads, tokens,
         sxb, sxh, sxn, sob, soh, son,
         grid_h, grid_w, win_f, win_h, win_w,
+        rs_ptr, w_ptr,
         HALF: tl.constexpr, BLOCK_N: tl.constexpr, WINDOWED: tl.constexpr,
-        DOUBLE_FLOAT: tl.constexpr,
+        DOUBLE_FLOAT: tl.constexpr, NORM: tl.constexpr,
     ):
         pid_bh = tl.program_id(0)
         pid_n = tl.program_id(1)
@@ -166,10 +168,23 @@ if triton is not None:
         o_offsets = b * sob + h * soh + out_n[:, None] * son + 2 * pair[None, :]
         t_offsets = n[:, None] * HALF + pair[None, :]
         dtype = out_ptr.dtype.element_ty
+        a_raw = tl.load(x_ptr + x_offsets, mask=mask, other=0.0)
+        b_raw = tl.load(x_ptr + x_offsets + 1, mask=mask, other=0.0)
+        if NORM:
+            # RMSNorm on the way in, with the rounding steps of the fused
+            # --fast-norm kernel: rnd(x * rstd), then rnd(that * weight).
+            # rs_ptr: [B * tokens] float32 rstd; w_ptr: the [H * D] weight.
+            xdt = x_ptr.dtype.element_ty
+            rs = tl.load(rs_ptr + b * tokens + n, mask=n < tokens, other=0.0)[:, None]
+            channel = h * (2 * HALF) + 2 * pair[None, :]
+            wa = tl.load(w_ptr + channel).to(tl.float32)
+            wb = tl.load(w_ptr + channel + 1).to(tl.float32)
+            a_raw = ((a_raw.to(tl.float32) * rs).to(xdt).to(tl.float32) * wa).to(xdt)
+            b_raw = ((b_raw.to(tl.float32) * rs).to(xdt).to(tl.float32) * wb).to(xdt)
         if DOUBLE_FLOAT:
             # cos_ptr: [tokens, HALF, 4] float32 (cos hi, cos lo, sin hi, sin lo).
-            a = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float32)
-            b2 = tl.load(x_ptr + x_offsets + 1, mask=mask, other=0.0).to(tl.float32)
+            a = a_raw.to(tl.float32)
+            b2 = b_raw.to(tl.float32)
             t4 = t_offsets * 4
             c1 = tl.load(cos_ptr + t4, mask=mask, other=0.0)
             c2 = tl.load(cos_ptr + t4 + 1, mask=mask, other=0.0)
@@ -196,8 +211,8 @@ if triton is not None:
             tl.store(out_ptr + o_offsets, out_first.to(dtype), mask=mask)
             tl.store(out_ptr + o_offsets + 1, out_second.to(dtype), mask=mask)
         else:
-            first = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float64)
-            second = tl.load(x_ptr + x_offsets + 1, mask=mask, other=0.0).to(tl.float64)
+            first = a_raw.to(tl.float64)
+            second = b_raw.to(tl.float64)
             cos = tl.load(cos_ptr + t_offsets, mask=mask, other=0.0)
             sin = tl.load(sin_ptr + t_offsets, mask=mask, other=0.0)
             out_first = first * cos - second * sin
@@ -245,6 +260,7 @@ def _fused_rope(
     shape: tuple[int, int, int] | None = None,
     window: tuple[int, int, int] | None = None,
     out: torch.Tensor | None = None,
+    norm: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     batch, heads, tokens, dim = x.shape
     windowed = window is not None
@@ -271,8 +287,9 @@ def _fused_rope(
         x.stride(0), x.stride(1), x.stride(2),
         output.stride(0), output.stride(1), output.stride(2),
         grid_h, grid_w, win_f, win_h, win_w,
+        norm[0] if norm is not None else x, norm[1] if norm is not None else x,
         HALF=dim // 2, BLOCK_N=block_n, WINDOWED=windowed, DOUBLE_FLOAT=double_float,
-        enable_fp_fusion=False,
+        NORM=norm is not None, enable_fp_fusion=False,
     )
     return output
 
@@ -284,8 +301,13 @@ def apply_rope_3d_windows(
     *,
     temporal_offset: int = 0,
     out: torch.Tensor | None = None,
+    norm: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """RoPE followed by 3D-window partitioning, as one pass when possible.
+
+    ``norm`` = (rstd, weight) applies the fused RMSNorm first (see
+    ``fast_paths.rms_row_scale``): ``rstd`` is [B * tokens] float32, ``weight``
+    the [H * D] norm weight; same values as normalizing ``x`` beforehand.
 
     Returns ``[B, H, num_blocks, block_tokens, D]``, identical to
     ``partition_heads(apply_rope_3d(x, ...), shape, window)[0]``. The token
@@ -301,9 +323,16 @@ def apply_rope_3d_windows(
     cos_table, sin_table = _rope_tables(shape, dim, x.device, temporal_offset)
     if _fused_rope_available(x, cos_table) and (out is None or out.dtype == x.dtype):
         target = None if out is None else out.view(batch, heads, tokens, dim)
-        output = _fused_rope(x, cos_table, sin_table, shape=shape, window=window, out=target)
+        output = _fused_rope(x, cos_table, sin_table, shape=shape, window=window, out=target,
+                             norm=norm)
         return output.view(batch, heads, blocks, tokens // blocks, dim)
     from .attention_backends.sparse import partition_heads
+
+    if norm is not None:
+        rstd, weight = norm
+        scale = rstd.view(batch, 1, tokens, 1)
+        x = ((x.float() * scale).to(x.dtype).float()
+             * weight.view(1, heads, 1, dim).float()).to(x.dtype)
 
     result = partition_heads(
         apply_rope_3d(x, shape, temporal_offset=temporal_offset), shape, window

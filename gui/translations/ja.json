@@ -411,5 +411,9 @@
   "{name}: settings error ({problems})": "{name}: 設定エラー（{problems}）",
   "{time} left": "残り {time}",
   "{time} left (until {clock})": "残り {time}（{clock} 終了予定）",
-  "{total} (inference {inference})": "{total}（推論 {inference}）"
+  "{total} (inference {inference})": "{total}（推論 {inference}）",
+  "About 1.5% faster (4K: Fastest)": "約 1.5% 速い（4K: Fastest）",
+  "Cross-attention attends to each distinct prompt token once: the 451 identical padding tokens become one key weighted by their count (64 keys instead of 512).": "cross-attention でプロンプトの同じトークンを 1 回だけ参照します。同一の 451 個のパディングトークンを個数で重み付けした 1 つのキーにまとめます（キーは 512 個ではなく 64 個）。",
+  "Deduplicate prompt": "プロンプトの重複をまとめる",
+  "The same math, but rounding differs: PSNR 52.4 dB": "計算は同じだが丸めが変わる: PSNR 52.4dB"
 }

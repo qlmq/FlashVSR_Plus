@@ -80,29 +80,45 @@ class _PinnedStaging:
     from a HostBufferPool (exact size, freed when it grows) rather than the
     caching host allocator, which rounds up to powers of two and keeps
     outgrown blocks.
+
+    Two buffers alternate and the copies run on their own stream, so the
+    wait before reusing a buffer covers only its copy. An event on the
+    compute stream made the CPU wait until all queued GPU work had finished,
+    leaving the GPU idle while the next window was gathered.
     """
 
     def __init__(self):
         self.pool = HostBufferPool()
-        self.buffer: torch.Tensor | None = None
-        self.copied: torch.cuda.Event | None = None
+        self.buffers: list[torch.Tensor | None] = [None, None]
+        self.copied: list[torch.cuda.Event | None] = [None, None]
+        self.slot = 0
+        self.stream: torch.cuda.Stream | None = None
 
     def upload(self, value: torch.Tensor, device: torch.device) -> torch.Tensor:
         nbytes = value.numel() * value.element_size()
-        if self.copied is not None:
-            # The previous upload must finish before the buffer is rewritten.
-            self.copied.synchronize()
-        if self.buffer is None or self.buffer.numel() < nbytes:
-            self.buffer = None
-            self.buffer = self.pool.get(
-                "lq_upload", torch.empty(nbytes, dtype=torch.uint8, device="meta")
+        slot = self.slot = 1 - self.slot
+        if self.copied[slot] is not None:
+            # This buffer's previous upload must finish before it is rewritten.
+            self.copied[slot].synchronize()
+        buffer = self.buffers[slot]
+        if buffer is None or buffer.numel() < nbytes:
+            self.buffers[slot] = None
+            buffer = self.buffers[slot] = self.pool.get(
+                ("lq_upload", slot), torch.empty(nbytes, dtype=torch.uint8, device="meta")
             )
-        staging = self.buffer[:nbytes].view(value.dtype).view(value.shape)
+        staging = buffer[:nbytes].view(value.dtype).view(value.shape)
         staging.copy_(value)
-        result = torch.empty(value.shape, dtype=value.dtype, device=device)
-        result.copy_(staging, non_blocking=True)
-        self.copied = torch.cuda.Event()
-        self.copied.record()
+        if self.stream is None:
+            self.stream = torch.cuda.Stream(device)
+        current = torch.cuda.current_stream(device)
+        with torch.cuda.stream(self.stream):
+            # Allocated on the copy stream, handed to the compute stream.
+            result = torch.empty(value.shape, dtype=value.dtype, device=device)
+            result.copy_(staging, non_blocking=True)
+            copied = self.copied[slot] = torch.cuda.Event()
+            copied.record(self.stream)
+        current.wait_event(copied)
+        result.record_stream(current)
         return result
 
 

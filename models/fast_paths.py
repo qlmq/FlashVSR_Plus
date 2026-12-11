@@ -41,6 +41,40 @@ if triton is not None:
         tl.store(out_ptr + row * cols + col, out, mask=mask)
 
 
+    @triton.jit
+    def _rms_scale_kernel(x_ptr, out_ptr, cols, x_row_stride, eps, BLOCK: tl.constexpr):
+        # The statistics of _rmsnorm_kernel (same reduction), rstd only.
+        row = tl.program_id(0).to(tl.int64)
+        col = tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + row * x_row_stride + col, mask=col < cols, other=0.0).to(tl.float32)
+        mean = tl.sum(x * x, axis=0) / cols
+        tl.store(out_ptr + row, tl.math.rsqrt(mean + eps))
+
+
+def rms_row_scale(norm, x: torch.Tensor) -> torch.Tensor | None:
+    """The per-row ``rsqrt(mean(x^2) + eps)`` of the --fast-norm RMSNorm, for
+    kernels that apply the norm while reading ``x`` (same values as
+    ``norm(x)``). None unless --fast-norm is on and ``x`` is supported."""
+    from .attention import RMSNorm
+
+    if (
+        triton is None or RMSNorm.forward is not _fast_rmsnorm_forward or not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16) or norm.weight.dtype != x.dtype
+        or x.ndim != 3 or x.stride(-1) != 1 or x.shape[-1] > 16384
+    ):
+        return None
+    batch, rows, cols = x.shape
+    if batch != 1:
+        return None
+    out = torch.empty(rows, dtype=torch.float32, device=x.device)
+    if rows:
+        _rms_scale_kernel[(rows,)](
+            x, out, cols, x.stride(1), norm.eps,
+            BLOCK=triton.next_power_of_2(cols), num_warps=4, enable_fp_fusion=False,
+        )
+    return out
+
+
 def _fast_rmsnorm_forward(self, x: torch.Tensor) -> torch.Tensor:
     weight = self.weight
     if (
