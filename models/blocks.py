@@ -72,8 +72,9 @@ class DiTBlock(nn.Module):
         # --fast-norm with --dit-quant int8: LayerNorm + modulation run inside the INT8
         # quantizer of the following Linear (models.int8_norm).
         fuse = getattr(self, "int8_layernorm_fusion", False)
+        bits = getattr(self, "quant_bits", 8)  # 4 with --dit-quant w4a4
         attention_input = (
-            fuse and quantize_layernorm(x, self.norm1, shift_msa, scale_msa)
+            fuse and quantize_layernorm(x, self.norm1, shift_msa, scale_msa, bits=bits)
         ) or fused_ops.modulate(self.norm1(x), shift_msa, scale_msa)
         if hasattr(self.self_attn, "forward_stream"):
             attention_output, next_cache = self.self_attn.forward_stream(
@@ -82,11 +83,24 @@ class DiTBlock(nn.Module):
         else:
             attention_output = self.self_attn(attention_input, runtime)
             next_cache = None
-        x = fused_ops.gated_residual(x, gate_msa, attention_output)
+        cross_input = None
+        if fuse:
+            # The gated self-attention residual is added inside the
+            # cross-attention input's LayerNorm + INT8 quantizer (same bits
+            # as fused_ops.gated_residual).
+            summed = torch.empty_like(x)
+            cross_input = quantize_layernorm(
+                x, self.norm3, residual=attention_output, gate=gate_msa, out=summed, bits=bits
+            )
+            if cross_input is not None:
+                x = summed
+            del summed
+        if cross_input is None:
+            x = fused_ops.gated_residual(x, gate_msa, attention_output)
+            cross_input = (fuse and quantize_layernorm(x, self.norm3, bits=bits)) or self.norm3(x)
         del attention_output
-        cross = self.cross_attn(
-            (fuse and quantize_layernorm(x, self.norm3)) or self.norm3(x), context, context_mask
-        )
+        cross = self.cross_attn(cross_input, context, context_mask)
+        del cross_input
         chunk_tokens = runtime.stream_ffn_chunk_tokens
         chunked = chunk_tokens is not None and x.shape[1] > chunk_tokens
         if fuse and not chunked:
@@ -94,7 +108,7 @@ class DiTBlock(nn.Module):
             # LayerNorm + INT8 quantizer (same bits as ``x + cross``).
             summed = torch.empty_like(x)
             activation = quantize_layernorm(
-                x, self.norm2, shift_mlp, scale_mlp, residual=cross, out=summed
+                x, self.norm2, shift_mlp, scale_mlp, residual=cross, out=summed, bits=bits
             )
             if activation is not None:
                 del cross
@@ -107,7 +121,7 @@ class DiTBlock(nn.Module):
                 slab = summed[:, start:stop]
                 activation = quantize_layernorm(
                     x[:, start:stop], self.norm2, shift_mlp, scale_mlp,
-                    residual=cross[:, start:stop], out=slab,
+                    residual=cross[:, start:stop], out=slab, bits=bits,
                 )
                 if activation is None:
                     break
@@ -133,7 +147,7 @@ class DiTBlock(nn.Module):
                 stop = min(start + chunk_tokens, x.shape[1])
                 slab = x[:, start:stop]
                 part = self.ffn(
-                    (fuse and quantize_layernorm(slab, self.norm2, shift_mlp, scale_mlp))
+                    (fuse and quantize_layernorm(slab, self.norm2, shift_mlp, scale_mlp, bits=bits))
                     or fused_ops.modulate(self.norm2(slab), shift_mlp, scale_mlp)
                 )
                 fused_ops.gated_residual(
@@ -142,7 +156,7 @@ class DiTBlock(nn.Module):
                 del part
             return output, next_cache
         ffn_output = self.ffn(
-            (fuse and quantize_layernorm(x, self.norm2, shift_mlp, scale_mlp))
+            (fuse and quantize_layernorm(x, self.norm2, shift_mlp, scale_mlp, bits=bits))
             or fused_ops.modulate(self.norm2(x), shift_mlp, scale_mlp)
         )
         return fused_ops.gated_residual(x, gate_mlp, ffn_output), next_cache

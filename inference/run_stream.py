@@ -298,6 +298,15 @@ def build_parser() -> argparse.ArgumentParser:
              "INT8 engines are built and used from the next job on (default: false)",
     )
     parser.add_argument(
+        "--decoder-int8-all",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="with --decoder-tensorrt: run every decoder convolution as INT8, including the "
+             "full-resolution layers; faster than --decoder-int8 but visibly softer (about "
+             "32.5 dB against FP32). Calibrated like --decoder-int8, with its own ranges "
+             "(default: false)",
+    )
+    parser.add_argument(
         "--lq-proj-dtype",
         choices=("fp16", "bf16", "int8"),
         default="bf16",
@@ -317,12 +326,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dit-quant",
-        choices=("none", "fp8", "int8"),
+        choices=("none", "fp8", "int8", "w4a4"),
         default="none",
         help="run the DiT's 240 large Linear layers as quantized GEMMs (experimental, "
              "both save about 1.2 GiB of VRAM). int8: comfy-kitchen INT8 GEMMs (ConvRot, "
              "per-channel weights; about 17%% faster, PSNR about 47 dB). fp8: e4m3 GEMMs "
-             "(Ada or newer; about 7%% faster, PSNR about 46 dB) (default: none)",
+             "(Ada or newer; about 7%% faster, PSNR about 46 dB). w4a4: INT4 weights and "
+             "activations (Ampere or newer; GEMMs 10-15%% faster than int8, visibly noisier, "
+             "PSNR about 38 dB) (default: none)",
     )
     parser.add_argument(
         "--progress-json",
@@ -586,6 +597,7 @@ def main() -> None:
         decoder_dtype=args.decoder_dtype,
         decoder_tensorrt=args.decoder_tensorrt,
         decoder_int8=args.decoder_int8,
+        decoder_int8_all=args.decoder_int8_all,
         tiling=TilingConfig(
             enabled=args.tile or args.full_frame,
             full_frame=args.full_frame,
@@ -670,11 +682,13 @@ def main() -> None:
         tiny_model.FUSE_CONV_RELU = args.decoder_fusion
         if args.decoder_tensorrt:
             precision = "FP16"
-            if args.decoder_int8:
+            if args.decoder_int8 or args.decoder_int8_all:
                 from inference.decoders.trt_engine import int8_calibrated
 
-                calibrated = int8_calibrated(pipeline.bundle.decoder.module)
-                precision = "INT8" if calibrated else "FP16 (calibrating INT8)"
+                calibrated = int8_calibrated(pipeline.bundle.decoder.module,
+                                             all_layers=args.decoder_int8_all)
+                kind = "INT8 (all layers)" if args.decoder_int8_all else "INT8"
+                precision = kind if calibrated else f"FP16 (calibrating {kind})"
             kernels.append(f"decoder {console.paint('TensorRT ' + precision, '32')}")
         else:
             kernels.append(
@@ -704,6 +718,19 @@ def main() -> None:
                     kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
                 else:
                     warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
+        if args.dit_quant == "w4a4":
+            from models.fast_paths import convert_dit_linears_to_w4a4
+
+            converted = convert_dit_linears_to_w4a4(pipeline.bundle.denoiser)
+            kernels.append(console.paint(f"W4A4 {converted} DiT Linear layers (experimental)", "33"))
+            if args.fast_norm:
+                from models.int8_norm import enable_int8_layernorm_fusion
+
+                problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
+                if problem is None:
+                    kernels.append(f"LayerNorm+INT4 quantize {console.paint('fused (Triton)', '32')}")
+                else:
+                    warnings.append(f"LayerNorm is not fused into the INT4 quantizer: {problem}")
         if args.dit_quant == "fp8":
             from models.fast_paths import convert_dit_linears_to_fp8
 

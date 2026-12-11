@@ -28,8 +28,7 @@ fork runs it on a 16 GB GPU and adds:
   `--full-frame` (the whole frame, KV caches parked in host RAM), with color
   correction on the merged frame and no intermediate files.
 - **Faster:** fused Triton kernels, INT8 DiT layers and attention, a TensorRT
-  decoder and a pipelined I/O path. With the `4K: Performance` preset, long
-  1080p videos upscale to 4K at about 1.3-1.5 fps on an RTX 4070 Ti SUPER.
+  decoder and a pipelined I/O path (see [Speed and memory](docs/performance.md)).
 - **Correct input colors** (the stream's own YUV matrix, range and chroma
   siting; anamorphic DVDs keep their aspect) and 16-bit input for 10/12-bit
   sources.
@@ -77,7 +76,7 @@ See [Installation](docs/installation.md) for details.
 ## Batch GUI
 
 Drop videos or folders onto the job list, pick a processing preset (`4K` /
-`FHD`, each in `Quality`, `Balanced` or `Performance`) and an encoding preset,
+`FHD`, each in `Quality`, `Balanced`, `Performance` or `Fastest`) and an encoding preset,
 and start the queue. Every job runs in its own process and keeps its own
 settings; hovering over an option shows its CLI option and how it changes
 quality, speed, VRAM and RAM. The GUI is in English and can be translated

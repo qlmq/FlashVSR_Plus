@@ -28,6 +28,7 @@ class TinyDecoder:
         channels_last: bool = True,
         tensorrt: bool = False,
         tensorrt_int8: bool = False,
+        tensorrt_int8_all: bool = False,
     ):
         if not hasattr(module, "decode_video"):
             raise TypeError("Tiny decoder module must expose decode_video")
@@ -58,6 +59,7 @@ class TinyDecoder:
         # TensorRT replaces the serial executor; it is attached by prepare().
         self.tensorrt = bool(tensorrt)
         self.tensorrt_int8 = bool(tensorrt_int8)
+        self.tensorrt_int8_all = bool(tensorrt_int8_all)
         self.tensorrt_runner = None
 
     def prepare(self, height: int, width: int, log=None) -> str:
@@ -77,7 +79,8 @@ class TinyDecoder:
                 if log is not None:
                     log("Warning: TensorRT is not installed; the decoder runs in PyTorch")
                 return "PyTorch"
-            self.tensorrt_runner = TensorRTDecoderRunner(self.module, int8=self.tensorrt_int8)
+            self.tensorrt_runner = TensorRTDecoderRunner(
+                self.module, int8=self.tensorrt_int8, int8_all=self.tensorrt_int8_all)
             self.module.step_runner = self.tensorrt_runner
         if log is not None:
             self.tensorrt_runner.log = log

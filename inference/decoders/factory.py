@@ -23,4 +23,5 @@ def build_decoder(config: DecoderConfig, module):
         channels_last=config.tiny_decoder_channels_last,
         tensorrt=config.tensorrt,
         tensorrt_int8=config.tensorrt_int8,
+        tensorrt_int8_all=config.tensorrt_int8_all,
     )

@@ -56,6 +56,8 @@ class DecoderConfig:
     tensorrt: bool = False
     # With tensorrt: INT8 for the MemBlock convolutions (calibrated once).
     tensorrt_int8: bool = False
+    # With tensorrt: INT8 for every decoder convolution (faster, lossy).
+    tensorrt_int8_all: bool = False
     decode_every: int | str = "auto"
 
     def validate(self) -> None:

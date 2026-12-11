@@ -179,6 +179,81 @@ class Int8Linear(nn.Module):
         return out.reshape(*shape[:-1], self.out_features)
 
 
+class Int4Linear(nn.Module):
+    """Linear layer computed as a W4A4 GEMM (``--dit-quant w4a4``, experimental).
+
+    Weights and activations are rotated in groups of 256 with the same
+    Hadamard matrix as Int8Linear and quantized to INT4 with one scale per
+    row and group of 256 (models.int4_gemm). About half the VRAM of INT8
+    weights and the GEMM is 10-15% faster than INT8, but the output loses
+    detail: per layer about 19.5 dB SNR against 42.5 dB for INT8.
+    """
+
+    GROUP = 256
+    convrot = True
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        from .int4_gemm import quantize_weight, supported
+        from .int8_norm import _hadamard16
+
+        if not supported(linear.out_features, linear.in_features):
+            raise ValueError("Int4Linear: unsupported shape")
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+        h16 = _hadamard16(linear.weight.device)
+        qdata, scale = quantize_weight(linear.weight.detach(), torch.kron(h16, h16))
+        self.register_buffer("weight_int4", qdata)
+        self.register_buffer("weight_scale", scale)
+        bias = linear.bias
+        self.register_buffer(
+            "bias", None if bias is None else bias.detach().to(torch.bfloat16).clone())
+        self.out_dtype = linear.weight.dtype
+
+    def forward(self, x, input_act: str | None = None) -> torch.Tensor:
+        """``x``: a tensor or an already quantized ``int8_norm.Int4Activation``;
+        ``input_act`` ("gelu_tanh") is applied inside the quantizer."""
+        from .int4_gemm import w4a4_gemm
+        from .int8_norm import Int4Activation, quantize_gelu, quantize_rows_int4
+
+        if not isinstance(x, Int4Activation):
+            activation = (quantize_gelu(x, bits=4) if input_act == "gelu_tanh"
+                          else quantize_rows_int4(x))
+            if activation is None:
+                raise RuntimeError("--dit-quant w4a4 needs CUDA, Triton and a BF16/FP16 input")
+            x = activation
+        shape = x.shape
+        out = w4a4_gemm(x.qdata, x.scale, self.weight_int4, self.weight_scale, self.bias)
+        return out.to(self.out_dtype).reshape(*shape[:-1], self.out_features)
+
+
+def fuse_int4_linears(layers: list[Int4Linear]) -> Int4Linear | None:
+    """One Int4Linear computing ``cat([layer(x) for layer in layers], -1)``
+    (same weights and scales, so the same result as the separate layers)."""
+    first = layers[0]
+    if any(layer.in_features != first.in_features or (layer.bias is None) != (first.bias is None)
+           or layer.out_dtype != first.out_dtype for layer in layers):
+        return None
+    fused = Int4Linear.__new__(Int4Linear)
+    nn.Module.__init__(fused)
+    fused.in_features = first.in_features
+    fused.out_features = sum(layer.out_features for layer in layers)
+    fused.out_dtype = first.out_dtype
+    fused.register_buffer("weight_int4", torch.cat([layer.weight_int4 for layer in layers]))
+    fused.register_buffer("weight_scale", torch.cat([layer.weight_scale for layer in layers]))
+    fused.register_buffer(
+        "bias", None if first.bias is None else torch.cat([layer.bias for layer in layers]))
+    start = 0
+    for layer in layers:
+        stop = start + layer.out_features
+        layer.weight_int4 = fused.weight_int4[start:stop]
+        layer.weight_scale = fused.weight_scale[start:stop]
+        if layer.bias is not None:
+            layer.bias = fused.bias[start:stop]
+        start = stop
+    return fused
+
+
 def fuse_int8_linears(layers: list[Int8Linear]) -> Int8Linear | None:
     """One Int8Linear computing ``cat([layer(x) for layer in layers], -1)``.
 
@@ -234,7 +309,7 @@ class Int8GeluFfn(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hidden = self.up(x)
-        if self.fused_gelu_quantize:
+        if self.fused_gelu_quantize and not isinstance(self.down, Int4Linear):
             from .int8_norm import quantize_gelu
 
             activation = quantize_gelu(hidden)
@@ -290,6 +365,39 @@ def convert_dit_linears_to_int8(dit: nn.Module) -> int:
     return converted
 
 
+def convert_dit_linears_to_w4a4(dit: nn.Module) -> int:
+    """Like :func:`convert_dit_linears_to_int8`, with W4A4 GEMMs (Int4Linear);
+    needs Triton and an NVIDIA GPU (the GEMM is compiled with NVRTC)."""
+    device = next(dit.parameters()).device
+    if device.type != "cuda":
+        raise RuntimeError("--dit-quant w4a4 needs a CUDA GPU")
+    from .int4_gemm import supported
+    from .int8_norm import triton as _triton
+
+    if _triton is None:
+        raise RuntimeError("--dit-quant w4a4 needs Triton")
+
+    def make(layer):
+        if not supported(layer.out_features, layer.in_features):
+            return layer
+        return Int4Linear(layer)
+
+    converted = _convert_dit_linears(dit, make)
+    for block in dit.blocks:
+        ffn = block.ffn
+        if (
+            isinstance(ffn, nn.Sequential) and len(ffn) == 3
+            and isinstance(ffn[0], Int4Linear) and isinstance(ffn[2], Int4Linear)
+            and isinstance(ffn[1], nn.GELU) and ffn[1].approximate == "tanh"
+        ):
+            block.ffn = Int8GeluFfn(ffn[0], ffn[2])
+        attention = block.self_attn
+        projections = [getattr(attention, name, None) for name in ("q", "k", "v")]
+        if all(isinstance(layer, Int4Linear) for layer in projections):
+            attention.qkv_fused = fuse_int4_linears(projections)
+    return converted
+
+
 def _convert_dit_linears(dit: nn.Module, make) -> int:
     blocks = getattr(dit, "blocks", None)
     if blocks is None:
@@ -311,18 +419,21 @@ def _convert_dit_linears(dit: nn.Module, make) -> int:
             for name in names:
                 layer = getattr(module, name, None)
                 if eligible(layer):
-                    setattr(module, name, make(layer))
-                    converted += 1
+                    replacement = make(layer)
+                    setattr(module, name, replacement)
+                    converted += replacement is not layer
         for index, layer in enumerate(block.ffn):
             if eligible(layer):
-                block.ffn[index] = make(layer)
-                converted += 1
+                replacement = make(layer)
+                block.ffn[index] = replacement
+                converted += replacement is not layer
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return converted
 
 
 __all__ = [
-    "Fp8Linear", "Int8GeluFfn", "Int8Linear", "convert_dit_linears_to_fp8", "fuse_int8_linears",
+    "Fp8Linear", "Int4Linear", "Int8GeluFfn", "Int8Linear", "convert_dit_linears_to_w4a4",
+    "fuse_int4_linears", "convert_dit_linears_to_fp8", "fuse_int8_linears",
     "convert_dit_linears_to_int8", "enable_fast_rmsnorm",
 ]

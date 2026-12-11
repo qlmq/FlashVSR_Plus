@@ -3,8 +3,9 @@
 [← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Batch GUI](gui.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
 
 Measurements below are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM, 16-core
-CPU, upscaling 1080p sources to 3840x2160. Run-to-run variation is about
-±5%, so compare settings back to back.
+CPU, upscaling 1080p sources to 3840x2160 unless noted. Speed-ups are given
+relative to the run before the change, measured back to back (run-to-run
+variation is about ±5%).
 
 ## Pipeline and host memory
 
@@ -14,9 +15,8 @@ and quantization run on the GPU, and frames are piped to the encoder from
 another thread. RoPE (fused with the attention window partitioning), the
 adaptive-norm modulation and the gated residuals use Triton kernels that
 reproduce PyTorch's rounding exactly, so outputs are bit-identical to the
-unfused code. Measured 1080p to 4K: `--full-frame` about 0.70 fps, `--tile`
-about 0.75 fps (the first tiled version ran at 0.48 fps). Host memory stays
-constant over long videos.
+unfused code. `--tile` runs about 1.5 times as fast as the first tiled
+version. Host memory stays constant over long videos.
 
 Without tiling, a numeric `--decode-every` now works the same way: the input
 segments are kept as uint8 (float16 for 16-bit input; float32 before), and
@@ -28,8 +28,8 @@ segment decodes is parked in page-locked host copies made once, so later
 segments skip the device-to-host copy (about 1.4 s to 0.2 s per segment).
 Outputs are bit-identical for 8-bit input (16-bit input: PSNR 86 dB against
 the float32 path). At 1080p with the `FHD: Performance` options and
-`--decode-every 60`, a 1535-frame video went from about 1.5 fps with a 47 GiB
-RAM peak to 5.1 fps with 25 GiB.
+`--decode-every 60`, a 1535-frame video ran 3.4 times as fast, with a RAM
+peak of 25 instead of 47 GiB.
 
 With tiles or `--full-frame`, the quantized frames of each chunk go to a
 page-locked buffer on a side CUDA stream, and a worker thread hands them to
@@ -37,8 +37,8 @@ the encoder, so the device-to-host copy no longer blocks the next chunk. The
 input chunks read ahead are kept as they are rather than copied once more,
 and the LQ projection reads its window as a view. Outputs are bit-identical.
 For 180 4K frames with the `4K: Performance` options, the main thread's input
-and color/quantize time went from 7.7 s to 4.4 s (about +1% fps, within the
-run-to-run spread), for about 1.6 GiB more RAM (two page-locked frame buffers
+and color/quantize time went from 7.7 s to 4.4 s (about 1% faster overall,
+within the run-to-run spread), for about 1.6 GiB more RAM (two page-locked frame buffers
 and the uncopied input chunks).
 
 The `--cf` wavelet color correction also runs as Triton kernels (CUDA): each
@@ -56,7 +56,7 @@ the GPU through a reused page-locked buffer as well: the tile and sub-tile
 crops used to be copied from pageable memory at about 2.7 GB/s while the GPU
 waited. The buffered input is kept as a list of segments, so reading a chunk
 no longer re-concatenates and re-copies the whole buffer. Together these
-take about 3.5% off a 4K run (1.24 to 1.29 fps at 90 frames), with the same
+take about 3.5% off a 4K run (90 frames), with the same
 output and about 0.35 GiB more peak RAM.
 
 With `--tile` / `--full-frame` the input reader (ffmpeg plus the resize
@@ -77,7 +77,7 @@ built the regular way.
 ## Precision options
 
 `--fast-norm` (off by default) fuses the DiT
-RMSNorm into one Triton kernel (about 7% faster overall: 0.728 vs 0.678 fps,
+RMSNorm into one Triton kernel, including the mean (about 7% faster overall,
 1080p 10-bit to 4K `--tile`). Its float32 summation order differs from
 PyTorch, so rare values differ by one BF16 ulp and the output is not
 bit-identical (PSNR about 53 dB on raw frames, about 46 dB after the HEVC
@@ -88,7 +88,7 @@ the gap stays constant over the video instead of accumulating).
 Tiny Decoder's conv + ReLU and conv + residual add + ReLU pairs as single fused
 cuDNN calls, which removes the separate ReLU and add passes over the full-size
 feature maps: the decoder is about 13% faster (15.4 s to 13.3 s for 45 frames,
-0.864 to 0.897 fps overall with the fastest settings). The convolutions
+about 4% overall with the fastest settings). The convolutions
 themselves already run near the GPU's BF16 peak (about 78 TFLOPS). cuDNN picks
 other algorithms for the fused calls and the residual is added before
 rounding, so the output is not bit-identical, but it is slightly closer to an
@@ -119,8 +119,7 @@ conv2's input has a few channels up to 30x above the rest, so its weights are
 quantized on the first call with SmoothQuant scales taken from that call's
 input (alpha 0.5; scales from different footage give the same result). The
 projection takes 42 instead of 99 ms per latent frame of a 768x3840 tile, the
-whole run is 7-8% faster (16:9 1.494 to 1.603 fps, 4:3 1.938 to 2.101 fps)
-and the output is 48.5 dB PSNR against the FP16 projection (without the
+whole run is 7-8% faster (16:9 and 4:3) and the output is 48.5 dB PSNR against the FP16 projection (without the
 smoothing 46.2 dB). The padded input, im2col and accumulator buffers (up to
 about 1.2 GiB) are kept between calls: allocating them every time fragmented
 PyTorch's cache until the TensorRT decoder's workspace no longer fit at FHD.
@@ -135,10 +134,7 @@ segment takes 579 ms instead of 736 ms, but in a full 4K run the gain is
 only about 1-2% (the decoder is a third of the time and other work
 overlaps), VRAM peak rises by about 1.4 GiB (10.7 to 12.1 GiB) and the result
 is less precise than the PyTorch FP16 path (65.5 vs 77.3 dB against FP32,
-still above BF16). INT8 for all convolutions is about 2x faster than FP16
-but only 32.5 dB against FP32 (the first convolution and the full-resolution
-ones carry pixel detail that 8 bits cannot hold), and FP8 is not faster on
-Ada.
+still above BF16). FP8 is not faster on Ada.
 
 `--decoder-int8` (off by default, with `--decoder-tensorrt`) runs only the
 convolutions inside the decoder's MemBlocks (its three lower-resolution
@@ -149,8 +145,8 @@ first job without `ckpts/tensorrt/tcdecoder_int8_ranges_*.json` decodes with
 the FP16 engine while recording them, and from the next job on INT8 engines
 are built (about a minute per decoder tile size) and used. At 4K the decoder
 stage drops from 21.4 to 15.9 s per 90 frames and the whole run is 8-9%
-faster (16:9 1.353 to 1.478 fps, 4:3 1.777 to 1.913 fps); the output is
-52.4 dB PSNR against the FP16 decoder (lowest frame 50.5 dB).
+faster (16:9 and 4:3); the output is 52.4 dB PSNR against the FP16 decoder
+(lowest frame 50.5 dB).
 
 A TensorRT build that times its tactics serializes, besides the kernels, a
 block of zeros about as large as the engine's activation memory (2.7 of the
@@ -170,7 +166,6 @@ the file still shrinks, and keeps the smallest result. If a file in
 `ckpts/tensorrt/` is much larger than the others (about 52 MB for the INT8
 engines), delete it and it is rebuilt.
 
-
 ## DiT quantization and attention
 
 `--dit-quant fp8` and `--dit-quant int8` (experimental, off) run the DiT's 240 large Linear
@@ -181,11 +176,11 @@ is folded into the second GEMM's quantizer. With comfy-kitchen installed,
 `--dit-quant fp8` also uses its fused activation quantizer. 4K `--tile`, 45 frames,
 back to back:
 
-| Run | fps | DiT | PSNR-Y vs default |
+| Run | Speed | DiT | PSNR-Y vs default |
 |---|---:|---:|---:|
-| default (bf16) | 0.713 | 32.0 s | — |
-| `--dit-quant fp8` | 0.763 | 27.9 s | 45.7 dB |
-| `--dit-quant int8` | 0.836 | 22.8 s | 46.9 dB |
+| default (bf16) | — | 32.0 s | — |
+| `--dit-quant fp8` | +7% | 27.9 s | 45.7 dB |
+| `--dit-quant int8` | +17% | 22.8 s | 46.9 dB |
 
 With `--dit-quant int8`, Q, K and V share one GEMM: their INT8 weights are concatenated,
 so the common input is rotated and quantized once instead of three times
@@ -200,26 +195,29 @@ dB). 4K: Performance settings, 45 frames, AV1 NVENC, two rounds:
 
 | Input (tiles) | neither | Q/K/V fused | both |
 |---|---:|---:|---:|
-| 1080p 16:9 (3 x 3840x768) | 1.084 / 1.083 fps, DiT 15.0 / 14.4 s | 1.094 / 1.093, 14.5 / 14.3 s | 1.105 / 1.106, 13.7 / 13.3 s |
-| SD 4:3 (3 x 1024x2176) | 1.426 / 1.445 fps, DiT 10.6 / 10.6 s | 1.437 / 1.436, 10.4 / 10.5 s | 1.452 / 1.459, 10.0 / 10.0 s |
+| 1080p 16:9 (3 x 3840x768) | DiT 15.0 / 14.4 s | +1%, 14.5 / 14.3 s | +2%, 13.7 / 13.3 s |
+| SD 4:3 (3 x 1024x2176) | DiT 10.6 / 10.6 s | +0.1%, 10.4 / 10.5 s | +1.4%, 10.0 / 10.0 s |
 
 The same two options also quantize the input of the FFN's second Linear
 (GELU(tanh) of the first one's output) in one Triton kernel with the exact
 rotation: 2.8 instead of 3.9 ms per call for a 4K tile, and 99.4% instead of
 90.6% of the INT8 values match a float64 reference (PSNR against the
-4K: Quality output 48.57 vs 48.56 dB). The fps does not change on the test
+4K: Quality output 48.57 vs 48.56 dB). The speed does not change on the test
 machine, whose GPU runs at its power limit (see below).
 
 With the same two options, the cross-attention's residual add runs inside the
 FFN input's LayerNorm + quantizer kernel, which writes the sum for the
 residual path and reads it back from L2 instead of a separate addition pass
-(the same float32 sum and rounding as the eager add, bit-identical).
+(the same float32 sum and rounding as the eager add, bit-identical). The
+self-attention's gated residual (`x + gate * attention`) is added the same
+way inside the cross-attention input's LayerNorm + quantizer
+(bit-identical; also with `--dit-quant w4a4`).
 
 `--kv-prefetch` copies the next layer's KV cache to the GPU while the current
 layer computes (numerically identical). It needs about 1 GiB more VRAM, which
-made it slower in an earlier 4K measurement without INT8 (0.587 against 0.677
-fps); with `--tile-height 768 --tile-width 3840 --dit-quant int8` there is room for it
-and it is about 3% faster (0.85-0.88 against 0.84 fps).
+made it about 13% slower in an earlier 4K measurement without INT8; with
+`--tile-height 768 --tile-width 3840 --dit-quant int8` there is room for it
+and it is about 3% faster.
 
 `--kv-resident-layers N` keeps the KV caches of the first N DiT layers on the
 GPU for every tile instead of host RAM: per layer about 0.18 GiB of VRAM per
@@ -231,8 +229,8 @@ peak RAM from 26.6 to 24.2 GiB (VRAM peak 10.7 GiB); N=10 runs out of VRAM.
 `--attn-kernel sol_attn` (experimental) replaces the stream block-sparse
 attention with comfy-kitchen's Sol-Attn, which routes key blocks itself
 instead of using FlashVSR's learned mask. It was not faster end to end
-(0.680 against 0.678 fps; attention is only ~9 s of the DiT time and the
-KV cache makes the key sequence longer) and changes the output (PSNR-Y about
+(attention is only ~9 s of the DiT time and the KV cache makes the key
+sequence longer) and changes the output (PSNR-Y about
 40 dB). Tuning: `FLASHVSR_SOL_TAU`, `FLASHVSR_SOL_TOPK` (a fraction or
 `match`), `FLASHVSR_SOL_TAIL` (see `models/attention_backends/sol.py`).
 
@@ -242,8 +240,8 @@ mask as `block_sparse`, but QK^T as an INT8 matrix multiply (per-block scales,
 K smoothed by its mean) and P·V in FP16 with FP16 accumulation. It needs only
 Triton. On an RTX 4070 Ti Super the attention takes 42% less time on the 5
 sparse layers and 39% less on the 25 sliding layers; with the 4K: Performance
-settings the DiT time drops by about 12% (0.910 → 0.979 fps), at FHD the run
-is about 2-3% faster. The output changes slightly (PSNR about 50 dB against
+settings the DiT time drops by about 12% (the run is about 8% faster), at FHD
+the run is about 2-3% faster. The output changes slightly (PSNR about 50 dB against
 `block_sparse`, less than `--dit-quant int8`). The official SageAttention cannot take a
 block mask, and SpargeAttn's block-sparse kernel would need a source build on
 Windows.
@@ -252,16 +250,16 @@ In the stream attention the current K/V blocks are written by RoPE and the
 window partition straight behind the cached blocks (no concatenation copy),
 and `sage_block_sparse` stores its output in token order, ready for the output
 projection (no reverse window permute and head transpose). Bit-identical; with
-the 4K: Performance settings the DiT time drops by about 4% (1.625 → 1.665 fps
-for 180 frames).
+the 4K: Performance settings the DiT time drops by about 4% (the run is about
+2.5% faster, 180 frames).
 
 Without `--fast-norm`, the DiT's Q/K RMSNorm keeps the exact eager result but
 runs its element-wise steps as two Triton passes (squares, then the two
 rounding steps of the scaling); only the mean and rsqrt stay PyTorch ops, so
 the reduction order is unchanged and the output is bit-identical. One call
-on a full 4K frame takes 4.6 instead of 11.9 ms; with the 4K: Balanced
-settings 1.192 → 1.250 fps for 180 frames (DiT 86.7 → 79.7 s), with
-FHD: Quality 3.08 → 3.19 fps for 300 frames.
+on a full 4K frame takes 4.6 instead of 11.9 ms; the 4K: Balanced settings
+run about 5% faster (180 frames, DiT 86.7 → 79.7 s), FHD: Quality about 3.5%
+(300 frames).
 
 RoPE keeps the original float64 rotation, but for BF16 Q/K the Triton kernel
 evaluates it without float64 (slow on GeForce GPUs): cos and sin are split
@@ -270,22 +268,60 @@ with TwoSum, which carries about 44 significant bits before the float32 and
 BF16 roundings. Against the float64 kernel, 3.7e9 random elements at four
 scales gave no bit difference, and the 4K: Performance, 4K: Quality and
 FHD: Quality outputs are bit-identical. One call on a 4K tile takes 0.83
-instead of 1.90 ms. Together with the residual add above: 4K: Performance
-1.983 → 2.004-2.010 fps (DiT 23.6 → 23.0 s), 4K: Balanced 1.448-1.450 →
-1.462-1.463 fps (DiT 35.6 → 35.2 s), 90 frames, `--benchmark`, two rounds.
+instead of 1.90 ms. Together with the cross-attention residual add above,
+4K: Performance runs about 1.2% faster (DiT 23.6 → 23.0 s) and 4K: Balanced
+about 0.9% (DiT 35.6 → 35.2 s), 90 frames, `--benchmark`, two rounds.
+
+## Speed-first options (Fastest presets)
+
+These trade visible quality for speed. All are off by default; the GUI's
+`4K: Fastest` and `FHD: Fastest` presets turn them on together with the
+`Performance` options.
+
+`--dit-quant w4a4` (experimental) runs the DiT's 240 large Linear layers with
+INT4 weights and activations (`models/int4_gemm.py`). Both are rotated in
+groups of 256 with the same Hadamard matrix as `--dit-quant int8` and get one
+scale per row and group of 256 values. PyTorch has no INT4 matrix multiply
+and Triton cannot use the INT4 tensor cores, so the GEMM is CUDA C compiled at
+run time with NVRTC (shipped with PyTorch; no compiler needed): 128x128 tiles,
+each group accumulated exactly in INT32 and added, scaled, to float32. For a
+4K tile (46080 tokens) it is 10-15% faster than cuBLAS INT8 (Q/K/V 2.14 vs
+2.44 ms, FFN 4.16 / 3.69 vs 4.75 / 4.01 ms). With `--fast-norm` the
+LayerNorm + modulation (and the residual adds) run inside the INT4 quantizer
+as with INT8. Per layer the output is 19.6 dB SNR against BF16 (INT8: 42.5
+dB); the final video is 37.7 dB PSNR against `--dit-quant int8` (4K:
+Performance settings, 29 frames), visibly noisier. Groups of 64 would be
+about 1.3 dB better but need four times the rescaling work, which costs most
+of the speed.
+
+`--decoder-int8-all` (with `--decoder-tensorrt`) quantizes every decoder
+convolution to INT8 like `--decoder-int8`, including the head and the
+full-resolution layers that carry the pixel detail. It has its own
+calibration file (`tcdecoder_int8all_ranges_*.json`, made by the first job)
+and engines. Its output is 39.6 dB PSNR against `--decoder-int8` (32.5 dB
+against an FP32 decode), visibly softer.
+
+`--sparse-topk-ratio 1.5` (default 2.5) lets the 5 sparse attention layers
+attend to fewer key blocks: the DiT took 19.6 instead of 20.9 s for 45 frames
+and the output is 59.2 dB PSNR against the default (lowest frame 41.4 dB).
+
+Not added: the LQ projection's convolutions through TensorRT FP16 (about 10%
+faster than PyTorch FP16, but slower than `--lq-proj-dtype int8`), and
+`--sliding-local-range 2` (not faster, visibly different). The RMSNorm mean
+already runs in Triton with `--fast-norm`.
 
 ## Other notes
 
 With the power limit set below the card's default (228 of 285 W on the test
 machine), the GPU runs at that limit for most of the 4K inference (86 of 107 s
-for 180 frames). Shorter kernels then often do not raise the fps, while less
-memory traffic does.
+for 180 frames). Shorter kernels then often do not make the run faster, while
+less memory traffic does.
 
 The stream DiT keeps its residual tensor row-major (`patchify` returns a
 channels-first view; copying it once lets the fused element-wise kernels
 apply and saves a hidden copy before every Linear). The output is
 bit-identical and the DiT time drops by about 10% (4K: Performance settings,
-1.016-1.019 → 1.052 fps).
+the run is about 3.5% faster).
 
 ## Tried without benefit
 
@@ -299,13 +335,11 @@ side CUDA stream (the copies then compete with the DiT's KV transfers and the
 DiT slowed down by more than the decoder gained) and tuning the float64 RoPE
 kernel.
 
-Also tried without benefit (2026-12-10): TensorRT builder optimization level 5
-and full tiling optimization for the decoder engine (same speed); the INT8
-LQ projection convolutions as an implicit GEMM in Triton without the im2col
-copy (slower: the copy saves 1-3 ms per call, but the GEMM is 2-4 ms slower
-than cuBLAS); NVIDIA flashdreams' Triton block-sparse attention instead of
-`block_sparse_attn` (about 1.9 times slower on an RTX 4070 Ti Super); and
-W4A4 (INT4 weights and activations) for the DiT Linear layers: a hand-written
-INT4 tensor-core GEMM was 1.4-1.5 times as fast as cuBLAS INT8, but even with
-rotation, 64-element groups and a rank-32 low-rank branch the output was 37.9
-dB PSNR against BF16 Linear layers (INT8 with rotation: 53.4 dB).
+Also tried without benefit: TensorRT builder optimization level 5 and full
+tiling optimization for the decoder engine (same speed); the INT8 LQ
+projection convolutions as an implicit GEMM in Triton without the im2col copy
+(slower: the copy saves 1-3 ms per call, but the GEMM is 2-4 ms slower than
+cuBLAS); NVIDIA flashdreams' Triton block-sparse attention instead of
+`block_sparse_attn` (about 1.9 times slower on an RTX 4070 Ti Super); and a
+rank-32 low-rank branch for W4A4 (about 1 dB better per layer, but an extra
+pass over every activation).

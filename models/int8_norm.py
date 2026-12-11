@@ -49,7 +49,31 @@ class Int8Activation:
     shape: torch.Size     # shape of the unquantized activation
 
 
+@dataclass
+class Int4Activation:
+    """INT4 activation for ``--dit-quant w4a4``: rotated like Int8Activation,
+    one scale per row and group of 256 values, two values per byte."""
+
+    qdata: torch.Tensor   # [rows, features / 2] uint8 (element 2i in the low nibble)
+    scale: torch.Tensor   # [rows, features / 256] float32
+    shape: torch.Size     # shape of the unquantized activation
+
+
 if triton is not None:
+
+    @triton.jit
+    def _store_int4(r, q_ptr, s_ptr, row, rmask, g, K: tl.constexpr, BM: tl.constexpr):
+        # r: [BM, 256] float32 rotated values of group g -> symmetric INT4 with
+        # one scale per row, packed two per byte.
+        amax = tl.max(tl.abs(r), axis=1)
+        scale = tl.maximum(amax / 7.0, 1e-30)
+        tl.store(s_ptr + row * (K // 256) + g, scale, mask=rmask)
+        q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -8.0, 7.0).to(tl.int32)
+        low, high = tl.split(tl.reshape(q, (BM, 128, 2)))
+        packed = ((low & 15) | ((high & 15) << 4)).to(tl.uint8)
+        col = tl.arange(0, 128)
+        tl.store(q_ptr + row[:, None] * (K // 2) + g * 128 + col[None, :], packed,
+                 mask=rmask[:, None])
 
     @triton.jit
     def _rotate256(z, h, BM: tl.constexpr):
@@ -85,9 +109,9 @@ if triton is not None:
     @triton.jit
     def _layernorm_quantize_kernel(
         x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr, h_ptr, q_ptr, s_ptr,
-        rows, eps, a_ptr, a_stride, r_ptr, r_stride,
+        rows, eps, a_ptr, a_stride, r_ptr, r_stride, gate_ptr,
         K: tl.constexpr, BM: tl.constexpr, AFFINE: tl.constexpr, MODULATE: tl.constexpr,
-        RESIDUAL: tl.constexpr,
+        RESIDUAL: tl.constexpr, GATED: tl.constexpr, BITS: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
         rmask = row < rows
@@ -104,6 +128,10 @@ if triton is not None:
                             mask=rmask[:, None], other=0.0)
                 r = tl.load(r_ptr + row[:, None] * r_stride + g * 256 + col[None, :],
                             mask=rmask[:, None], other=0.0)
+                if GATED:
+                    # fused_ops.gated_residual: rnd(a + rnd(gate * r))
+                    gate = tl.load(gate_ptr + g * 256 + col)
+                    r = (gate.to(tl.float32)[None, :] * r.to(tl.float32)).to(x_ptr.dtype.element_ty)
                 x = (a.to(tl.float32) + r.to(tl.float32)).to(x_ptr.dtype.element_ty)
                 tl.store(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :], x,
                          mask=rmask[:, None])
@@ -123,21 +151,28 @@ if triton is not None:
             d = x.to(tl.float32) - mean[:, None]
             squares += tl.sum(d * d, axis=1)
         rstd = tl.math.rsqrt(squares / K + eps)
-        # Row absmax of the rotated values, then quantize (rotation recomputed).
-        amax = tl.zeros((BM,), tl.float32)
-        for g in tl.static_range(K // 256):
-            y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
-                                  row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
-            amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
-        scale = tl.maximum(amax / 127.0, 1e-30)
-        tl.store(s_ptr + row, scale, mask=rmask)
-        for g in tl.static_range(K // 256):
-            y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
-                                  row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
-            r = _rotate256(y, h, BM)
-            q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
-            tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
-                     mask=rmask[:, None])
+        if BITS == 4:
+            # One scale per group: quantize each group as it is rotated.
+            for g in tl.static_range(K // 256):
+                y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
+                                      row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
+                _store_int4(_rotate256(y, h, BM), q_ptr, s_ptr, row, rmask, g, K, BM)
+        else:
+            # Row absmax of the rotated values, then quantize (rotation recomputed).
+            amax = tl.zeros((BM,), tl.float32)
+            for g in tl.static_range(K // 256):
+                y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
+                                      row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
+                amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
+            scale = tl.maximum(amax / 127.0, 1e-30)
+            tl.store(s_ptr + row, scale, mask=rmask)
+            for g in tl.static_range(K // 256):
+                y = _normalized_group(x_ptr, x_stride, w_ptr, b_ptr, vec_ptr, shift_ptr,
+                                      row, rmask, col, g, mean, rstd, AFFINE, MODULATE)
+                r = _rotate256(y, h, BM)
+                q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
+                tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
+                         mask=rmask[:, None])
 
 
     @triton.jit
@@ -154,27 +189,48 @@ if triton is not None:
     @triton.jit
     def _gelu_quantize_kernel(
         x_ptr, x_stride, h_ptr, q_ptr, s_ptr, rows,
-        K: tl.constexpr, BM: tl.constexpr,
+        K: tl.constexpr, BM: tl.constexpr, BITS: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
         rmask = row < rows
         col = tl.arange(0, 256)
         hi = tl.arange(0, 16)
         h = tl.load(h_ptr + hi[:, None] * 16 + hi[None, :])
-        # Row absmax of the rotated values, then quantize (GELU and rotation
-        # recomputed; the rows are still in L2).
-        amax = tl.zeros((BM,), tl.float32)
+        if BITS == 4:
+            for g in tl.range(0, K // 256):
+                y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
+                _store_int4(_rotate256(y, h, BM), q_ptr, s_ptr, row, rmask, g, K, BM)
+        else:
+            # Row absmax of the rotated values, then quantize (GELU and rotation
+            # recomputed; the rows are still in L2).
+            amax = tl.zeros((BM,), tl.float32)
+            for g in tl.range(0, K // 256):
+                y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
+                amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
+            scale = tl.maximum(amax / 127.0, 1e-30)
+            tl.store(s_ptr + row, scale, mask=rmask)
+            for g in tl.range(0, K // 256):
+                y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
+                r = _rotate256(y, h, BM)
+                q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
+                tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
+                         mask=rmask[:, None])
+
+
+if triton is not None:
+
+    @triton.jit
+    def _rows_int4_kernel(x_ptr, x_stride, h_ptr, q_ptr, s_ptr, rows,
+                          K: tl.constexpr, BM: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        col = tl.arange(0, 256)
+        hi = tl.arange(0, 16)
+        h = tl.load(h_ptr + hi[:, None] * 16 + hi[None, :])
         for g in tl.range(0, K // 256):
-            y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
-            amax = tl.maximum(amax, tl.max(tl.abs(_rotate256(y, h, BM)), axis=1))
-        scale = tl.maximum(amax / 127.0, 1e-30)
-        tl.store(s_ptr + row, scale, mask=rmask)
-        for g in tl.range(0, K // 256):
-            y = _gelu_group(x_ptr, x_stride, row, rmask, col, g)
-            r = _rotate256(y, h, BM)
-            q = tl.clamp(tl.extra.cuda.libdevice.rint(r / scale[:, None]), -128.0, 127.0)
-            tl.store(q_ptr + row[:, None] * K + g * 256 + col[None, :], q.to(tl.int8),
-                     mask=rmask[:, None])
+            x = tl.load(x_ptr + row[:, None] * x_stride + g * 256 + col[None, :],
+                        mask=rmask[:, None], other=0.0)
+            _store_int4(_rotate256(x, h, BM), q_ptr, s_ptr, row, rmask, g, K, BM)
 
 
 _HADAMARD16: dict = {}
@@ -198,15 +254,19 @@ def quantize_layernorm(
     scale: torch.Tensor | None = None,
     *,
     residual: torch.Tensor | None = None,
+    gate: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-) -> Int8Activation | None:
+    bits: int = 8,
+) -> Int8Activation | Int4Activation | None:
     """``norm(x)`` (``* (1 + scale) + shift`` when given) as an Int8Activation,
     or None when the inputs are not supported (the caller falls back).
 
     With ``residual`` the input is ``x + residual``, computed like eager
     addition and also stored to ``out`` (same shape and dtype as ``x``), which
-    saves the separate addition pass and one read of the sum. Nothing is
-    written when None is returned."""
+    saves the separate addition pass and one read of the sum; with ``gate`` as
+    well it is ``x + gate * residual`` (as ``fused_ops.gated_residual``).
+    Nothing is written when None is returned. ``bits=4`` returns an
+    Int4Activation (``--dit-quant w4a4``)."""
     if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
         return None
     batch, tokens, features = x.shape
@@ -219,6 +279,10 @@ def quantize_layernorm(
         or residual.stride(-1) != 1 or out.stride(-1) != 1
     ):
         return None
+    if gate is not None:
+        if not use_residual or gate.dtype != x.dtype or gate.numel() != features:
+            return None
+        gate = gate.reshape(-1).contiguous()
     affine = norm.weight is not None
     modulate = shift is not None
     if modulate:
@@ -227,8 +291,7 @@ def quantize_layernorm(
         if vec.numel() != features or shift.numel() != features or vec.dtype != x.dtype:
             return None
     rows = tokens
-    qdata = torch.empty((rows, features), dtype=torch.int8, device=x.device)
-    row_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    qdata, row_scale = _quantized_buffers(rows, features, bits, x.device)
     if rows:
         source = out if use_residual else x
         _layernorm_quantize_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
@@ -238,14 +301,26 @@ def quantize_layernorm(
             _hadamard16(x.device), qdata, row_scale, rows, float(norm.eps),
             x, x.stride(1), residual if use_residual else x,
             residual.stride(1) if use_residual else x.stride(1),
+            gate if gate is not None else x,
             K=features, BM=_BLOCK_ROWS, AFFINE=affine, MODULATE=modulate,
-            RESIDUAL=use_residual, num_warps=4, enable_fp_fusion=False,
+            RESIDUAL=use_residual, GATED=gate is not None, BITS=bits, num_warps=4,
+            enable_fp_fusion=False,
         )
+    if bits == 4:
+        return Int4Activation(qdata, row_scale, x.shape)
     return Int8Activation(qdata, row_scale, x.shape)
 
 
-def quantize_gelu(x: torch.Tensor) -> Int8Activation | None:
-    """``gelu_tanh(x)`` as an Int8Activation, or None when unsupported."""
+def _quantized_buffers(rows: int, features: int, bits: int, device):
+    if bits == 4:
+        return (torch.empty((rows, features // 2), dtype=torch.uint8, device=device),
+                torch.empty((rows, features // GROUP), dtype=torch.float32, device=device))
+    return (torch.empty((rows, features), dtype=torch.int8, device=device),
+            torch.empty((rows, 1), dtype=torch.float32, device=device))
+
+
+def quantize_rows_int4(x: torch.Tensor) -> Int4Activation | None:
+    """``x`` (any leading shape) as an Int4Activation, or None when unsupported."""
     if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
         return None
     features = x.shape[-1]
@@ -255,14 +330,36 @@ def quantize_gelu(x: torch.Tensor) -> Int8Activation | None:
     if flat.stride(-1) != 1:
         return None
     rows = flat.shape[0]
-    qdata = torch.empty((rows, features), dtype=torch.int8, device=x.device)
-    row_scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    qdata, scale = _quantized_buffers(rows, features, 4, x.device)
+    if rows:
+        _rows_int4_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
+            flat, flat.stride(0), _hadamard16(x.device), qdata, scale, rows,
+            K=features, BM=_BLOCK_ROWS, num_warps=4, enable_fp_fusion=False,
+        )
+    return Int4Activation(qdata, scale, x.shape)
+
+
+def quantize_gelu(x: torch.Tensor, bits: int = 8) -> Int8Activation | Int4Activation | None:
+    """``gelu_tanh(x)`` as an Int8Activation (Int4Activation with ``bits=4``),
+    or None when unsupported."""
+    if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    features = x.shape[-1]
+    if features % GROUP or x.stride(-1) != 1:
+        return None
+    flat = x.reshape(-1, features)
+    if flat.stride(-1) != 1:
+        return None
+    rows = flat.shape[0]
+    qdata, row_scale = _quantized_buffers(rows, features, bits, x.device)
     if rows:
         block_rows = 4  # fastest for 8960-wide rows on an RTX 4070 Ti Super
         _gelu_quantize_kernel[(triton.cdiv(rows, block_rows),)](
             flat, flat.stride(0), _hadamard16(x.device), qdata, row_scale, rows,
-            K=features, BM=block_rows, num_warps=4, enable_fp_fusion=False,
+            K=features, BM=block_rows, BITS=bits, num_warps=4, enable_fp_fusion=False,
         )
+    if bits == 4:
+        return Int4Activation(qdata, row_scale, x.shape)
     return Int8Activation(qdata, row_scale, x.shape)
 
 
@@ -312,11 +409,24 @@ def _probe(layer) -> str | None:
 def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
     """Fuse LayerNorm (+modulation) into the INT8 quantizer of every DiT block
     whose Linear layers are INT8. Returns None, or why it is not available."""
-    from .fast_paths import Int8GeluFfn, Int8Linear
+    from .fast_paths import Int4Linear, Int8GeluFfn, Int8Linear
 
     if triton is None:
         return "Triton is not available"
     blocks = list(getattr(dit, "blocks", ()))
+    if any(isinstance(b.cross_attn.q, Int4Linear) for b in blocks):
+        # --dit-quant w4a4: the same fusion with INT4 output.
+        enabled = 0
+        for block in blocks:
+            if (
+                isinstance(getattr(block.self_attn, "qkv_fused", None), Int4Linear)
+                and isinstance(block.cross_attn.q, Int4Linear)
+                and isinstance(block.ffn, Int8GeluFfn) and isinstance(block.ffn.up, Int4Linear)
+            ):
+                block.int8_layernorm_fusion = True
+                block.quant_bits = 4
+                enabled += 1
+        return None if enabled else "no block qualifies"
     first = next((b for b in blocks if isinstance(b.cross_attn.q, Int8Linear)), None)
     if first is None:
         return "no INT8 DiT layers"
@@ -339,6 +449,6 @@ def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
 
 
 __all__ = [
-    "Int8Activation", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_gelu",
+    "Int4Activation", "Int8Activation", "quantize_rows_int4", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_gelu",
     "quantize_layernorm",
 ]

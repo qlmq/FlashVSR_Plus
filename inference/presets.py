@@ -66,6 +66,7 @@ def stream_config_for_mode(
     decoder_dtype: str = "bf16",
     decoder_tensorrt: bool = False,
     decoder_int8: bool = False,
+    decoder_int8_all: bool = False,
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -111,6 +112,7 @@ def stream_config_for_mode(
             tiny_dtype="fp16" if decoder_tensorrt else decoder_dtype,
             tensorrt=decoder_tensorrt,
             tensorrt_int8=decoder_tensorrt and decoder_int8,
+            tensorrt_int8_all=decoder_tensorrt and decoder_int8_all,
             decode_every=decode_every,
         ),
         color_correction=ColorCorrectionConfig(

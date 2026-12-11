@@ -24,6 +24,11 @@ full-resolution layers, which carry the LQ pixels, stay FP16 (8 bits cost
 them over 20 dB). The activation ranges are calibrated once from real decoder
 inputs: the first job without a calibration file decodes with the FP16
 engine and records them, and the INT8 engines are built from the next job on.
+
+``--decoder-int8-all`` quantizes every decoder convolution the same way,
+including the head and the full-resolution layers: faster, but the output
+loses detail (about 32.5 dB against an FP32 decode). It keeps its own
+calibration file and engines.
 """
 
 from __future__ import annotations
@@ -131,9 +136,13 @@ def _fingerprint(module) -> str:
     return digest.hexdigest()[:12]
 
 
-def int8_targets(module) -> dict[str, nn.Conv2d]:
-    """The decoder convolutions run in INT8: those inside MemBlocks, keyed by
-    their parameter path under ``DecoderStep`` (e.g. ``decoder.5.conv.0``)."""
+def int8_targets(module, all_layers: bool = False) -> dict[str, nn.Conv2d]:
+    """The decoder convolutions run in INT8: those inside MemBlocks (or every
+    one with ``all_layers``), keyed by their parameter path under
+    ``DecoderStep`` (e.g. ``decoder.5.conv.0``)."""
+    if all_layers:
+        return {f"decoder.{name}": layer for name, layer in module.decoder.named_modules()
+                if isinstance(layer, nn.Conv2d)}
     targets = {}
     for index, block in enumerate(module.decoder):
         if isinstance(block, MemBlock):
@@ -147,14 +156,16 @@ def _cache_dir(cache_dir=None) -> Path:
     return Path(cache_dir or os.environ.get("FLASHVSR_TRT_CACHE") or DEFAULT_CACHE_DIR)
 
 
-def _ranges_path(module, cache_dir=None, fingerprint: str | None = None) -> Path:
+def _ranges_path(module, cache_dir=None, fingerprint: str | None = None,
+                 all_layers: bool = False) -> Path:
     fingerprint = fingerprint or _fingerprint(module)
-    return _cache_dir(cache_dir) / f"tcdecoder_int8_ranges_{fingerprint}.json"
+    kind = "int8all" if all_layers else "int8"
+    return _cache_dir(cache_dir) / f"tcdecoder_{kind}_ranges_{fingerprint}.json"
 
 
-def int8_calibrated(module, cache_dir=None) -> bool:
+def int8_calibrated(module, cache_dir=None, all_layers: bool = False) -> bool:
     """Whether the INT8 activation ranges for these decoder weights exist."""
-    return _ranges_path(module, cache_dir).exists()
+    return _ranges_path(module, cache_dir, all_layers=all_layers).exists()
 
 
 class _RangeObserver:
@@ -195,7 +206,8 @@ class _RangeObserver:
         self._handles = []
 
 
-def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float]) -> None:
+def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float],
+                     all_layers: bool = False) -> None:
     """Rewrite the exported FP16 graph so the INT8 targets run quantized:
     QuantizeLinear/DequantizeLinear on each target's input (per-tensor scale
     from the calibrated range) and an INT8 weight with a per-output-channel
@@ -206,7 +218,7 @@ def _insert_int8_qdq(onnx_path: Path, module, amax: dict[str, float]) -> None:
 
     model = onnx.load(str(onnx_path))
     graph = model.graph
-    targets = int8_targets(module)
+    targets = int8_targets(module, all_layers)
     by_weight = {f"{name}.weight": name for name in targets}
     initializers = {init.name: init for init in graph.initializer}
     # Weights renamed by the exporter are matched by value.
@@ -322,22 +334,43 @@ class _Engine:
         return frames, mems
 
 
+def _quiet_logger(trt):
+    """Errors only, without the out-of-memory reports of tactics the builder
+    tries and skips (one asked for 13.6 GB while building an INT8 engine; the
+    build still succeeds)."""
+
+    class QuietLogger(trt.ILogger):
+        def __init__(self):
+            trt.ILogger.__init__(self)
+
+        def log(self, severity, message):
+            if severity > trt.ILogger.Severity.ERROR:
+                return
+            if "OutOfMemory" in message and "Requested size" in message:
+                return
+            print(f"[TRT] {message}", file=sys.stderr, flush=True)
+
+    return QuietLogger()
+
+
 class TensorRTDecoderRunner:
     """Drop-in for the serial ``apply_model_with_memblocks`` path of a TAEHV module."""
 
     def __init__(self, module, cache_dir: str | Path | None = None,
-                 log: Callable[[str], None] | None = None, *, int8: bool = False):
+                 log: Callable[[str], None] | None = None, *, int8: bool = False,
+                 int8_all: bool = False):
         import tensorrt as trt
 
         self.trt = trt
         self.module = module
         self.cache_dir = _cache_dir(cache_dir)
         self.log = log or (lambda message: print(message, file=sys.stderr, flush=True))
-        self.logger = trt.Logger(trt.Logger.ERROR)
+        self.logger = _quiet_logger(trt)
         self.engines: dict[tuple[int, int], _Engine] = {}
         self.step = DecoderStep(module.decoder)
         self._fingerprint: str | None = None
-        self.int8 = bool(int8)
+        self.int8 = bool(int8) or bool(int8_all)
+        self.int8_all = bool(int8_all)
         # INT8 activation ranges (calibrated); None until a calibration exists.
         self.amax: dict[str, float] | None = None
         self.observer: _RangeObserver | None = None
@@ -347,26 +380,28 @@ class TensorRTDecoderRunner:
     @property
     def precision(self) -> str:
         """What the engines run: 'INT8', or 'FP16' (also while calibrating)."""
-        return "INT8" if self.int8 and self.amax is not None else "FP16"
+        if self.int8 and self.amax is not None:
+            return "INT8 (all layers)" if self.int8_all else "INT8"
+        return "FP16"
 
     # -- INT8 calibration -----------------------------------------------------
     def _ranges_path(self) -> Path:
         if self._fingerprint is None:
             self._fingerprint = _fingerprint(self.module)
-        return _ranges_path(self.module, self.cache_dir, self._fingerprint)
+        return _ranges_path(self.module, self.cache_dir, self._fingerprint, self.int8_all)
 
     def _load_ranges(self) -> dict[str, float] | None:
         path = self._ranges_path()
         if not path.exists():
             return None
         ranges = json.loads(path.read_text(encoding="utf-8"))["amax"]
-        if set(ranges) != set(int8_targets(self.module)):
+        if set(ranges) != set(int8_targets(self.module, self.int8_all)):
             raise RuntimeError(f"INT8 calibration {path} does not match the decoder; delete it")
         return ranges
 
     def _observe(self, x: torch.Tensor, mems: list[torch.Tensor]) -> None:
         if self.observer is None:
-            self.observer = _RangeObserver(self.step, int8_targets(self.module))
+            self.observer = _RangeObserver(self.step, int8_targets(self.module, self.int8_all))
             self.log("TensorRT INT8: calibrating the decoder from this job (the INT8 "
                      "engines are used from the next job on)")
         self.observer.observe(x, mems)
@@ -390,9 +425,10 @@ class TensorRTDecoderRunner:
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         gpu = re.sub(r"[^A-Za-z0-9]+", "-", props.name).strip("-")
         precision = "fp16"
-        if self.precision == "INT8":
+        if self.precision != "FP16":
             ranges = json.dumps(self.amax, sort_keys=True).encode()
-            precision = f"int8-{hashlib.sha1(ranges).hexdigest()[:8]}"
+            kind = "int8all" if self.int8_all else "int8"
+            precision = f"{kind}-{hashlib.sha1(ranges).hexdigest()[:8]}"
         name = (f"tcdecoder_{width * 8}x{height * 8}_{precision}_{self._fingerprint}_"
                 f"trt{self.trt.__version__}_{gpu}_sm{props.major}{props.minor}_{ENGINE_FORMAT}.plan")
         return self.cache_dir / name
@@ -436,8 +472,8 @@ class TensorRTDecoderRunner:
             finally:
                 tiny_model.FUSE_CONV_RELU = fused
                 self.module.use_channels_last = layout
-            if self.precision == "INT8":
-                _insert_int8_qdq(onnx_path, self.module, self.amax)
+            if self.precision != "FP16":
+                _insert_int8_qdq(onnx_path, self.module, self.amax, self.int8_all)
             del x, mems
             torch.cuda.empty_cache()
             builder = trt.Builder(self.logger)

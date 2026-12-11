@@ -255,15 +255,18 @@ OPTIONS: tuple[Option, ...] = (
            vram=NEGLIGIBLE, ram="16: the buffered input frames take twice the memory"),
     # -- speed & precision ----------------------------------------------------
     Option("dit_quant", "DiT quantization", "Speed & precision", "choice", "none",
-           "--dit-quant", choices=("none", "fp8", "int8"),
-           choice_labels={"none": "none (original)", "fp8": "FP8", "int8": "INT8"},
+           "--dit-quant", choices=("none", "fp8", "int8", "w4a4"),
+           choice_labels={"none": "none (original)", "fp8": "FP8", "int8": "INT8",
+                          "w4a4": "W4A4 (INT4)"},
            description="Run the DiT's 240 large Linear layers as quantized matrix "
                        "multiplications. int8 uses comfy-kitchen INT8 kernels (with rotation); "
-                       "fp8 uses e4m3.",
-           quality="int8: PSNR about 47 dB, fp8: about 46 dB (vs BF16)",
-           speed="int8: about 17% faster, fp8: about 7%",
-           vram="About 1.2 GiB less", ram=NO_CHANGE,
-           requires="int8: comfy-kitchen; fp8: RTX 40 or newer"),
+                       "fp8 uses e4m3; w4a4 uses INT4 weights and activations (visibly noisier).",
+           quality="int8: PSNR about 47 dB, fp8: about 46 dB (vs BF16); "
+                   "w4a4: 37.7 dB vs int8",
+           speed="int8: about 17% faster, fp8: about 7%; w4a4: its matrix multiplications "
+                 "are 10-15% faster than int8",
+           vram="About 1.2 GiB less (w4a4: smaller weights, not measured)", ram=NO_CHANGE,
+           requires="int8: comfy-kitchen; fp8: RTX 40 or newer; w4a4: RTX 30 or newer"),
     Option("attn_kernel", "Attention kernel", "Speed & precision", "choice", "auto",
            "--attn-kernel",
            choices=("auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn",
@@ -306,6 +309,15 @@ OPTIONS: tuple[Option, ...] = (
                        "decodes in FP16; INT8 engines are built and used from the next job on.",
            quality="PSNR 52.4 dB vs the FP16 decoder",
            speed="8-9% faster overall", vram=NO_CHANGE, ram=NO_CHANGE,
+           requires="--decoder-tensorrt"),
+    Option("decoder_int8_all", "INT8 all layers", "Speed & precision", "bool", False,
+           "--decoder-int8-all", negatable=True, row="Decoder",
+           enabled=lambda v: bool(v.get("decoder_tensorrt")),
+           description="Run every decoder convolution as INT8, including the full-resolution "
+                       "layers (visibly softer). Calibrated like INT8 MemBlocks, with its own "
+                       "ranges and engines.",
+           quality="PSNR 39.6 dB vs INT8 MemBlocks (32.5 dB vs FP32)",
+           speed=NOT_MEASURED, vram=NO_CHANGE, ram=NO_CHANGE,
            requires="--decoder-tensorrt"),
     Option("decoder_dtype", "Decoder precision", "Speed & precision", "choice", "bf16",
            "--decoder-dtype", choices=("fp16", "bf16"),

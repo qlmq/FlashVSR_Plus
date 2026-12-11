@@ -15,7 +15,7 @@ options below. Measurements are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM,
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fastest measured settings (the GUI's 4K: Performance preset): tile
+# Fast with little quality loss (the GUI's 4K: Performance preset): tile
 # size chosen per video (three full-width 768x3840 tiles for 16:9, three
 # 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
 # attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
@@ -27,6 +27,16 @@ python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --decoder-int8 --lq-proj-dtype int8 --input-depth auto \
     --attn-kernel sage_block_sparse \
     --kv-cache-blocks 1
+
+# Speed first, visibly lower quality (the GUI's 4K: Fastest preset): the
+# above plus INT4 DiT layers, every decoder convolution in INT8 and a smaller
+# sparse-attention budget
+python -m inference.run_stream --input input.mp4 --height 2160 --tile \
+    --tile-auto --dit-quant w4a4 --cf --kv-prefetch \
+    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
+    --decoder-int8 --decoder-int8-all --lq-proj-dtype int8 --input-depth auto \
+    --attn-kernel sage_block_sparse \
+    --kv-cache-blocks 1 --sparse-topk-ratio 1.5
 
 # Whole frame, no tiling (no tile seams, about 7% slower than --tile)
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
@@ -69,14 +79,14 @@ warning).
 
 Tile size, measured with `--dit-quant int8 --cf` (45 frames):
 
-| Tiles (height x width) | Count | fps | DiT | VRAM peak |
+| Tiles (height x width) | Count | Speed vs 768 x 3840 | DiT | VRAM peak |
 |---|---:|---:|---:|---:|
-| 768 x 3840 | 3 | **0.863** (avg of 3) | 21.7 s | 7.58 GiB |
-| 768 x 2048 | 6 | 0.849 | 22.1 s | 6.96 GiB |
-| 1152 x 2048 (default) | 4 | 0.839 (avg of 3) | 22.8 s | 8.60 GiB |
-| 1152 x 3840 | 2 | 0.837 | 23.4 s | 9.49 GiB |
-| 1152 x 1408 | 6 | 0.824 | 23.0 s | 7.06 GiB |
-| 640 x 3840 | 4 | 0.799 | 23.3 s | 6.95 GiB |
+| 768 x 3840 | 3 | **—** (avg of 3) | 21.7 s | 7.58 GiB |
+| 768 x 2048 | 6 | −1.6% | 22.1 s | 6.96 GiB |
+| 1152 x 2048 (default) | 4 | −2.8% (avg of 3) | 22.8 s | 8.60 GiB |
+| 1152 x 3840 | 2 | −3.0% | 23.4 s | 9.49 GiB |
+| 1152 x 1408 | 6 | −4.5% | 23.0 s | 7.06 GiB |
+| 640 x 3840 | 4 | −7.4% | 23.3 s | 6.95 GiB |
 
 Three full-width tiles process the least area (2160 is not a multiple of 128,
 so a single tile row is not possible). Seam visibility has not been compared.
@@ -95,7 +105,7 @@ BT.709 HD sources with the BT.601 matrix, shifting their colors.
 `--input-depth 16` decodes the input as 16-bit RGB and resizes it in float, so 10/12-bit
 sources reach the model without rounding to 8 bits (window stored as float16,
 twice the RAM of uint8). It is about 7% slower than the default 8-bit path
-(0.65 vs 0.70 fps, 1080p 10-bit to 4K `--tile`). `auto` picks 16
+(1080p 10-bit to 4K `--tile`). `auto` picks 16
 for sources above 8 bits; the default is 8 (the original behavior). The startup report shows the source pixel format and chosen depth.
 
 The total frame count is read exactly (the container's frame count, or a
@@ -291,7 +301,8 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--lq-proj-dtype {fp16,bf16,int8}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](performance.md)). |
 | `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
-| `--dit-quant {none,fp8,int8}` | `none` | Experimental quantized Linear layers in the DiT, both with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster) or `fp8` (about 7% faster). |
+| `--decoder-int8-all/--no-decoder-int8-all` | off | With `--decoder-tensorrt`: run every decoder convolution as INT8, including the full-resolution layers (faster, visibly softer: 39.6 dB against `--decoder-int8`). Calibrated like `--decoder-int8`, with its own ranges. |
+| `--dit-quant {none,fp8,int8,w4a4}` | `none` | Experimental quantized Linear layers in the DiT, all with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster), `fp8` (about 7% faster) or `w4a4` (INT4 weights and activations, GEMMs 10-15% faster than `int8`, visibly noisier: 37.7 dB against `int8`; see [Speed-first options](performance.md#speed-first-options-fastest-presets)). |
 | `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the original backends (`auto`, `sdpa`, `block_sparse`, `triton_block_sparse`). |
 | `--video-codec NAME` | `hevc_nvenc` | `hevc_nvenc` / `libx265` (HEVC), `h264_nvenc` / `libx264` (H.264), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). |
 | `--video-preset NAME` | `p7` / `slow` / `2` | `p1`-`p7` for NVENC, `ultrafast`-`placebo` for x264 / x265, `0` (slowest)-`13` for libsvtav1. |
