@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): optional FP16 compute (--lq-proj-dtype fp16)
-# and INT8 convolutions (--lq-proj-dtype int8).
+# and INT8 / INT4 convolutions (--lq-proj-dtype int8 / int4).
 from __future__ import annotations
 
 import math
@@ -97,8 +97,9 @@ class LQProjection(nn.Module):
         self._int8: tuple | None = None
         self.clear_cache()
 
-    def use_int8_convs(self) -> None:
-        """Run conv1 / conv2 as INT8 GEMMs (--lq-proj-dtype int8).
+    def use_int8_convs(self, bits: int = 8) -> None:
+        """Run conv1 / conv2 as INT8 GEMMs (--lq-proj-dtype int8), or W4A4
+        GEMMs with ``bits=4`` (--lq-proj-dtype int4).
 
         Call after use_compute_dtype(torch.float16, ...). The stream caches are
         then kept channels-last ([T, H, W, C]) instead of [B, C, T, H, W].
@@ -107,8 +108,8 @@ class LQProjection(nn.Module):
 
         # conv1 sees the LQ pixels ([-1, 1], no outlier channels).
         self._int8 = (
-            Int8ConvNormAct(self.conv1, self.norm1),
-            Int8ConvNormAct(self.conv2, self.norm2, smooth=True),
+            Int8ConvNormAct(self.conv1, self.norm1, bits=bits),
+            Int8ConvNormAct(self.conv2, self.norm2, smooth=True, bits=bits),
         )
         self.clear_cache()
 

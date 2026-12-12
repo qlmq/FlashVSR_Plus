@@ -8,9 +8,13 @@ launched through the CUDA driver API; no compiler or build step is needed.
 C[M, N] = sum_g (A_g @ B_g^T) * sa[:, g] * sb[:, g] (+ bias), where A [M, K/2]
 and B [N, K/2] hold two INT4 values per byte (element 2i in the low nibble)
 and sa [M, K/256] / sb [N, K/256] are float32 group scales. Each 128x128 output
-tile accumulates one group (two 128-element K steps) exactly in INT32 and then
+tile accumulates one group (one 256-element K step) exactly in INT32 and then
 adds it, scaled, to float32 accumulators. On an RTX 4070 Ti SUPER the INT4
 tensor cores give about 1.4-1.5 times the throughput of cuBLAS INT8.
+
+``w4a4_conv_gemm`` runs the same kernel as an implicit-im2col convolution for
+the LQ projection (--lq-proj-dtype int4): the A rows are read straight from
+the padded input instead of an im2col copy (bit-identical to the copy).
 """
 
 from __future__ import annotations
@@ -28,14 +32,20 @@ GROUP = 256
 _SOURCE = r"""
 #define BM 128
 #define BN 128
-#define BK 64      // bytes per K step = 128 INT4 values
+#ifndef BK
+#define BK 64      // bytes per K step (64 = 128 INT4 values, 128 = one group)
+#endif
+#ifndef STAGES
 #define STAGES 3
+#endif
+#define CH (BK / 16)        // 16-byte chunks per tile row
+#define KPG (128 / BK)      // K steps per scale group of 256 values
 #ifndef MT
 #define MT 4       // 16-row MMA tiles per warp (warp tile MT*16 x 32)
 #endif
 #define WARPS_M (BM / (MT * 16))
 #define THREADS (WARPS_M * 4 * 32)
-#define LOADS (BM * 4 / THREADS)  // 16-byte copies per thread and operand
+#define LOADS (BM * CH / THREADS)  // 16-byte copies per thread and operand
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) {
     unsigned r;
@@ -43,7 +53,12 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) {
     return r;
 }
 __device__ __forceinline__ unsigned swz(int row, int chunk) {
+    // XOR swizzle so the 8 rows an ldmatrix reads hit different banks.
+#if BK == 64
     return row * BK + ((chunk ^ ((row >> 1) & 3)) << 4);
+#else
+    return row * BK + ((chunk ^ (row & 7)) << 4);
+#endif
 }
 __device__ __forceinline__ void cp_async16(unsigned dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(bytes));
@@ -68,11 +83,27 @@ __device__ __forceinline__ float bf16_to_float(unsigned short v) {
     return __uint_as_float(((unsigned)v) << 16);
 }
 
+#ifdef IM2COL
+// Implicit im2col of a causal 3D convolution (time kernel 4, stride 2, 3x3,
+// input already padded): A is [T, H + 2, W + 2, CB bytes] and sa is
+// [T, H + 2, W + 2, CB / 128]. GEMM row r is output (o, h, w); its K bytes
+// run over the taps (time, kernel row, kernel column) and then the channels.
+// A K step never crosses a tap: CB is a multiple of 128 bytes.
+__device__ __forceinline__ long long pixel_of_row(int r, int H, int W) {
+    int hw = H * W, o = r / hw, rem = r - o * hw, h = rem / W, w = rem - h * W;
+    return ((long long)(2 * o) * (H + 2) + h) * (W + 2) + w;
+}
+__device__ __forceinline__ long long pixel_of_tap(int tap, int H, int W) {
+    int t = tap / 9, kh = (tap / 3) % 3, kw = tap % 3;
+    return ((long long)t * (H + 2) + kh) * (W + 2) + kw;
+}
+#endif
+
 extern "C" __global__ void __launch_bounds__(THREADS)
 w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
           const float* __restrict__ sa, const float* __restrict__ sb,
           const unsigned short* __restrict__ bias, unsigned* __restrict__ C,
-          int M, int N, int KB, int has_bias) {
+          int M, int N, int KB, int has_bias, int H, int W, int CB) {
     extern __shared__ __align__(128) char smem[];
     char* sA = smem;
     char* sB = smem + STAGES * BM * BK;
@@ -83,31 +114,53 @@ w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
     const int NG = KB / 128;
 
     // Rows past M are zero-filled (and never stored).
-    int a_rows[LOADS], a_bytes[LOADS];
+    int a_bytes[LOADS];
+    const char* a_src[LOADS];
     #pragma unroll
     for (int i = 0; i < LOADS; ++i) {
-        int row = bm * BM + ((tid + i * THREADS) >> 2);
+        int row = bm * BM + (tid + i * THREADS) / CH;
         a_bytes[i] = row < M ? 16 : 0;
-        a_rows[i] = row < M ? row : M - 1;
+        row = row < M ? row : M - 1;
+#ifdef IM2COL
+        a_src[i] = A + pixel_of_row(row, H, W) * CB;
+#else
+        a_src[i] = A + (size_t)row * KB;
+#endif
     }
     auto load = [&](int stage, int kt) {
+#ifdef IM2COL
+        int tap = kt * BK / CB;
+        long long a_off = pixel_of_tap(tap, H, W) * CB + (kt * BK - tap * CB);
+#else
+        long long a_off = (long long)kt * BK;
+#endif
         #pragma unroll
         for (int i = 0; i < LOADS; ++i) {
-            int idx = tid + i * THREADS, row = idx >> 2, chunk = idx & 3;
+            int idx = tid + i * THREADS, row = idx / CH, chunk = idx % CH;
             cp_async16(smem_u32(sA + stage * BM * BK + swz(row, chunk)),
-                       A + (size_t)a_rows[i] * KB + kt * BK + chunk * 16, a_bytes[i]);
+                       a_src[i] + a_off + chunk * 16, a_bytes[i]);
             cp_async16(smem_u32(sB + stage * BN * BK + swz(row, chunk)),
                        B + (size_t)(bn * BN + row) * KB + kt * BK + chunk * 16, 16);
         }
     };
 
     // Scale rows / columns of this thread's accumulator fragments.
-    int srow[MT][2], scol[4][2];
+    // srow: offsets of the rows' scales (group 0).
+    long long srow[MT][2];
+    int scol[4][2];
+#ifdef IM2COL
+    const int SG = CB / 128;  // scale groups per pixel
+#endif
     #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         int r0 = bm * BM + warp_m * (MT * 16) + mt * 16 + (lane >> 2);
-        srow[mt][0] = min(r0, M - 1);
-        srow[mt][1] = min(r0 + 8, M - 1);
+#ifdef IM2COL
+        srow[mt][0] = pixel_of_row(min(r0, M - 1), H, W) * SG;
+        srow[mt][1] = pixel_of_row(min(r0 + 8, M - 1), H, W) * SG;
+#else
+        srow[mt][0] = (long long)min(r0, M - 1) * NG;
+        srow[mt][1] = (long long)min(r0 + 8, M - 1) * NG;
+#endif
     }
     #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -132,13 +185,19 @@ w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
     }
     float ra[MT][2], rb[4][2];
     for (int kt = 0; kt < KT; ++kt) {
-        if ((kt & 1) == 0) {
-            // This group's scales; used after its second K step.
-            int g = kt >> 1;
+        if (kt % KPG == 0) {
+            // This group's scales; used after its last K step.
+            int g = kt / KPG;
+#ifdef IM2COL
+            int tap = g * 128 / CB;
+            long long s_off = pixel_of_tap(tap, H, W) * SG + (g - tap * SG);
+#else
+            long long s_off = g;
+#endif
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
-                ra[mt][0] = sa[(size_t)srow[mt][0] * NG + g];
-                ra[mt][1] = sa[(size_t)srow[mt][1] * NG + g];
+                ra[mt][0] = sa[srow[mt][0] + s_off];
+                ra[mt][1] = sa[srow[mt][1] + s_off];
             }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -154,7 +213,7 @@ w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
         const char* tA = sA + (kt % STAGES) * BM * BK;
         const char* tB = sB + (kt % STAGES) * BN * BK;
         #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
+        for (int ks = 0; ks < BK / 32; ++ks) {
             unsigned a[MT][4], b[4][2];
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
@@ -173,7 +232,7 @@ w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) mma_s4(acc[mt][nt], a[mt], b[nt][0], b[nt][1]);
         }
-        if (kt & 1) {
+        if (kt % KPG == KPG - 1) {
             #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
                 #pragma unroll
@@ -219,7 +278,22 @@ w4a4_gemm(const char* __restrict__ A, const char* __restrict__ B,
 }
 """
 
-_SHARED_BYTES = 3 * (128 + 128) * 64
+# Kernel variants: (MT, BK, STAGES). One group of 256 values per K step
+# (BK 128, 2 stages) halves the barriers and K-loop overhead, which pays off
+# for the short K of the attention and FFN-up layers (1536); at 46080 rows,
+# against (4, 64, 3): Q/K/V 2.08 -> 1.92 ms, FFN up 3.98 -> 3.65. Longer K
+# runs as fast or faster with half a group per step and 3 stages (FFN down,
+# K 8960: 3.52 vs 3.55 ms; the LQ projection's conv2, K 73728: 32.2 vs
+# 33.7 ms). Both give identical results (the same INT32 group sums, folded in
+# the same order).
+_CONFIG = (4, 64, 3)
+_SHORT_K = (4, 128, 2)
+_LONG_K = _CONFIG
+_LONG_K_FROM = 4096  # K values
+
+
+def _shared_bytes(bk: int, stages: int) -> int:
+    return max(stages * (128 + 128) * bk, 128 * (128 // 2 + 4) * 4)
 
 
 def _library(patterns: list[str]):
@@ -235,9 +309,11 @@ def _library(patterns: list[str]):
 class _Kernel:
     """The GEMM compiled for the current GPU with NVRTC (once per process)."""
 
-    def __init__(self, mt: int = 4):
+    def __init__(self, mt: int = _CONFIG[0], bk: int = _CONFIG[1], stages: int = _CONFIG[2],
+                 im2col: bool = False):
         self.threads = 128 // (mt * 16) * 4 * 32
-        self.mt = mt
+        self.mt, self.bk, self.stages, self.im2col = mt, bk, stages, im2col
+        self.shared = _shared_bytes(bk, stages)
         torch.cuda.init()
         torch.zeros(1, device="cuda")  # make the primary context current
         lib = os.path.join(os.path.dirname(torch.__file__), "lib")
@@ -258,7 +334,7 @@ class _Kernel:
         self._check(self.cuda.cuModuleGetFunction(ctypes.byref(self.function), self.module,
                                                   b"w4a4_gemm"), "cuModuleGetFunction")
         # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
-        self._check(self.cuda.cuFuncSetAttribute(self.function, 8, _SHARED_BYTES),
+        self._check(self.cuda.cuFuncSetAttribute(self.function, 8, self.shared),
                     "cuFuncSetAttribute")
 
     @staticmethod
@@ -281,7 +357,10 @@ class _Kernel:
 
         check(nvrtc.nvrtcCreateProgram(ctypes.byref(program), _SOURCE.encode(), b"w4a4.cu",
                                        0, None, None))
-        options = [f"-arch={arch}", "-std=c++17", "-default-device", f"-DMT={self.mt}"]
+        options = [f"-arch={arch}", "-std=c++17", "-default-device", f"-DMT={self.mt}",
+                   f"-DBK={self.bk}", f"-DSTAGES={self.stages}"]
+        if self.im2col:
+            options.append("-DIM2COL")
         array = (ctypes.c_char_p * len(options))(*[o.encode() for o in options])
         check(nvrtc.nvrtcCompileProgram(program, len(options), array))
         size = ctypes.c_size_t()
@@ -291,32 +370,36 @@ class _Kernel:
         nvrtc.nvrtcDestroyProgram(ctypes.byref(program))
         return cubin
 
-    def launch(self, a, b, sa, sb, bias, out, m: int, n: int, kb: int) -> None:
+    def launch(self, a, b, sa, sb, bias, out, m: int, n: int, kb: int,
+               geometry: tuple[int, int, int] = (0, 0, 0)) -> None:
         values = [
             ctypes.c_void_p(a.data_ptr()), ctypes.c_void_p(b.data_ptr()),
             ctypes.c_void_p(sa.data_ptr()), ctypes.c_void_p(sb.data_ptr()),
             ctypes.c_void_p(0 if bias is None else bias.data_ptr()), ctypes.c_void_p(out.data_ptr()),
             ctypes.c_int(m), ctypes.c_int(n), ctypes.c_int(kb), ctypes.c_int(bias is not None),
+            *(ctypes.c_int(v) for v in geometry),
         ]
         params = (ctypes.c_void_p * len(values))(
             *[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in values])
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         self._check(self.cuda.cuLaunchKernel(self.function, n // 128, (m + 127) // 128, 1,
-                                             self.threads, 1, 1, _SHARED_BYTES, stream, params, None),
+                                             self.threads, 1, 1, self.shared, stream, params, None),
                     "cuLaunchKernel")
 
 
-_KERNEL: _Kernel | None = None
+_KERNELS: dict[tuple, _Kernel] = {}
 _LOCK = threading.Lock()
 
 
-def _kernel() -> _Kernel:
-    global _KERNEL
-    if _KERNEL is None:
+def _kernel(k: int, im2col: bool = False) -> _Kernel:
+    config = (*(_LONG_K if k >= _LONG_K_FROM else _SHORT_K), im2col)
+    kernel = _KERNELS.get(config)
+    if kernel is None:
         with _LOCK:
-            if _KERNEL is None:
-                _KERNEL = _Kernel()
-    return _KERNEL
+            kernel = _KERNELS.get(config)
+            if kernel is None:
+                kernel = _KERNELS[config] = _Kernel(*config)
+    return kernel
 
 
 def supported(n: int, k: int) -> bool:
@@ -336,8 +419,40 @@ def w4a4_gemm(a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor, b_scale: 
     if m:
         if bias is not None and bias.dtype != torch.bfloat16:
             raise ValueError("w4a4_gemm: the bias must be BF16")
-        _kernel().launch(a, b, a_scale, b_scale, bias, out, m, n, kb)
+        _kernel(kb * 2).launch(a, b, a_scale, b_scale, bias, out, m, n, kb)
     return out
+
+
+def w4a4_conv_gemm(a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor,
+                   b_scale: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor,
+                   first_output: int = 0) -> None:
+    """A causal 3D convolution (time kernel 4, stride 2, 3x3) as a W4A4 GEMM
+    reading the im2col rows straight from the padded input.
+
+    a: [T, H + 2, W + 2, C/2] packed INT4, a_scale: [T, H + 2, W + 2, C/256];
+    b: [N, 36 * C/2] with the columns ordered (time tap, kernel row, kernel
+    column, channel), b_scale [N, 36 * C/256]; out: [outputs, H, W, N] BF16
+    rows to fill, for output frames ``first_output`` onward (frame o reads
+    input frames 2o .. 2o + 3).
+    """
+    frames, hp, wp, cb = a.shape
+    height, width = hp - 2, wp - 2
+    n = b.shape[0]
+    kb = 36 * cb
+    if (not supported(n, kb * 2) or b.shape[1] != kb or cb % 128 or not a.is_contiguous()
+            or not a_scale.is_contiguous() or out.shape[1:] != (height, width, n)
+            or not out.is_contiguous()):
+        raise ValueError("w4a4_conv_gemm: unsupported shape")
+    if 2 * (first_output + out.shape[0]) + 2 > frames:
+        raise ValueError("w4a4_conv_gemm: not enough input frames")
+    m = out.shape[0] * height * width
+    if m:
+        if bias is not None and bias.dtype != torch.bfloat16:
+            raise ValueError("w4a4_conv_gemm: the bias must be BF16")
+        skip = 2 * first_output * hp * wp  # pixels before this call's first frame
+        _kernel(kb * 2, im2col=True).launch(
+            a.view(-1, cb)[skip:], b, a_scale.view(-1, cb // 128)[skip:], b_scale, bias, out,
+            m, n, kb, geometry=(height, width, cb))
 
 
 def pack_int4(q: torch.Tensor) -> torch.Tensor:
@@ -357,4 +472,4 @@ def quantize_weight(weight: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch
     return pack_int4(q).contiguous(), scale.reshape(n, k // GROUP).contiguous()
 
 
-__all__ = ["GROUP", "pack_int4", "quantize_weight", "supported", "w4a4_gemm"]
+__all__ = ["GROUP", "pack_int4", "quantize_weight", "supported", "w4a4_conv_gemm", "w4a4_gemm"]

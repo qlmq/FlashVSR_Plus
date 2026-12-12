@@ -326,15 +326,18 @@ OPTIONS: tuple[Option, ...] = (
            quality="fp16: much closer to an FP32 decode",
            speed=NO_CHANGE, vram=NO_CHANGE, ram=NO_CHANGE),
     Option("lq_proj_dtype", "LQ projection precision", "Speed & precision", "choice", "bf16",
-           "--lq-proj-dtype", choices=("fp16", "bf16", "int8"),
+           "--lq-proj-dtype", choices=("fp16", "bf16", "int8", "int4"),
            choice_labels={"fp16": "fp16", "bf16": "bf16 (original)",
-                          "int8": "int8 (convolutions only)"},
+                          "int8": "int8 (convolutions only)",
+                          "int4": "int4 (convolutions only, W4A4)"},
            description="Precision of the LQ projection (the input-side convolutions). fp16 "
                        "also takes the input pixels without rounding them to bf16. int8 is fp16 "
-                       "with the two convolutions as INT8 matrix multiplications.",
+                       "with the two convolutions as INT8 matrix multiplications, int4 as INT4 "
+                       "ones (like --dit-quant w4a4).",
            quality="fp16: closer to FP32 (final output 58.3 vs 57.8 dB); int8: PSNR 48.5 dB "
-                   "vs fp16",
-           speed="fp16: no change; int8: 7-8% faster overall",
+                   "vs fp16; int4: PSNR 45.4 dB vs int8",
+           speed="fp16: no change; int8: 7-8% faster overall; int4: about 1.5-2% faster "
+                 "than int8",
            vram=NEGLIGIBLE, ram=NO_CHANGE, requires="int8: Triton"),
     # -- color correction -----------------------------------------------------
     Option("color_correction", "Color correction", "Color correction", "bool", False, "--cf",

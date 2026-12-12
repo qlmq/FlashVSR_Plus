@@ -305,9 +305,14 @@ groups of 256 with the same Hadamard matrix as `--dit-quant int8` and get one
 scale per row and group of 256 values. PyTorch has no INT4 matrix multiply
 and Triton cannot use the INT4 tensor cores, so the GEMM is CUDA C compiled at
 run time with NVRTC (shipped with PyTorch; no compiler needed): 128x128 tiles,
-each group accumulated exactly in INT32 and added, scaled, to float32. For a
-4K tile (46080 tokens) it is 10-15% faster than cuBLAS INT8 (Q/K/V 2.14 vs
-2.44 ms, FFN 4.16 / 3.69 vs 4.75 / 4.01 ms). With `--fast-norm` the
+each group of 256 values loaded as one K step, accumulated exactly in INT32
+and added, scaled, to float32. K = 1536 (Q/K/V, attention output, FFN up)
+loads each group of 256 values as one K step with 2 pipeline stages; longer
+K (FFN down, 8960) half a group per step with 3 stages, which is as fast
+there. For a 4K tile (46080 tokens) it is 13-23% faster than cuBLAS INT8
+(Q/K/V 1.92 vs 2.44 ms, FFN 3.65 / 3.52 vs 4.75 / 4.01 ms; with half a group
+per step everywhere Q/K/V and FFN up took 2.08 and 3.98 ms, with identical
+results). With `--fast-norm` the
 LayerNorm + modulation (and the residual adds) run inside the INT4 quantizer
 as with INT8. Per layer the output is 19.6 dB SNR against BF16 (INT8: 42.5
 dB); the final video is 37.7 dB PSNR against `--dit-quant int8` (4K:
@@ -339,6 +344,19 @@ is the same computation up to rounding, but the differences build up over
 the layers and chunks: 52.4 dB PSNR against the default (4K: Performance
 settings, 29 frames). The DiT took 19.5 instead of 20.1 s for 90 frames
 (4K: Fastest settings, about 1.5% faster, two rounds).
+
+`--lq-proj-dtype int4` runs the LQ projection's two convolutions on the same
+W4A4 GEMM. A Triton kernel rotates and quantizes every replicate-padded pixel
+(one scale per pixel and group of 256 channels; conv2 keeps the SmoothQuant
+scales of `int8`), and the GEMM reads its rows straight from that padded copy
+(implicit im2col, `w4a4_conv_gemm`; bit-identical to an im2col copy, which
+took 2-4 ms per call). A Triton epilogue applies the RMS norm and SiLU. For a
+768x3840 tile the two convolutions take 9.1 + 18.0 instead of 13.6 + 21.3 ms
+per latent frame; the whole run is 1.5% (4K: Fastest, 2.535 / 2.540 vs 2.493
+/ 2.503 fps) to 2% (FHD: Fastest) faster. The output is 45.4 dB PSNR against
+`int8` with the 4K: Performance settings. With the Fastest settings any small
+change in the projection is amplified to about 36 dB (int8 vs fp16 projection:
+36.1 dB; int4 vs fp16: 35.9 dB).
 
 Not added: the LQ projection's convolutions through TensorRT FP16 (about 10%
 faster than PyTorch FP16, but slower than `--lq-proj-dtype int8`), and

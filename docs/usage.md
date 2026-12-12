@@ -29,12 +29,13 @@ python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --kv-cache-blocks 1
 
 # Speed first, visibly lower quality (the GUI's 4K: Fastest preset): the
-# above plus INT4 DiT layers, every decoder convolution in INT8, a smaller
-# sparse-attention budget and a deduplicated prompt in cross-attention
+# above plus INT4 DiT layers and LQ projection convolutions, every decoder
+# convolution in INT8, a smaller sparse-attention budget and a deduplicated
+# prompt in cross-attention
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
     --tile-auto --dit-quant w4a4 --cf --kv-prefetch \
     --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --decoder-int8 --decoder-int8-all --lq-proj-dtype int8 --input-depth auto \
+    --decoder-int8 --decoder-int8-all --lq-proj-dtype int4 --input-depth auto \
     --attn-kernel sage_block_sparse \
     --kv-cache-blocks 1 --sparse-topk-ratio 1.5 --cross-attn-dedup
 
@@ -299,7 +300,7 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical); with `--dit-quant int8` also LayerNorm + modulation fused into the INT8 activation quantizer. |
 | `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
 | `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
-| `--lq-proj-dtype {fp16,bf16,int8}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). |
+| `--lq-proj-dtype {fp16,bf16,int8,int4}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). `int4`: the two convolutions as W4A4 GEMMs like `--dit-quant w4a4` (about 1.5-2% faster than `int8`, 45.4 dB against it). |
 | `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](performance.md)). |
 | `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
 | `--decoder-int8-all/--no-decoder-int8-all` | off | With `--decoder-tensorrt`: run every decoder convolution as INT8, including the full-resolution layers (faster, visibly softer: 39.6 dB against `--decoder-int8`). Calibrated like `--decoder-int8`, with its own ranges. |
