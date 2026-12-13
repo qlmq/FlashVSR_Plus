@@ -11,12 +11,16 @@
 * :func:`convert_dit_linears_to_int8` runs the same layers through
   comfy-kitchen's INT8 GEMM (per-channel weights, dynamic per-row
   activations, ConvRot Hadamard rotation); experimental.
+* :func:`convert_dit_linears_to_w4a4` runs them as W4A4 GEMMs (INT4 weights
+  and activations, models/int4_gemm.py); experimental, visibly less precise.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+
+from .strict import fell_back
 
 try:
     import triton
@@ -82,6 +86,7 @@ def _fast_rmsnorm_forward(self, x: torch.Tensor) -> torch.Tensor:
         or x.dtype not in (torch.bfloat16, torch.float16)
         or weight.dtype != x.dtype or x.shape[-1] > 16384
     ):
+        fell_back("rms_norm (fast)", x)
         return _EAGER_RMSNORM_FORWARD(self, x)
     cols = x.shape[-1]
     # Rows may be strided (e.g. Q/K column slices of the fused QKV output);
@@ -89,8 +94,10 @@ def _fast_rmsnorm_forward(self, x: torch.Tensor) -> torch.Tensor:
     try:
         rows_2d = x.view(-1, cols)
     except RuntimeError:
+        fell_back("rms_norm (fast)", x)
         return _EAGER_RMSNORM_FORWARD(self, x)
     if rows_2d.stride(1) != 1:
+        fell_back("rms_norm (fast)", x)
         return _EAGER_RMSNORM_FORWARD(self, x)
     rows = rows_2d.shape[0]
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -328,11 +335,11 @@ def fuse_int8_linears(layers: list[Int8Linear]) -> Int8Linear | None:
     return fused
 
 
-class Int8GeluFfn(nn.Module):
+class QuantizedGeluFfn(nn.Module):
     """``Linear -> GELU(tanh) -> Linear`` with the GELU folded into the second
     GEMM's activation quantizer (the 8960-wide GELU output never hits HBM)."""
 
-    def __init__(self, up: Int8Linear, down: Int8Linear):
+    def __init__(self, up: Int8Linear | Int4Linear, down: Int8Linear | Int4Linear):
         super().__init__()
         self.up = up
         self.down = down
@@ -389,7 +396,7 @@ def convert_dit_linears_to_int8(dit: nn.Module) -> int:
             and isinstance(ffn[1], nn.GELU) and ffn[1].approximate == "tanh"
             and ffn[2].convrot
         ):
-            block.ffn = Int8GeluFfn(ffn[0], ffn[2])
+            block.ffn = QuantizedGeluFfn(ffn[0], ffn[2])
         attention = block.self_attn
         projections = [getattr(attention, name, None) for name in ("q", "k", "v")]
         if all(isinstance(layer, Int8Linear) for layer in projections):
@@ -424,7 +431,7 @@ def convert_dit_linears_to_w4a4(dit: nn.Module) -> int:
             and isinstance(ffn[0], Int4Linear) and isinstance(ffn[2], Int4Linear)
             and isinstance(ffn[1], nn.GELU) and ffn[1].approximate == "tanh"
         ):
-            block.ffn = Int8GeluFfn(ffn[0], ffn[2])
+            block.ffn = QuantizedGeluFfn(ffn[0], ffn[2])
         attention = block.self_attn
         projections = [getattr(attention, name, None) for name in ("q", "k", "v")]
         if all(isinstance(layer, Int4Linear) for layer in projections):
@@ -467,7 +474,7 @@ def _convert_dit_linears(dit: nn.Module, make) -> int:
 
 
 __all__ = [
-    "Fp8Linear", "Int4Linear", "Int8GeluFfn", "Int8Linear", "convert_dit_linears_to_w4a4",
+    "Fp8Linear", "Int4Linear", "Int8Linear", "QuantizedGeluFfn", "convert_dit_linears_to_w4a4",
     "fuse_int4_linears", "convert_dit_linears_to_fp8", "fuse_int8_linears",
     "convert_dit_linears_to_int8", "enable_fast_rmsnorm",
 ]

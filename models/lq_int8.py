@@ -49,6 +49,8 @@ GEMM_ROWS = 14336
 # are kept and reused across calls. Allocating them fresh every time split
 # large cached blocks that other long-lived tensors then pinned: at FHD the
 # TensorRT decoder's 3.9 GiB workspace no longer fit (4.8 GiB unreleasable).
+# The runners release them once per chunk, before the decoder, where VRAM use
+# peaks: 4K Performance then peaks at 9.1 instead of 10.1 GiB, same speed.
 _SCRATCH: dict = {}
 
 
@@ -66,6 +68,7 @@ def _scratch(name: str, shape, dtype: torch.dtype, device) -> torch.Tensor:
 
 
 def release_scratch() -> None:
+    """Give the buffers back to PyTorch's cache (the next call makes new ones)."""
     _SCRATCH.clear()
 
 if triton is not None:

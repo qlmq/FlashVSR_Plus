@@ -239,7 +239,9 @@ class MainWindow(QMainWindow):
         self._running_changed(False)
         self.log_event("info", tr("Started ({note})").format(note=environment_note()))
         for job in self.model.jobs:
-            if not job.info:
+            # Again after an error: the file may be reachable now (a network
+            # drive, a copy that was still running).
+            if not job.info or job.info.get("error"):
                 self._probe(job)
         self._selection_changed()
         if LOAD_PROBLEMS:
@@ -555,7 +557,7 @@ class MainWindow(QMainWindow):
             self.settings_panel.refresh()
             if job.status != RUNNING or job.result:
                 self._show_info()
-        if job.status != RUNNING:
+        if job.status != RUNNING or not job.produced:  # also when it starts
             self._schedule_save()
         self._update_queue_label()
 
@@ -679,4 +681,6 @@ class MainWindow(QMainWindow):
         settings.setValue("job_columns", self.table.horizontalHeader().saveState())
         settings.setValue("job_column_names", "|".join(COLUMNS))
         self.model.save()
+        self.pool.clear()
+        probe.cancel_all()
         event.accept()

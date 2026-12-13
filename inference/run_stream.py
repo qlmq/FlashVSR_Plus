@@ -62,7 +62,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--height", type=int, default=None,
         help="output height; when omitted it follows the input's display aspect ratio "
-             "(rounded to a multiple of 8 with --tile / --full-frame, else 128)",
+             "(rounded to a multiple of 8). Without --tile / --full-frame a size that is not "
+             "a multiple of 128 is processed larger and downscaled at the end",
     )
     parser.add_argument(
         "--width", type=int, default=None,
@@ -399,8 +400,8 @@ def _watch_cancel() -> None:
     the process would leave them behind. Raised in the main thread once it
     returns from what it is waiting for (a CUDA sync, a queue).
 
-    Every ffmpeg this process starts must get its own stdin (imageio-ffmpeg
-    pipes, DEVNULL elsewhere): ffmpeg polls stdin for key presses, and on a
+    Every ffmpeg this process starts must get its own stdin (a pipe for the
+    encoder, DEVNULL elsewhere): ffmpeg polls stdin for key presses, and on a
     handle shared with this thread's blocking read it waits for that read to
     end (the SVT-AV1 test encode hung for minutes)."""
     import _thread
@@ -418,6 +419,68 @@ def _watch_cancel() -> None:
             pass
 
     threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
+
+
+def _ignored_options(args: argparse.Namespace) -> list[str]:
+    """Warnings for options that have no effect with the others given."""
+    defaults = build_parser()
+    split = args.tile or args.full_frame
+
+    def given(*names: str) -> str:
+        """The flags among ``names`` (argparse dests) not at their default."""
+        flags = []
+        for name in names:
+            default, value = defaults.get_default(name), getattr(args, name)
+            if str(value) != str(default):
+                flag = "--" + name.replace("_", "-")
+                flags.append("--no-" + flag[2:] if default is True and value is False else flag)
+        return " / ".join(flags)
+
+    rules = []
+    tile_only = ("tile_auto", "tile_height", "tile_width", "tile_max_pixels", "tile_overlap")
+    if split:
+        rules += [
+            (given("cache_offload_mode", "offload_original_cache"),
+             "with --tile / --full-frame (every layer's KV cache is kept in host RAM)"),
+            (given("decode_every"),
+             "with --tile / --full-frame (input is always read in segments and decoded every "
+             "4-latent stream chunk)"),
+        ]
+        if args.full_frame:
+            rules.append((given(*tile_only), "with --full-frame (the frame is one tile)"))
+        elif not args.tile_auto:
+            rules.append((given("tile_max_pixels"), "without --tile-auto"))
+        if args.kv_prefetch and not args.pin_host_memory:
+            rules.append(("--kv-prefetch", "with --no-pin-host-memory"))
+    else:
+        rules += [
+            (given(*tile_only), "without --tile"),
+            (given("decoder_tile_height", "decoder_tile_width", "decoder_tile_overlap",
+                   "pin_host_memory", "kv_prefetch", "kv_resident_layers",
+                   "color_correction_batch"),
+             "without --tile / --full-frame"),
+            (given("decoder_mem_resident"),
+             "without --tile / --full-frame (the decoder memory moves to host memory once per "
+             "--decode-every segment)"),
+        ]
+    if not args.decoder_tensorrt:
+        rules.append((given("decoder_int8", "decoder_int8_all"), "without --decoder-tensorrt"))
+    if not args.color_correction:
+        rules.append((given("color_correction_levels", "color_correction_chunk_size",
+                            *(("color_correction_batch",) if split else ())), "without --cf"))
+    if args.temporal_compression == 4:
+        rules.append((given("temporal_merge", "temporal_gaussian_sigma"),
+                      "with --temporal-compression 4"))
+    family = CODECS[args.video_codec].family
+    if family == "nvenc":
+        rules.append((given("video_threads"), f"with {args.video_codec} (a GPU encoder)"))
+    for name, owner in (("x265_params", "x265"), ("x264_params", "x264"),
+                        ("svtav1_params", "svtav1"), ("nvenc_options", "nvenc")):
+        if family != owner:
+            rules.append((given(name), f"with {args.video_codec}"))
+    return [
+        f"{flags} {'are' if ' / ' in flags else 'is'} ignored {why}" for flags, why in rules if flags
+    ]
 
 
 def _emit(enabled: bool, event: str, **fields) -> None:
@@ -519,10 +582,6 @@ def _input_frame_count(path: str, probe) -> tuple[int, bool] | None:
 
 
 _FRAME_COUNTS: dict[str, tuple[int, bool] | None] = {}
-
-
-def _encoder_summary(encoder) -> str:
-    return encoder.summary()
 
 
 def _total_ram_gib() -> float | None:
@@ -704,24 +763,7 @@ def main() -> None:
         ),
     )
     paths = model_paths_for_mode(root, args.mode, args.ckpt_dir)
-    warnings = []
-    if (args.tile or args.full_frame) and (
-        args.cache_offload_mode != "auto" or args.offload_original_cache
-    ):
-        warnings.append(
-            "--cache-offload-mode / --offload-original-cache are ignored with "
-            "--tile / --full-frame (every layer's KV cache is kept in host RAM)"
-        )
-    if not (args.tile or args.full_frame) and args.decoder_mem_resident != 0:
-        warnings.append(
-            "--decoder-mem-resident is ignored without --tile / --full-frame (the decoder "
-            "memory moves to host memory once per --decode-every segment)"
-        )
-    if (args.tile or args.full_frame) and str(args.decode_every) != "auto":
-        warnings.append(
-            "--decode-every is ignored with --tile / --full-frame (input is always "
-            "read in segments and decoded every 4-latent stream chunk)"
-        )
+    warnings = _ignored_options(args)
     # --benchmark inference still quantizes to the codec's bit depth but never
     # encodes, so it skips the test encode.
     video_encoder = video_encoder_from_args(args, preflight=args.benchmark != "inference")
@@ -869,7 +911,7 @@ def main() -> None:
             size += " " + console.dim(
                 f"(processed at {process_size[1]}×{process_size[0]}, then downscaled)"
             )
-        console.cont(f"{size} · {_encoder_summary(video_encoder)}")
+        console.cont(f"{size} · {video_encoder.summary()}")
         for warning in warnings:
             console.warn(warning)
         if audio_note:
@@ -919,7 +961,7 @@ def main() -> None:
         )
         torch.cuda.synchronize(device)
         finished_ok = True
-        bar.produced = max(bar.produced, result.frames)  # runners without chunk events
+        bar.produced = max(bar.produced, result.frames)
         finish_calibration = getattr(pipeline.bundle.decoder, "finish_calibration", None)
         if finish_calibration is not None:
             finish_calibration()

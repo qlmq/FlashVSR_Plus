@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from models.strict import fell_back
+
 try:
     import triton
     import triton.language as tl
@@ -187,6 +189,7 @@ class WaveletColorCorrector:
                     self.levels, corrected_video[:, :, start:stop],
                 )
             return corrected_video
+        fell_back("wavelet color correction", generated)
         for start in range(0, generated.shape[2], self.chunk_size):
             stop = min(start + self.chunk_size, generated.shape[2])
             content = generated[:, :, start:stop].permute(0, 2, 1, 3, 4)

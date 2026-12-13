@@ -143,8 +143,19 @@ def _set_aside(path: Path, problems: list[str]) -> None:
     LOAD_PROBLEMS.append(f"{path.name} → {target.name}\n" + "\n".join(f"  - {p}" for p in shown))
 
 
+def _saved_values(values: dict, defaults: dict | None, keys=None) -> dict:
+    """Values stored as differences from ``defaults``, those of the version
+    that saved them, as differences from today's: an option left at a default
+    that has changed since keeps the value it had."""
+    today = default_values()
+    changed = {key: value for key, value in (defaults or {}).items()
+               if key in today and value != today[key] and (keys is None or key in keys)}
+    return {**changed, **values}
+
+
 # ---------------------------------------------------------------------------
-# Presets: stored as differences from the CLI defaults. Processing presets
+# Presets: stored as differences from the CLI defaults (saved along with
+# them, see _saved_values). Processing presets
 # hold every option but the encoder's; encoding presets hold only those, so
 # the two are chosen and applied independently.
 # ---------------------------------------------------------------------------
@@ -252,7 +263,8 @@ class PresetStore:
                 # Built-in presets come from the code, so changes to them
                 # reach the GUI; the file holds only the user's own (files
                 # written before kept copies of the built-ins: ignored).
-                saved = {name: values for name, values in data.get("presets", {}).items()
+                saved = {name: _saved_values(values, data.get("defaults"), self.keys)
+                         for name, values in data.get("presets", {}).items()
                          if name not in builtin}
                 for name, values in saved.items():
                     problems += [tr("Preset \"{name}\": {problem}").format(name=name, problem=problem)
@@ -312,7 +324,7 @@ class PresetStore:
         """Write the default and the user's presets (not the built-ins)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         own = {name: values for name, values in self.presets.items() if name not in self.builtin}
-        data = {"default": self.default, "presets": own}
+        data = {"default": self.default, "defaults": self._own(default_values()), "presets": own}
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(self.path)
@@ -370,7 +382,8 @@ class JobModel(QAbstractTableModel):
             problems = []
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                items = data.get("jobs", [])
+                items = [{**item, "values": _saved_values(item.get("values", {}), data.get("defaults"))}
+                         for item in data.get("jobs", [])]
                 for number, item in enumerate(items, 1):
                     name = Path(item["input"]).name
                     problems += [tr("Job {number} ({name}): {problem}").format(
@@ -458,7 +471,7 @@ class JobModel(QAbstractTableModel):
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"jobs": [job.to_json() for job in self.jobs]}
+        data = {"defaults": default_values(), "jobs": [job.to_json() for job in self.jobs]}
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         temp.replace(self.path)

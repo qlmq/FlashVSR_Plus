@@ -415,6 +415,14 @@ def w4a4_gemm(a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor, b_scale: 
     n = b.shape[0]
     if not supported(n, kb * 2) or b.shape[1] != kb:
         raise ValueError(f"w4a4_gemm: unsupported shape M={m} N={n} K={kb * 2}")
+    # The kernel gets bare pointers: anything else would read wrong values.
+    for name, value, shape, dtype in (
+        ("a", a, (m, kb), torch.uint8), ("a_scale", a_scale, (m, kb // 128), torch.float32),
+        ("b", b, (n, kb), torch.uint8), ("b_scale", b_scale, (n, kb // 128), torch.float32),
+    ):
+        if value.dtype != dtype or tuple(value.shape) != shape or not value.is_contiguous():
+            raise ValueError(f"w4a4_gemm: {name} must be contiguous {dtype} {shape}, "
+                             f"got {value.dtype} {tuple(value.shape)}")
     out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
     if m:
         if bias is not None and bias.dtype != torch.bfloat16:

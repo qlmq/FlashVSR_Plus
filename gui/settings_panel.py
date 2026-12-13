@@ -110,6 +110,8 @@ class Field(QObject):
             self.check.blockSignals(False)
         elif option.kind == "choice":
             combo = self.combo
+            if combo.view().isVisible():
+                return  # its list is open (a running job reports every chunk)
             combo.blockSignals(True)
             combo.clear()
             if value is MIXED:
@@ -131,7 +133,11 @@ class Field(QObject):
             else:
                 text = "" if value is None else (f"{value:g}" if isinstance(value, float) else str(value))
                 placeholder = _placeholder(option, context)
-            if not self.edit.hasFocus() or self.edit.text() != text:
+            # Not while the user types: a running job among the selected ones
+            # refreshes the panel at every chunk.
+            if self.edit.hasFocus() and self.edit.isModified():
+                return
+            if self.edit.text() != text:
                 self.edit.setText(text)
             self.edit.setPlaceholderText(placeholder)
             self._shown_text = text
@@ -148,7 +154,13 @@ class Field(QObject):
         if data != "__mixed__":
             self.edited.emit(data)
 
+    def discard_typed(self) -> None:
+        """Forget unfinished typing (other jobs were selected)."""
+        if self.option.kind not in ("bool", "choice"):
+            self.edit.setModified(False)
+
     def _text_finished(self) -> None:
+        self.edit.setModified(False)
         text = self.edit.text().strip()
         if text == self._shown_text:
             return  # unchanged (keeps "(mixed)" fields untouched)
@@ -363,6 +375,9 @@ class SettingsPanel(QWidget):
             combo.blockSignals(False)
 
     def set_jobs(self, jobs: list[Job]) -> None:
+        if jobs != self.jobs:
+            for field in self.fields.values():
+                field.discard_typed()
         self.jobs = jobs
         self.refresh()
 

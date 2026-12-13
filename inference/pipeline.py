@@ -57,12 +57,15 @@ class FlashVSRInferencePipeline:
         self,
         request: InferenceRequest | None = None,
         *,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[[object], None] | None = None,
         video_encoder: VideoEncoderConfig | None = None,
         prefetched_input: PrefetchIterator | None = None,
         **kwargs,
     ) -> InferenceResult:
-        """``prefetched_input`` is an :func:`open_tiled_input` reader for this
+        """``progress`` receives text messages, ``ChunkProgress`` events and
+        ``TemporaryFile`` announcements.
+
+        ``prefetched_input`` is an :func:`open_tiled_input` reader for this
         request, started early (e.g. before the model was loaded). The
         pipeline takes ownership and closes it."""
         try:
@@ -190,6 +193,11 @@ class FlashVSRInferencePipeline:
                 )
                 if progress is not None and destination is not None:
                     progress("Video saved")
+            elif video is not None and request.benchmark == "inference":
+                # Quantize and copy to the host like a real run.
+                counter = _make_writer(request, None, fps, video_encoder)
+                counter.append(video)
+                artifact = counter.verify()
             if destination is not None and audio_source is not None and encoded_path is not None:
                 mux_source_audio(encoded_path, audio_source, destination,
                                  codec=video_encoder.codec,
@@ -275,7 +283,7 @@ class FlashVSRInferencePipeline:
         self,
         request: InferenceRequest,
         *,
-        progress: Callable[[str], None] | None,
+        progress: Callable[[object], None] | None,
         video_encoder: VideoEncoderConfig,
         prefetched_input: PrefetchIterator | None = None,
     ) -> InferenceResult:

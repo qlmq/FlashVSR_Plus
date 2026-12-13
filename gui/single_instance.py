@@ -40,6 +40,12 @@ class SingleInstance(QObject):
         one to come to the front and return False."""
         if self.lock.tryLock(0):
             return True
+        if self.lock.error() != QLockFile.LockError.LockFailedError:
+            # Not held by another GUI: the lock file cannot be written. Start
+            # without the check rather than not at all.
+            print(f"single instance check skipped: cannot lock {self.lock.fileName()}",
+                  file=sys.stderr)
+            return True
         if sys.platform == "win32":
             # Let the running GUI take the foreground (Windows allows that
             # only to the process the user started last, or one it permits).

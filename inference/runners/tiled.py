@@ -26,13 +26,15 @@ from inference.config import INPUT_MULTIPLE, TEMPORAL_DOWNSAMPLE
 from inference.postprocessing import WaveletColorCorrector
 from inference.output import quantize_frames, video_to_frames
 from inference.preprocessing import TemporalVideoStream
-from inference.preprocessing.input import fill_from, lq_to
+from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
 from inference.streaming.host_memory import HostBufferPool, ScopedHostBuffers
 from inference.tiling import (
     TileRegion, auto_tile_size, padded_extent, plan_tiles, tile_weights,
 )
 from inference.timing import ChunkProgress, StageTimer
+
+from models.lq_int8 import release_scratch
 
 from .base import RunnerOutput
 from .stream import StreamRunner, _merge_segment_groups
@@ -162,18 +164,9 @@ class TiledStreamRunner(StreamRunner):
         # Attention layers copy host caches to the GPU on demand.
 
     def _park(self, tile: _TileState) -> None:
-        state = tile.stream
-        # Offloaded layers move their KV to the host inside forward_stream, so
-        # normally those entries are already host buffers; stash any that are
-        # not. Resident layers (--kv-resident-layers) stay on the GPU.
-        offload = state.attention_cache_offload_layers
-        state.attention_cache = [
-            entry if entry is None or index not in offload else tuple(
-                tile.host.stash(("kv_park", index, part), value)
-                for part, value in enumerate(entry)
-            )
-            for index, entry in enumerate(state.attention_cache)
-        ]
+        # The KV needs nothing here: forward_stream already moved the
+        # offloaded layers' to host buffers, and resident layers
+        # (--kv-resident-layers) stay on the GPU.
         projection = self.bundle.denoiser.LQ_proj_in
         tile.projection = {}
         for name in _PROJECTION_STATE:
@@ -239,7 +232,7 @@ class TiledStreamRunner(StreamRunner):
             del decoded
         return accumulator.div_(total)
 
-    def _finish_frames(self, corrector, video, reference, device, depth=8, host=None, download=None):
+    def _finish_frames(self, corrector, video, reference, device, depth=8, download=None):
         """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
 
         Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
@@ -261,9 +254,8 @@ class TiledStreamRunner(StreamRunner):
             stop = min(start + batch, count)
             generated = video[:, :, start:stop].to(device)
             if corrector is not None:
-                style = self._reference_on_device(
-                    reference[:, :, start:stop], device, host, batch
-                )
+                # Through pinned staging on its own stream (_PinnedStaging).
+                style = lq_to(reference[:, :, start:stop], device=device, dtype=torch.float32)
                 generated = corrector(generated, style)
                 del style
             if download is not None:
@@ -275,56 +267,13 @@ class TiledStreamRunner(StreamRunner):
             download.submit()
         return frames
 
-    def _reference_on_device(self, reference, device, host, batch):
-        """The color reference batch as float32 on ``device``.
-
-        The host window is a strided slice of a channel-first video; copying
-        it from pageable memory (and converting on the CPU) took about 4x
-        longer than staging it in a reused page-locked buffer and converting
-        on the GPU. Bit-identical: lq_to does the same arithmetic on device.
-
-        The upload runs on its own stream into one of two alternating
-        buffers: waiting before reusing a buffer then waits only for that
-        copy, not for the color correction queued ahead of it on the compute
-        stream (that wait emptied the GPU queue every batch, about 37 ms of
-        idle GPU per 4 frames at 4K).
-        """
-        if host is None or device.type != "cuda" or reference.device.type != "cpu":
-            return lq_to(reference, device=device, dtype=torch.float32)
-        if getattr(self, "_reference_stream", None) is None:
-            self._reference_stream = torch.cuda.Stream(device)
-            self._reference_copied = [None, None]
-            self._reference_slot = 0
-        slot = self._reference_slot = 1 - self._reference_slot
-        shape = (*reference.shape[:2], batch, *reference.shape[3:])
-        staging = host.get(
-            ("color_reference", slot), torch.empty(shape, dtype=reference.dtype, device="meta")
-        )[:, :, :reference.shape[2]]
-        if self._reference_copied[slot] is not None:
-            # This buffer's previous upload must finish before it is reused.
-            self._reference_copied[slot].synchronize()
-        fill_from(staging, reference)
-        stream = self._reference_stream
-        current = torch.cuda.current_stream(device)
-        # Allocated on the compute stream (see _PinnedStaging.upload: the copy
-        # stream's own cache held 0.37 GiB the computation could not reuse).
-        on_device = torch.empty(staging.shape, dtype=staging.dtype, device=device)
-        stream.wait_stream(current)
-        with torch.cuda.stream(stream):
-            on_device.copy_(staging, non_blocking=True)
-            copied = torch.cuda.Event()
-            copied.record(stream)
-        self._reference_copied[slot] = copied
-        current.wait_event(copied)
-        return lq_to(on_device, device=device, dtype=torch.float32)
-
     @torch.inference_mode()
     def run(
         self,
         lq_video: TemporalVideoStream,
         context: torch.Tensor | None,
         *,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[[object], None] | None = None,
         segment_writer=None,
         output_frame_limit: int | None = None,
     ) -> RunnerOutput:
@@ -559,6 +508,7 @@ class TiledStreamRunner(StreamRunner):
                     if not single:
                         with timer.stage("tile_swap"):
                             self._park(tile)
+                    release_scratch()  # INT8 / INT4 LQ projection buffers
                     with timer.stage("decoder"):
                         decoded = self._decode(
                             tile, denoised, region.crop(decoder_lq_model),
@@ -614,7 +564,7 @@ class TiledStreamRunner(StreamRunner):
                     with timer.stage("color" if corrector is not None else "quantize"):
                         frames = self._finish_frames(
                             corrector, video, reference[:, :, :frame_count], device,
-                            depth=getattr(segment_writer, "input_depth", 8), host=pool,
+                            depth=getattr(segment_writer, "input_depth", 8),
                             download=download,
                         )
                     with timer.stage("write"):

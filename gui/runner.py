@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
+from gui import project_env
 from gui.i18n import tr
 from gui.jobs import CANCELED, DONE, FAILED, RUNNING, WAITING, Job, format_size
 from gui.options import to_args, validate
@@ -138,6 +139,12 @@ class QueueRunner(QObject):
         process = QProcess(self)
         process.setWorkingDirectory(str(REPO_ROOT))
         env = QProcessEnvironment.systemEnvironment()
+        # run_stream applies .env itself (see gui.project_env).
+        for key, value in project_env.REPLACED.items():
+            if value is None:
+                env.remove(key)
+            else:
+                env.insert(key, value)
         for key, value in (("PYTHONUNBUFFERED", "1"), ("PYTHONIOENCODING", "utf-8"),
                            ("PYTHONUTF8", "1"), ("NO_COLOR", "1")):
             env.insert(key, value)
@@ -184,6 +191,7 @@ class QueueRunner(QObject):
             elif kind == "done":
                 job.result = data
                 job.produced = data.get("frames", job.produced)
+                job.total = job.produced  # it was estimated for some inputs
             self.job_updated.emit(job)
             return
         job.add_log(line)

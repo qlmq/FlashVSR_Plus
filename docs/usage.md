@@ -302,6 +302,7 @@ Quality reserves about 0.7 GiB more without it, same output).
 ## Options added or changed
 
 These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#cli-options).
+Options that have no effect with the others given (`--decoder-int8` without `--decoder-tensorrt`, `--tile-auto` without `--tile`, ...) are listed as warnings at the start of the run.
 
 | Option | Default | Description |
 |---|---:|---|
@@ -348,7 +349,7 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
 | `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
 | `--audio-fallback {stop,flac,alac,pcm,aac}` | `stop` | When the source audio cannot be copied into the output container as it is (DVD LPCM into `.mp4` / `.mkv` / `.mov`, TrueHD into `.mp4` / `.mov`, FLAC / Opus into `.mov`): `stop` before the model loads (checked by writing a second of it), or convert it to FLAC (lossless, not into `.mov`), ALAC (lossless), PCM (lossless, 16 or 24-bit as the source) or AAC 320 kb/s. Audio that can be copied is always copied. |
-| `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options. |
+| `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options, `-tune` and the quality included. |
 | `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`, `temporary`) and stop like Ctrl+C on a `cancel` line on stdin. |
 
 ## Attention backends

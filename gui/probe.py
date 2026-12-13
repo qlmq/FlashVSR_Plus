@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 OUTPUT_SUFFIX = "-flashvsrp"
@@ -34,11 +35,43 @@ def ffmpeg_exe() -> str:
         return shutil.which("ffmpeg") or "ffmpeg"
 
 
-def _run(command: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", timeout=timeout, creationflags=_NO_WINDOW,
-    )
+# Counting packets reads the whole file (slow over a network); only a hung
+# read should run into this.
+COUNT_TIMEOUT = 1800.0
+_running: set[subprocess.Popen] = set()
+_lock = threading.Lock()
+_closing = False
+
+
+def _run(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+    with _lock:
+        if _closing:
+            raise subprocess.SubprocessError("closing")
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+        )
+        _running.add(process)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
+    finally:
+        with _lock:
+            _running.discard(process)
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
+
+
+def cancel_all() -> None:
+    """The window closes: end the running probes, which the process would
+    otherwise wait for, and start no more."""
+    global _closing
+    with _lock:
+        _closing = True
+        for process in _running:
+            process.kill()
 
 
 def count_frames(path: str) -> int | None:
@@ -55,8 +88,8 @@ def count_frames(path: str) -> int | None:
             pass
     try:
         done = _run([ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", path,
-                     "-map", "0:v:0", "-c", "copy", "-f", "null", "-"])
-    except OSError:
+                     "-map", "0:v:0", "-c", "copy", "-f", "null", "-"], timeout=COUNT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
         return None
     counts = re.findall(r"frame=\s*(\d+)", done.stderr)
     return int(counts[-1]) if done.returncode == 0 and counts and int(counts[-1]) > 0 else None

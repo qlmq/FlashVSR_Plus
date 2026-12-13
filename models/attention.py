@@ -22,7 +22,6 @@ from .attention_backends import (
 from .attention_backends.sparse import partition_heads, reverse_heads
 from .attention_backends.sparse import build_stream_sparse_layout
 from .attention_backends.sol import stream_sol_attention
-from .attention_backends.sage import stream_sage_attention
 
 try:
     from flashvsr_attn import stream_block_sparse_attention
@@ -41,7 +40,6 @@ class AttentionRuntime:
     stream_block_size: int = 1
     stream_ffn_chunk_tokens: int | None = None
     stream_block_m: int = 128
-    stream_compact_cache: bool = False
     stream_write_cache: bool = True
     stream_release_workspaces: bool = False
 
@@ -91,8 +89,8 @@ class DenseSelfAttention(nn.Module):
         self.norm_k = RMSNorm(dim, eps)
 
     def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Q, K and V projections; one GEMM when --dit-quant int8 fused them (column
-        slices of its output, bit-identical to the separate layers)."""
+        """Q, K and V projections; one GEMM when --dit-quant int8 / w4a4 fused them
+        (column slices of its output, bit-identical to the separate layers)."""
         fused = getattr(self, "qkv_fused", None)
         if fused is None:
             return self.q(x), self.k(x), self.v(x)
@@ -387,6 +385,9 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         elif self.config.kernel == "sage_block_sparse":
             # INT8 QK / FP16 P.V with the learned block mask (output changes slightly).
             # Stored straight in token order: no reverse permute / transpose.
+            # Imported here: the module needs Triton, which is optional.
+            from .attention_backends.sage import stream_sage_attention
+
             output = stream_sage_attention(
                 q_windows, k_windows, v_windows, layout.block_mask,
                 token_shape=runtime.token_shape, window=window,
@@ -421,15 +422,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             output = output.reshape(batch, heads, query_blocks, block_tokens, head_dim)
             output = reverse_heads(output, runtime.token_shape, window, padded_shape)
         next_cache = None
-        if use_cache and runtime.stream_write_cache and runtime.stream_compact_cache:
-            # The layout retains a contiguous suffix of complete temporal grids.
-            # Clone into compact storage: a view would retain the entire KV cat.
-            keep = layout.cache_indices.shape[2]
-            next_cache = tuple(
-                value[:, :, -keep:].detach().clone(memory_format=torch.contiguous_format)
-                for value in (k_windows, v_windows)
-            )
-        elif use_cache and runtime.stream_write_cache:
+        if use_cache and runtime.stream_write_cache:
             gather = layout.cache_indices[..., None, None].expand(
                 -1, -1, -1, block_tokens, head_dim
             )
@@ -540,7 +533,7 @@ def _context_plan(context: torch.Tensor):
     once, weighted by how often it occurs (the prompt is 61 tokens padded
     with 451 identical rows). None when there is little to gain."""
     if _CONTEXT_PLAN and _CONTEXT_PLAN[0] is context:
-        return _CONTEXT_PLAN[2]
+        return _CONTEXT_PLAN[1]
     plan = None
     if context.shape[0] == 1:
         rows = context[0]
@@ -563,7 +556,7 @@ def _context_plan(context: torch.Tensor):
             index = torch.tensor(slots, dtype=torch.long, device=context.device)
             bias = torch.tensor(biases, dtype=context.dtype, device=context.device)
             plan = (index, bias.view(1, 1, 1, -1))
-    _CONTEXT_PLAN[:] = [context, None, plan]
+    _CONTEXT_PLAN[:] = [context, plan]
     return plan
 
 
@@ -602,9 +595,9 @@ class CrossAttention(nn.Module):
         (every chunk and tile of a job; DiT.forward_stream embeds it once)."""
         cached = getattr(self, "_context_cache", None)
         if (
-            cached is not None and cached[0] is context and cached[2] is context_mask
+            cached is not None and cached[0] is context and cached[1] is context_mask
         ):
-            return cached[3:]
+            return cached[2:]
         bias = None
         source = context
         if self.dedup_context and context_mask is None and not torch.is_grad_enabled():
@@ -618,7 +611,7 @@ class CrossAttention(nn.Module):
         ).transpose(1, 2)
         v = self.v(source).view(batch, -1, self.num_heads, self.head_dim).transpose(1, 2)
         if not torch.is_grad_enabled():
-            self._context_cache = (context, None, context_mask, k, v, bias)
+            self._context_cache = (context, context_mask, k, v, bias)
         return k, v, bias
 
 

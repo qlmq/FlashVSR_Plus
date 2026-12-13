@@ -7,6 +7,7 @@ Run from the repository root:  python -m gui.check_options
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 from gui.options import CODECS as GUI_CODECS
@@ -31,6 +32,14 @@ def main() -> int:
             problems.append(f"{dest}: flag {option.flag} not in {action.option_strings}")
         if option.default != action.default:
             problems.append(f"{dest}: default {option.default!r} != CLI {action.default!r}")
+        negatable = isinstance(action, argparse.BooleanOptionalAction)
+        if option.negatable != negatable:
+            problems.append(f"{dest}: negatable {option.negatable} != CLI {negatable}")
+        kinds = (("choice",) if action.choices and action.nargs != "?" else
+                 ("bool",) if action.nargs == 0 else
+                 {int: ("int",), float: ("float",)}.get(action.type, ("str", "dir", "file", "choice")))
+        if option.kind not in kinds:
+            problems.append(f"{dest}: kind {option.kind} != CLI {' / '.join(kinds)}")
         if action.choices and not callable(option.choices):
             if set(map(str, option.choices)) != set(map(str, action.choices)):
                 problems.append(f"{dest}: choices {option.choices} != CLI {tuple(action.choices)}")

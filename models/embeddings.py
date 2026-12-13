@@ -6,6 +6,8 @@ import math
 
 import torch
 
+from .strict import fell_back
+
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     if dim % 2:
@@ -119,6 +121,7 @@ def apply_rope_3d(
     cos_table, sin_table = _rope_tables(shape, x.shape[-1], x.device, temporal_offset)
     if _fused_rope_available(x, cos_table):
         return _fused_rope(x, cos_table, sin_table)
+    fell_back("rope", x)
     cos = cos_table.view(1, 1, cos_table.shape[0], -1)
     sin = sin_table.view(1, 1, sin_table.shape[0], -1)
     tokens = x.shape[-2]
@@ -367,6 +370,7 @@ def apply_rope_3d_windows(
         return output.view(batch, heads, blocks, tokens // blocks, dim)
     from .attention_backends.sparse import partition_heads
 
+    fell_back("rope + windows", x)
     if norm is not None:
         rstd, weight = norm
         scale = rstd.view(batch, 1, tokens, 1)

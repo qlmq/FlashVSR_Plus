@@ -16,6 +16,8 @@ from functools import lru_cache
 
 import torch
 
+from .strict import fell_back
+
 try:
     import triton
     import triton.language as tl
@@ -225,13 +227,16 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor 
         triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16)
         or weight.dtype != x.dtype or x.shape[-1] > 16384 or not x.numel()
     ):
+        fell_back("rms_norm", x)
         return None
     cols = x.shape[-1]
     try:
         rows_2d = x.view(-1, cols)
     except RuntimeError:
+        fell_back("rms_norm", x)
         return None
     if rows_2d.stride(1) != 1:
+        fell_back("rms_norm", x)
         return None
     rows = rows_2d.shape[0]
     stride = rows_2d.stride(0) if rows > 1 else cols
@@ -291,6 +296,7 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
     factor = 1 + scale
     if _usable(x) and _vector_ok(factor, x) and _vector_ok(shift, x):
         return _launch(x, None, factor, shift, torch.empty_like(x), gated=False)
+    fell_back("modulate", x)
     return x * factor + shift
 
 
@@ -304,6 +310,7 @@ def gated_residual(
         and (out is None or (_rows_ok(out) and out.shape == x.shape and out.dtype == x.dtype))
     ):
         return _launch(x, y, gate, None, torch.empty_like(x) if out is None else out, gated=True)
+    fell_back("gated_residual", x)
     result = x + gate * y
     if out is not None:
         out.copy_(result)

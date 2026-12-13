@@ -199,7 +199,14 @@ Fastest 6.45 → 6.28. `4K: Performance` drops from 13.03 to 10.39 GiB, mostly
 by no longer keeping decoder memory on the GPU (see above); with AV1 NVENC
 its GPU memory peaks at 13.3 GiB.
 
-`--benchmark` speed is unchanged (4K Balanced 1.526 / 1.526 → 1.528 / 1.517
+The INT8 / INT4 LQ projection (Performance and Fastest) also gives its work
+buffers (up to 1.2 GiB) back before every decode, where VRAM use peaks: 4K
+Performance peaks at 9.07 instead of 10.09 GiB in use (12.5 instead of
+13.5 GiB of GPU memory with AV1 NVENC), FHD Performance at 8.62 instead of
+9.39 GiB, at the same speed (1.922 / 1.919 → 1.915 / 1.917 and 7.400 /
+7.367 → 7.379 / 7.397 fps, 181 frames) and with the same output.
+
+For the two allocator fixes above, `--benchmark` speed is unchanged (4K Balanced 1.526 / 1.526 → 1.528 / 1.517
 fps, Performance 2.041 / 2.056 → 2.050 / 2.047, FHD Performance 6.73 → 6.72,
 FHD Quality 3.238 / 3.237 → 3.233 / 3.246, two back-to-back runs, 90 / 61
 frames; Performance still with 4 resident decoder sub-tiles in both). Keeping the LQ projection's causal

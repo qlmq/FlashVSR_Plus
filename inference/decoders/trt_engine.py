@@ -350,14 +350,9 @@ class _Engine:
         frames = torch.empty(
             (1, 4 * steps, *frame_shape[1:]), device=x.device, dtype=torch.float16
         )
-        try:
-            workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
-        except torch.OutOfMemoryError:
-            # The block (2-5 GiB) can fail to fit in PyTorch's cached free
-            # memory when that is fragmented (seen at FHD with
-            # --lq-proj-dtype int8); return the cache to the driver and retry.
-            torch.cuda.empty_cache()
-            workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
+        # 2-5 GiB. PyTorch returns its cached free memory to the driver and
+        # retries on its own before it reports out of memory.
+        workspace = torch.empty(self.memory_size, device=x.device, dtype=torch.uint8)
         context = self.context
         context.set_device_memory(workspace.data_ptr(), self.memory_size)
         stream = torch.cuda.current_stream(x.device)
@@ -424,9 +419,14 @@ class TensorRTDecoderRunner:
             self.amax = self._load_ranges()
 
     @property
+    def calibrated(self) -> bool:
+        """Whether the engines run in INT8 (else FP16, also while calibrating)."""
+        return self.int8 and self.amax is not None
+
+    @property
     def precision(self) -> str:
-        """What the engines run: 'INT8', or 'FP16' (also while calibrating)."""
-        if self.int8 and self.amax is not None:
+        """The engines' precision for messages: 'INT8', 'INT8 (all layers)' or 'FP16'."""
+        if self.calibrated:
             return "INT8 (all layers)" if self.int8_all else "INT8"
         return "FP16"
 
@@ -486,7 +486,7 @@ class TensorRTDecoderRunner:
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         gpu = re.sub(r"[^A-Za-z0-9]+", "-", props.name).strip("-")
         precision = "fp16"
-        if self.precision != "FP16":
+        if self.calibrated:
             ranges = json.dumps(self.amax, sort_keys=True).encode()
             # int8all2: TGrow split into per-frame convolutions (DecoderStep).
             kind = "int8all2" if self.int8_all else "int8"
@@ -527,10 +527,9 @@ class TensorRTDecoderRunner:
         names_out = [f"frame{i}" for i in range(4)] + [f"new_mem{i}" for i in range(len(mems))]
         path.parent.mkdir(parents=True, exist_ok=True)
         fused = tiny_model.FUSE_CONV_RELU
-        layout = getattr(self.module, "use_channels_last", False)
         # The calibration hooks need the unsplit step (self.step); the
         # exported one splits the TGrow convolutions for INT8 (all layers).
-        step = DecoderStep(self.module.decoder, split_grow=self.precision == "INT8 (all layers)")
+        step = DecoderStep(self.module.decoder, split_grow=self.int8_all and self.calibrated)
         with tempfile.TemporaryDirectory(dir=path.parent) as temp:
             onnx_path = Path(temp) / "step.onnx"
             try:
@@ -543,8 +542,7 @@ class TensorRTDecoderRunner:
                     )
             finally:
                 tiny_model.FUSE_CONV_RELU = fused
-                self.module.use_channels_last = layout
-            if self.precision != "FP16":
+            if self.calibrated:
                 targets, amax = step.int8_targets(
                     int8_targets(self.module, self.int8_all), self.amax
                 )

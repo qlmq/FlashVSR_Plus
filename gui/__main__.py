@@ -11,20 +11,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-
-def _load_project_env() -> None:
-    """Same as inference.project_env.load_project_env (kept separate so the
-    GUI does not import the inference package and PyTorch)."""
-    try:
-        from dotenv import dotenv_values
-    except ImportError:
-        return
-    path = Path(__file__).resolve().parents[1] / ".env"
-    if not path.is_file():
-        return
-    for key, value in dotenv_values(path, encoding="utf-8-sig").items():
-        if value is not None:  # the file wins, as TEMP / TMP are always set
-            os.environ[key] = os.path.expandvars(value)
+from gui import project_env
 
 
 def _activate_venv() -> None:
@@ -41,8 +28,8 @@ def _activate_venv() -> None:
 
 
 _activate_venv()
-# Before gui.jobs reads FLASHVSR_GUI_STATE; jobs inherit the variables.
-_load_project_env()
+# Before gui.jobs reads FLASHVSR_GUI_STATE.
+project_env.load()
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 

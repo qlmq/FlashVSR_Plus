@@ -143,8 +143,12 @@ class TitleBar(QWidget):
 
     def is_caption(self, point: QPoint) -> bool:
         """Whether a point (title bar coordinates) is a place to drag the window
-        by: empty space and labels, not buttons, menus or combo boxes."""
+        by: empty space and labels, not buttons, menus or combo boxes. Nor
+        labels with a tooltip: Qt gets no mouse moves over a caption, so it
+        would never show (the job counts with the time left)."""
         child = self.childAt(point)
+        if child is not None and child.toolTip():
+            return False
         return child is None or type(child) in (QWidget, QLabel) or isinstance(child, QToolBar)
 
 

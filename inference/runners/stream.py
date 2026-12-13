@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 from typing import Callable
 
 import numpy as np
@@ -14,6 +15,8 @@ from inference.streaming import StreamState
 from inference.streaming.memory_policy import choose_stream_cache_offload
 from inference.postprocessing import WaveletColorCorrector
 from inference.timing import ChunkProgress
+
+from models.lq_int8 import release_scratch
 
 from .base import BaseRunner, RunnerOutput
 
@@ -41,7 +44,8 @@ def _move_tree(value, device):
 # first offload. The weights never change during inference, so later
 # offloads only drop the GPU copies (no device-to-host copy) and restores
 # are pinned uploads: about 1.4 s -> 0.2 s per decode segment at FHD.
-_PARKED: dict = {}
+# Per module (dropped with it): (kind, name) -> host copy.
+_PARKED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _module_tensors(module):
@@ -56,12 +60,12 @@ def _park_module(module) -> None:
     for owner, kind, name, tensor in _module_tensors(module):
         if tensor.device.type != "cuda":
             continue
-        key = (id(owner), kind, name)
-        host = _PARKED.get(key)
+        copies = _PARKED.setdefault(owner, {})
+        host = copies.get((kind, name))
         if host is None or host.shape != tensor.shape or host.dtype != tensor.dtype:
             host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
             host.copy_(tensor)
-            _PARKED[key] = host
+            copies[kind, name] = host
         if kind == "_parameters":
             tensor.data = host
         else:
@@ -88,6 +92,7 @@ def _offload_dit(bundle, state, device):
     for name in ("_stream_cache1", "_stream_cache2"):
         setattr(projection, name, _move_tree(getattr(projection, name, None), "cpu"))
     _park_module(bundle.denoiser)
+    release_scratch()  # INT8 / INT4 LQ projection buffers
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -246,7 +251,7 @@ class StreamRunner(BaseRunner):
         lq_video: torch.Tensor | TemporalVideoStream,
         context: torch.Tensor | None,
         *,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[[object], None] | None = None,
         segment_writer=None,
         output_frame_limit: int | None = None,
     ) -> RunnerOutput:
@@ -356,8 +361,10 @@ class StreamRunner(BaseRunner):
         on_device = device.type == "cuda" and segment_writer is not None
         # Progress counts frames through the DiT: decoded output only appears
         # once per decode segment (or at the end with decode_every auto).
+        repeat_factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
+        source_limit = (frames - 1) // repeat_factor + 1
         progress_limit = output_frame_limit if input_stream is not None else (
-            frames if output_frame_limit is None else min(frames, output_frame_limit))
+            source_limit if output_frame_limit is None else min(source_limit, output_frame_limit))
         progress_frames = 0
         chunk_started = time.perf_counter()
         try:
@@ -440,7 +447,10 @@ class StreamRunner(BaseRunner):
                 if progress is not None and (
                     last_chunk or now - chunk_started >= PROGRESS_INTERVAL_SECONDS
                 ):
+                    # Model frames through the DiT, as source frames (each is
+                    # repeated with --temporal-compression 1 / 2).
                     through = TEMPORAL_DOWNSAMPLE * chunk_latents * state.chunk_index - 3
+                    through = (through - 1) // repeat_factor + 1
                     if progress_limit is not None:
                         through = min(through, progress_limit)
                     progress(ChunkProgress(

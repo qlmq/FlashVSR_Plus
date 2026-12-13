@@ -2,6 +2,7 @@
 #   stash, normalized LQ transfer, optional TensorRT engine (FP16 or partly INT8).
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 import torch
@@ -85,8 +86,11 @@ class TinyDecoder:
 
             if not tensorrt_available():
                 self.tensorrt = False
+                message = "Warning: TensorRT is not installed; the decoder runs in PyTorch"
                 if log is not None:
-                    log("Warning: TensorRT is not installed; the decoder runs in PyTorch")
+                    log(message)
+                else:  # the untiled runner prepares without a log
+                    print(message, file=sys.stderr, flush=True)
                 return "PyTorch"
             self.tensorrt_runner = TensorRTDecoderRunner(
                 self.module, int8=self.tensorrt_int8, int8_all=self.tensorrt_int8_all)

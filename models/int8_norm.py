@@ -30,6 +30,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .strict import fell_back
+
 try:
     import triton
     import triton.language as tl
@@ -268,9 +270,11 @@ def quantize_layernorm(
     Nothing is written when None is returned. ``bits=4`` returns an
     Int4Activation (``--dit-quant w4a4``)."""
     if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+        fell_back("quantize_layernorm", x)
         return None
     batch, tokens, features = x.shape
     if batch != 1 or features % GROUP or x.stride(-1) != 1 or tuple(norm.normalized_shape) != (features,):
+        fell_back("quantize_layernorm", x)
         return None
     use_residual = residual is not None
     if use_residual and (
@@ -278,17 +282,23 @@ def quantize_layernorm(
         or residual.dtype != x.dtype or out.dtype != x.dtype
         or residual.stride(-1) != 1 or out.stride(-1) != 1
     ):
+        fell_back("quantize_layernorm", x)
         return None
     if gate is not None:
         if not use_residual or gate.dtype != x.dtype or gate.numel() != features:
+            fell_back("quantize_layernorm", x)
             return None
         gate = gate.reshape(-1).contiguous()
     affine = norm.weight is not None
+    if affine and norm.bias is None:
+        fell_back("quantize_layernorm", x)
+        return None
     modulate = shift is not None
     if modulate:
         vec = (1 + scale).reshape(-1)
         shift = shift.reshape(-1)
         if vec.numel() != features or shift.numel() != features or vec.dtype != x.dtype:
+            fell_back("quantize_layernorm", x)
             return None
     rows = tokens
     qdata, row_scale = _quantized_buffers(rows, features, bits, x.device)
@@ -296,7 +306,7 @@ def quantize_layernorm(
         source = out if use_residual else x
         _layernorm_quantize_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
             source, source.stride(1),
-            norm.weight if affine else x, norm.bias if affine and norm.bias is not None else x,
+            norm.weight if affine else x, norm.bias if affine else x,
             vec if modulate else x, shift if modulate else x,
             _hadamard16(x.device), qdata, row_scale, rows, float(norm.eps),
             x, x.stride(1), residual if use_residual else x,
@@ -343,12 +353,15 @@ def quantize_gelu(x: torch.Tensor, bits: int = 8) -> Int8Activation | Int4Activa
     """``gelu_tanh(x)`` as an Int8Activation (Int4Activation with ``bits=4``),
     or None when unsupported."""
     if triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+        fell_back("quantize_gelu", x)
         return None
     features = x.shape[-1]
     if features % GROUP or x.stride(-1) != 1:
+        fell_back("quantize_gelu", x)
         return None
     flat = x.reshape(-1, features)
     if flat.stride(-1) != 1:
+        fell_back("quantize_gelu", x)
         return None
     rows = flat.shape[0]
     qdata, row_scale = _quantized_buffers(rows, features, bits, x.device)
@@ -389,18 +402,61 @@ def int8_gemm(activation: Int8Activation, weight: torch.Tensor, weight_scale: to
     return out.reshape(*activation.shape[:-1], n)
 
 
-def _probe(layer) -> str | None:
-    """Check on a small input that the direct GEMM reproduces int8_linear."""
-    try:
-        from comfy_kitchen.backends import cuda as ckc
+# Largest relative difference (Frobenius) between a layer's output from a
+# fused quantizer and from the eager input it replaces. They differ only by
+# rounding (INT8 below 0.01, INT4 below 1e-4 on random layers); a wrong
+# rotation, scale or bias gives about 1.
+PROBE_LIMIT = {8: 0.05, 4: 0.05}
 
-        device = layer.weight_int8.device
-        x = torch.randn(1, 64, layer.in_features, device=device, dtype=layer.out_dtype)
-        qdata, row_scale = ckc.quantize_int8_rowwise_convrot64(x.reshape(64, -1), GROUP)
-        direct = int8_gemm(Int8Activation(qdata, row_scale, x.shape), layer.weight_int8,
-                           layer.weight_scale, layer.bias, layer.out_dtype)
-        if not torch.equal(direct, layer(x)):
-            return "direct INT8 GEMM differs from int8_linear"
+
+@torch.no_grad()
+def _probe(block, bits: int) -> str | None:
+    """Check on small inputs that the fused quantizers feed this block's
+    layers like the eager LayerNorm / GELU + the layer's own quantizer do,
+    and for INT8 that the direct GEMM reproduces int8_linear. The rotation
+    comes from a private comfy-kitchen function: INT8 compares it with the one
+    in the layer's weights, W4A4 (which rotates its weights with it too) only
+    needs it to be orthogonal."""
+    try:
+        layer = block.cross_attn.q
+        weight = layer.weight_int4 if bits == 4 else layer.weight_int8
+        device, dtype = weight.device, layer.out_dtype
+        generator = torch.Generator(device=device).manual_seed(0)
+
+        def sample(features: int, scale: float = 1.0) -> torch.Tensor:
+            return (scale * torch.randn(1, 64, features, device=device, generator=generator)).to(dtype)
+
+        rotation = _hadamard16(device)
+        identity = torch.eye(16, device=device)
+        if rotation.shape != (16, 16) or not torch.allclose(rotation @ rotation.T, identity, atol=1e-5):
+            return "comfy-kitchen's Hadamard matrix is not an orthogonal 16x16 one"
+        x = sample(layer.in_features, 3.0)
+        if bits == 8:
+            from comfy_kitchen.backends import cuda as ckc
+
+            qdata, row_scale = ckc.quantize_int8_rowwise_convrot64(x.reshape(64, -1), GROUP)
+            direct = int8_gemm(Int8Activation(qdata, row_scale, x.shape), layer.weight_int8,
+                               layer.weight_scale, layer.bias, layer.out_dtype)
+            if not torch.equal(direct, layer(x)):
+                return "direct INT8 GEMM differs from int8_linear"
+        shift, scale = (sample(layer.in_features, 0.3)[:, :1] for _ in range(2))
+        hidden = sample(block.ffn.down.in_features)
+        checks = (
+            ("LayerNorm", layer, quantize_layernorm(x, block.norm3, bits=bits),
+             lambda: layer(block.norm3(x))),
+            ("LayerNorm + modulation", layer,
+             quantize_layernorm(x, block.norm1, shift, scale, bits=bits),
+             lambda: layer(block.norm1(x) * (1 + scale) + shift)),
+            ("GELU", block.ffn.down, quantize_gelu(hidden, bits=bits),
+             lambda: block.ffn.down(hidden, input_act="gelu_tanh")),
+        )
+        for name, target, activation, eager in checks:
+            if activation is None:
+                return f"the fused {name} quantizer does not take the layer's input"
+            expected = eager().float()
+            error = float((target(activation).float() - expected).norm() / expected.norm())
+            if not error < PROBE_LIMIT[bits]:
+                return f"the fused {name} quantizer is off by {error:.3f} (relative)"
     except Exception as error:  # private comfy-kitchen API: be defensive
         return f"{type(error).__name__}: {error}"
     return None
@@ -409,7 +465,7 @@ def _probe(layer) -> str | None:
 def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
     """Fuse LayerNorm (+modulation) into the INT8 quantizer of every DiT block
     whose Linear layers are INT8. Returns None, or why it is not available."""
-    from .fast_paths import Int4Linear, Int8GeluFfn, Int8Linear
+    from .fast_paths import Int4Linear, Int8Linear, QuantizedGeluFfn
 
     if triton is None:
         return "Triton is not available"
@@ -421,8 +477,12 @@ def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
             if (
                 isinstance(getattr(block.self_attn, "qkv_fused", None), Int4Linear)
                 and isinstance(block.cross_attn.q, Int4Linear)
-                and isinstance(block.ffn, Int8GeluFfn) and isinstance(block.ffn.up, Int4Linear)
+                and isinstance(block.ffn, QuantizedGeluFfn) and isinstance(block.ffn.up, Int4Linear)
             ):
+                if not enabled:
+                    problem = _probe(block, 4)
+                    if problem:
+                        return problem
                 block.int8_layernorm_fusion = True
                 block.quant_bits = 4
                 enabled += 1
@@ -432,16 +492,17 @@ def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
         return "no INT8 DiT layers"
     if not first.cross_attn.q.convrot:
         return "ConvRot is off for these layers"
-    problem = _probe(first.cross_attn.q)
-    if problem:
-        return problem
     enabled = 0
     for block in blocks:
         if (
             getattr(block.self_attn, "qkv_fused", None) is not None
             and isinstance(block.cross_attn.q, Int8Linear) and block.cross_attn.q.convrot
-            and isinstance(block.ffn, Int8GeluFfn) and block.ffn.up.convrot
+            and isinstance(block.ffn, QuantizedGeluFfn) and block.ffn.up.convrot
         ):
+            if not enabled:
+                problem = _probe(block, 8)
+                if problem:
+                    return problem
             block.int8_layernorm_fusion = True
             block.ffn.fused_gelu_quantize = True
             enabled += 1

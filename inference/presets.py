@@ -125,7 +125,8 @@ def stream_config_for_mode(
         temporal_compression=temporal_compression,
         temporal_merge=temporal_merge,
         temporal_gaussian_sigma=temporal_gaussian_sigma,
-        # Row-wise FFN slabs: identical math, bounded [tokens, 8960] workspace.
+        # Row-wise FFN slabs: bounded [tokens, 8960] workspace. The same math,
+        # but BF16 Linear layers round differently by slab size (PSNR ~58 dB).
         stream_ffn_chunk_tokens=ffn_chunk_tokens or None,
         num_inference_steps=1,
         sigma_shift=5.0,

@@ -6,7 +6,7 @@ English source string from the chosen language's JSON file in
 or the text itself when there is none. Strings with values are translated as
 templates first and filled in afterwards: ``tr("{count} selected").format(count=n)``.
 
-The language is chosen in the GUI's Language menu and stored in the state
+The language is chosen in the GUI's preferences and stored in the state
 folder (window.ini); English is the default. It applies from the next start.
 ``python -m gui.check_options`` reports source strings a translation lacks
 and entries no longer used.

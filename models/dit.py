@@ -185,11 +185,11 @@ class FlashVSRDiT(nn.Module):
         # can keep its K/V too (see CrossAttention._context_kv). Same values.
         cached = getattr(self, "_context_cache", None)
         if cached is not None and cached[0] is context:
-            context = cached[2]
+            context = cached[1]
         else:
             source = context
             context = self.text_embedding(context)
-            self._context_cache = (source, None, context)
+            self._context_cache = (source, context)
         x, token_shape = self.patchify(x)
         # patchify returns a channels-first view. Without this copy every
         # residual tensor inherits that layout, so the fused Triton
@@ -315,7 +315,6 @@ class FlashVSRDiT(nn.Module):
                 stream_block_size=state.attention_block_size,
                 stream_ffn_chunk_tokens=state.ffn_chunk_tokens,
                 stream_block_m=state.attention_block_m,
-                stream_compact_cache=getattr(state, "compact_cache", False),
                 stream_write_cache=getattr(state, "write_cache", True),
                 stream_release_workspaces=getattr(state, "release_attention_workspaces", False),
             )

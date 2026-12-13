@@ -338,7 +338,7 @@ OPTIONS: tuple[Option, ...] = (
                    "vs fp16; int4: PSNR 45.4 dB vs int8",
            speed="fp16: no change; int8: 7-8% faster overall; int4: about 1.5-2% faster "
                  "than int8",
-           vram=NEGLIGIBLE, ram=NO_CHANGE, requires="int8: Triton"),
+           vram=NEGLIGIBLE, ram=NO_CHANGE, requires="int8, int4: Triton"),
     # -- color correction -----------------------------------------------------
     Option("color_correction", "Color correction", "Color correction", "bool", False, "--cf",
            negatable=True, cli="--cf / --no-color-correction",
@@ -375,7 +375,7 @@ OPTIONS: tuple[Option, ...] = (
                    "tests)",
            speed="Tiles about 8% faster than full frame at 4K",
            vram="Both fit 4K in 16 GB",
-           ram="KV caches in RAM (4K Quality with tiles: 26.5 GiB)"),
+           ram="KV caches in RAM"),
     Option("tile_auto", "Automatic tile size", "Frame split", "bool", False, "--tile-auto",
            negatable=True, enabled=lambda v: _split(v) == "tile",
            description="Choose the tile size per video so the fewest pixels are processed "
@@ -487,10 +487,11 @@ OPTIONS: tuple[Option, ...] = (
            "--sparse-topk-ratio",
            description="How many key blocks the 5 original (sparse) layers attend to, in "
                        "spatial-grid units.",
-           quality="Smaller changes the output", speed="About 2% (within the noise)",
+           quality="Smaller changes the output (1.5: PSNR 59 dB)",
+           speed="1.5: DiT about 6% faster (4K Performance)",
            vram=NO_CHANGE, ram=NO_CHANGE),
     Option("cross_attn_dedup", "Deduplicate prompt", "Attention range", "bool", False,
-           "--cross-attn-dedup",
+           "--cross-attn-dedup", negatable=True,
            description="Cross-attention attends to each distinct prompt token once: the 451 "
                        "identical padding tokens become one key weighted by their count (64 "
                        "keys instead of 512).",

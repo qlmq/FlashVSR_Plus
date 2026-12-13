@@ -258,7 +258,7 @@ def apply_model_with_memblocks(
                     and isinstance(model[i + 1], nn.ReLU)
                     and _fusable(xt, b)
                 ):
-                    # Conv2d followed by ReLU: one fused cuDNN call (same values).
+                    # Conv2d followed by ReLU: one fused cuDNN call (see FUSE_CONV_RELU).
                     work_queue.appendleft(TWorkItem(_conv_relu(b, xt), i + 2))
                 else:
                     xt = _apply_block(b, (xt,))

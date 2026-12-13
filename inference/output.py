@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 import os
 import queue
@@ -44,11 +45,6 @@ AV1_CQ_DEFAULT = 20.0
 SVTAV1_PRESETS = tuple(str(level) for level in range(14))
 SVTAV1_TUNES = ("vq", "psnr", "ssim", "ms-ssim", "vmaf")
 _SVTAV1_TUNE_IDS = {"vq": 0, "psnr": 1, "ssim": 2, "ms-ssim": 4, "vmaf": 5}
-# The SVT-AV1 library logs its version and configuration ("Svt[info]: ...")
-# to stderr on its own, regardless of ffmpeg's -v. SVT_LOG=2 keeps only its
-# warnings and errors. Set here so every ffmpeg this process starts inherits
-# it; a value set by the user wins.
-os.environ.setdefault("SVT_LOG", "2")
 # Without an explicit -maxrate, hevc_nvenc (ffmpeg 9, multipass + uhq) caps a
 # 4K encode near 21 Mbps and ignores CQ (CQ 12-24 gave identical files). An
 # explicit ceiling lets CQ work below it; 80 Mbps leaves CQ 16 nearly unrestricted
@@ -212,6 +208,16 @@ def _default_nvenc_summary() -> str:
 
 _ENCODER_HELP_CACHE: dict[str, str | None] = {}
 _WARNED_OPTIONS: set[str] = set()
+
+
+def _encoder_environment() -> dict[str, str]:
+    """Environment of the encoding ffmpeg processes.
+
+    The SVT-AV1 library logs its version and configuration ("Svt[info]: ...")
+    to stderr on its own, regardless of ffmpeg's -v. SVT_LOG=2 keeps only its
+    warnings and errors; a value set by the user wins.
+    """
+    return {"SVT_LOG": "2", **os.environ}
 
 
 def _encoder_help(codec: str) -> str | None:
@@ -456,7 +462,7 @@ class VideoEncoderConfig:
         ]
         completed = subprocess.run(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True,
+            text=True, env=_encoder_environment(),
         )
         if completed.returncode != 0:
             raise RuntimeError(
@@ -480,7 +486,6 @@ class VideoEncoderConfig:
                 *(["-profile:v", profile] if profile else []),
                 "-cq", f"{self.resolved_quality:g}",
                 *self._nvenc_default_args(),
-                *shlex.split(self.nvenc_options),
             ]
         elif family == "x265":
             params += [
@@ -506,6 +511,10 @@ class VideoEncoderConfig:
             params += ["-tune", tune]
         if self.spec.hevc and destination.suffix.lower() in HVC1_CONTAINERS:
             params += ["-tag:v", "hvc1"]
+        if family == "nvenc":
+            # Last, so they override everything above (ffmpeg uses the last
+            # value of an option), -tune included.
+            params += shlex.split(self.nvenc_options)
         return params
 
     def describe(self) -> dict[str, Any]:
@@ -627,10 +636,6 @@ def quantize_frames(
     return value.clamp_(0, 1).mul_(scale).round_().to(dtype).contiguous()
 
 
-def video_to_uint8_frames(video: torch.Tensor, *, value_range: str = "neg_one_to_one") -> np.ndarray:
-    return video_to_frames(video, depth=8, value_range=value_range)
-
-
 def shrink_video(video: torch.Tensor, height: int, width: int, *, chunk_frames: int = 8) -> torch.Tensor:
     """Downscale ``[1, C, F, H, W]`` to ``height x width`` (never larger).
 
@@ -679,8 +684,76 @@ class ShrinkingWriter:
         return getattr(self.writer, name)
 
 
+class _EncoderProcess:
+    """ffmpeg encoding raw RGB frames from its stdin.
+
+    The same command line as ``imageio_ffmpeg.write_frames``, which does not
+    report ffmpeg's exit code: a failure while it writes out the last frames
+    (disk full, ...) went unnoticed.
+    """
+
+    def __init__(self, target: str, size: tuple[int, int], *, pix_fmt_in: str, pix_fmt_out: str,
+                 fps: float, codec: str, output_params: list[str]):
+        command = [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-s", f"{size[0]}x{size[1]}", "-pix_fmt", pix_fmt_in,
+            "-r", str(Fraction(fps).limit_denominator()), "-i", "-", "-an",
+            "-vcodec", codec, "-pix_fmt", pix_fmt_out, "-v", "warning", *output_params, target,
+        ]
+        self.command = subprocess.list2cmdline(command)
+        # Its messages go to this process's stderr (none under pythonw). Own
+        # process group: Ctrl+C reaches this process only, which then stops
+        # ffmpeg itself (kill).
+        try:
+            stderr = None if sys.stderr is not None and sys.stderr.fileno() >= 0 else subprocess.DEVNULL
+        except (AttributeError, OSError, ValueError):
+            stderr = subprocess.DEVNULL if sys.platform == "win32" else None
+        if sys.platform == "win32":
+            hidden = subprocess.STARTUPINFO()  # no console window under pythonw
+            hidden.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP, "startupinfo": hidden}
+        else:
+            group = {"start_new_session": True}
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
+            env=_encoder_environment(), **group,
+        )
+
+    def write(self, frame: np.ndarray) -> None:
+        try:
+            self.process.stdin.write(np.ascontiguousarray(frame))
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"{error}; ffmpeg stopped (its message is above): {self.command}") from error
+
+    def finish(self) -> None:
+        """End of the video: wait for ffmpeg, which may hold many frames."""
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass  # it already exited; the exit code below tells why
+        try:
+            # Polled: Popen.wait() without a timeout cannot be interrupted on
+            # Windows, so a cancel would wait for the encoder (SVT-AV1: ~20 s).
+            while self.process.poll() is None:
+                time.sleep(0.01)
+        except BaseException:
+            self.kill()
+            raise
+        code = self.process.returncode
+        if code:
+            raise RuntimeError(f"ffmpeg exit code {code} (its message is above): {self.command}")
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.wait()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+
+
 class IncrementalVideoWriter:
-    """Append bounded CPU tensors to a single encoder session.
+    """Append integer RGB frames (numpy) to a single encoder session.
 
     Frames are piped to ffmpeg from a background thread, so encoding
     back-pressure overlaps inference. ``queue_chunks`` bounds how many
@@ -713,8 +786,6 @@ class IncrementalVideoWriter:
     def _open(self, frame: np.ndarray) -> None:
         height, width = frame.shape[:2]
         pix_fmt_in = "rgb48le" if frame.dtype == np.uint16 else "rgb24"
-        # quality=None: no -qscale:v; rate control is set explicitly via
-        # -crf / -cq. macro_block_size=1: never resize.
         if self.destination is None:
             target = "-"
             output_params = [
@@ -723,13 +794,11 @@ class IncrementalVideoWriter:
         else:
             target = str(self.destination)
             output_params = self.encoder.output_params(self.destination, (height, width))
-        self.writer = imageio_ffmpeg.write_frames(
+        self.writer = _EncoderProcess(
             target, (width, height),
             pix_fmt_in=pix_fmt_in, pix_fmt_out=self.encoder.resolved_pixel_format,
-            fps=self.fps, quality=None, codec=self.encoder.codec, macro_block_size=1,
-            output_params=output_params,
+            fps=self.fps, codec=self.encoder.codec, output_params=output_params,
         )
-        self.writer.send(None)
 
     def _consume(self) -> None:
         while True:
@@ -742,7 +811,7 @@ class IncrementalVideoWriter:
                 if self.writer is None:
                     self._open(frames[0])
                 for frame in frames:
-                    self.writer.send(np.ascontiguousarray(frame))
+                    self.writer.write(frame)
             except BaseException as error:
                 self._error = error
 
@@ -799,15 +868,11 @@ class IncrementalVideoWriter:
             try:
                 if self.writer is not None:
                     if abort:
-                        # imageio-ffmpeg kills ffmpeg (instead of waiting for
-                        # it) when the generator receives a BaseException
-                        # that is not GeneratorExit, then re-raises it.
-                        try:
-                            self.writer.throw(KeyboardInterrupt())
-                        except KeyboardInterrupt:
-                            pass
+                        self.writer.kill()
                     else:
-                        self.writer.close()
+                        self.writer.finish()
+            except KeyboardInterrupt:
+                raise  # a cancel while ffmpeg finishes, not an encoder failure
             except BaseException as error:
                 if self._error is None:
                     self._error = error
