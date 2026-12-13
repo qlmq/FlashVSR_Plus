@@ -426,10 +426,15 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             gather = layout.cache_indices[..., None, None].expand(
                 -1, -1, -1, block_tokens, head_dim
             )
-            next_cache = (
-                torch.gather(k_windows, 2, gather).detach(),
-                torch.gather(v_windows, 2, gather).detach(),
-            )
+            # The window tensors (K and V with their cached history, 0.9 GiB
+            # each at 4K full frame) go as soon as their tail is copied out.
+            del q_windows
+            next_k = torch.gather(k_windows, 2, gather).detach()
+            del k_windows, k_full
+            next_v = torch.gather(v_windows, 2, gather).detach()
+            del v_windows, v_full
+            next_cache = (next_k, next_v)
+            del next_k, next_v
         if not token_ordered:
             output = output.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.dim)
         return self.o(output), next_cache

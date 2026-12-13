@@ -277,6 +277,9 @@ class FlashVSRDiT(nn.Module):
                         f"stream LQ condition {block_index} has {condition.shape}, expected {x.shape}"
                     )
                 x = x + condition
+                del condition
+                if isinstance(layer_conditions, list):
+                    layer_conditions[block_index] = None  # used once: free it
             cache = (
                 None
                 if not old_caches
@@ -466,14 +469,15 @@ class FlashVSRDiT(nn.Module):
             next_caches.append(next_cache)
             del runtime, cache
             if x.is_cuda:
-                # Keep the CPU at most two layers ahead of the GPU. The KV of a
+                # Keep the CPU at most one layer ahead of the GPU. The KV of a
                 # layer is record_stream()ed to the transfer stream; freed by
                 # the CPU before the GPU has run that layer, its block cannot
                 # be reused until then, so many layers ahead the allocator
-                # takes new memory (4K Balanced reserved 13.6 vs 12.2 GiB).
-                # Waiting for the layer two back does not empty the queue.
+                # takes new memory (4K Balanced reserved 13.6 vs 12.2 GiB with
+                # no limit). Waiting for the layer before this one does not
+                # empty the queue: this one is queued already.
                 run_ahead.append(torch.cuda.current_stream(x.device).record_event())
-                if len(run_ahead) > 2:
+                if len(run_ahead) > 1:
                     run_ahead.pop(0).synchronize()
         state.attention_cache = next_caches
         state.attention_cache_ready_events = next_ready_events

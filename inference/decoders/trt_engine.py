@@ -344,7 +344,9 @@ class _Engine:
         self.runtime = runtime
 
     def run_segment(self, x: torch.Tensor, mems: list[torch.Tensor]):
-        """x: [1, T, C, h, w] FP16. Returns ([1, 4T, 3, H, W], final memories)."""
+        """x: [1, T, C, h, w] FP16. Returns ([1, 4T, 3, H, W], final memories).
+
+        FP16 ``mems`` are overwritten (with more than one step)."""
         _, steps, _, height, width = x.shape
         frame_shape = tuple(self.engine.get_tensor_shape("frame0"))
         frames = torch.empty(
@@ -357,9 +359,12 @@ class _Engine:
         context.set_device_memory(workspace.data_ptr(), self.memory_size)
         stream = torch.cuda.current_stream(x.device)
         mems = [m.to(torch.float16).contiguous() for m in mems]
+        spare = None
         for t in range(steps):
             step_input = x[:, t].contiguous()
-            new_mems = [torch.empty_like(m) for m in mems]
+            # Two sets of memories take turns, the caller's being one of them
+            # (a third would cost 0.7 GiB for a 2048x1152 region).
+            new_mems = [torch.empty_like(m) for m in mems] if spare is None else spare
             context.set_tensor_address("x", step_input.data_ptr())
             for i, (old, new) in enumerate(zip(mems, new_mems)):
                 context.set_tensor_address(f"mem{i}", old.data_ptr())
@@ -368,7 +373,7 @@ class _Engine:
                 context.set_tensor_address(f"frame{k}", frames[0, 4 * t + k].data_ptr())
             if not context.execute_async_v3(stream.cuda_stream):
                 raise RuntimeError("TensorRT decoder step failed")
-            mems = new_mems
+            mems, spare = new_mems, mems  # the step just queued reads ``spare``
         # Keep the workspace alive until the queued steps have consumed it.
         workspace.record_stream(stream)
         del workspace

@@ -34,6 +34,7 @@ from inference.tiling import (
 )
 from inference.timing import ChunkProgress, StageTimer
 
+from inference.streaming.parking import ParkedWeights
 from models.lq_int8 import release_scratch
 
 from .base import RunnerOutput
@@ -129,6 +130,51 @@ class _TileState:
     resident_mems: frozenset = frozenset()
 
 
+# DiT weights of at least this many bytes leave the GPU while a large frame is
+# decoded: BF16 (2.6 GiB), not INT8 (1.4 GiB) or INT4.
+PARK_DIT_BYTES = 2 << 30
+
+
+class _Blend:
+    """The decoded tiles of one chunk, blended a few frames at a time.
+
+    ``parts`` are (region, source, weight): the decoded frames
+    ``[1,3,F,h,w]`` of a region, or another _Blend (a tile decoded in
+    sub-tiles). :meth:`frames` does the same float32 sums in the same order as
+    blending the whole chunk at once (bit-identical), without the chunk's
+    float32 frames (1.5 GiB at 4K) beside the decoder's working memory.
+    """
+
+    def __init__(self, parts, total, height: int, width: int):
+        self.parts, self.total = parts, total
+        self.height, self.width = height, width
+        counts = {
+            source.count if isinstance(source, _Blend) else source.shape[2]
+            for _, source, _ in parts
+        }
+        if len(counts) != 1:
+            raise RuntimeError("tiles decoded different frame counts")
+        self.count = counts.pop()
+
+    def frames(self, start: int, stop: int) -> torch.Tensor:
+        """Frames ``start:stop`` as float32 ``[1,3,n,height,width]``."""
+        blended = None
+        for region, source, weight in self.parts:
+            part = (
+                source.frames(start, stop) if isinstance(source, _Blend)
+                else source[:, :, start:stop]
+            )
+            if weight is None:  # one tile covers everything
+                return part.float()
+            if blended is None:
+                blended = torch.zeros(
+                    1, 3, part.shape[2], self.height, self.width,
+                    dtype=torch.float32, device=part.device,
+                )
+            region.crop(blended).addcmul_(part, weight)
+        return blended.div_(self.total)
+
+
 _PROJECTION_STATE = ("_stream_cache1", "_stream_cache2", "_stream_clip_index")
 
 
@@ -185,7 +231,7 @@ class TiledStreamRunner(StreamRunner):
         weights, total = tile_weights(regions, height, width)
         return regions, weights, total
 
-    def _decode(self, tile: _TileState, latents: torch.Tensor, lq: torch.Tensor, first: bool) -> torch.Tensor:
+    def _decode(self, tile: _TileState, latents: torch.Tensor, lq: torch.Tensor, first: bool) -> _Blend:
         """Decode one DiT tile's chunk, in decoder sub-tiles if it is large."""
         decoder = self.bundle.decoder
         if tile.decoder_plan is None:
@@ -198,7 +244,7 @@ class TiledStreamRunner(StreamRunner):
             )
         regions, weights, total = tile.decoder_plan
         down = self.config.spatial_downsample
-        accumulator = None
+        parts = []
         for sub, weight in zip(regions, weights):
             # Each sub-tile resumes its own temporal memory; first=True resets.
             memory = tile.decoder_mems.get(sub.index)
@@ -219,30 +265,21 @@ class TiledStreamRunner(StreamRunner):
             ).video
             tile.decoder_mems[sub.index] = decoder.module.mem  # host buffers or GPU
             decoder.reset()
-            if weight is None:
-                return decoded
-            if accumulator is None:
-                accumulator = torch.zeros(
-                    1, 3, decoded.shape[2], tile.region.height, tile.region.width,
-                    dtype=torch.float32, device=decoded.device,
-                )
-            elif decoded.shape[2] != accumulator.shape[2]:
-                raise RuntimeError("decoder sub-tiles decoded different frame counts")
-            sub.crop(accumulator).addcmul_(decoded, weight)
-            del decoded
-        return accumulator.div_(total)
+            parts.append((sub, decoded, weight))
+        return _Blend(parts, total, tile.region.height, tile.region.width)
 
-    def _finish_frames(self, corrector, video, reference, device, depth=8, download=None):
+    def _finish_frames(self, corrector, video, reference, shape, device, depth=8, download=None):
         """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
 
-        Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
+        ``video``: a tensor or a _Blend, of which ``shape`` (frames, height,
+        width) is used. Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
         (depth 16) frames reach the host, written straight into one array for
         the whole chunk (no per-batch arrays to concatenate). With
         ``download`` (a _FrameDownload) they go to the writer asynchronously
         and nothing is returned.
         """
         batch = self.config.tiling.color_batch_frames
-        count, height, width = video.shape[2], video.shape[3], video.shape[4]
+        count, height, width = shape
         if download is not None:
             download.begin(count, height, width, depth)
             frames = None
@@ -252,7 +289,10 @@ class TiledStreamRunner(StreamRunner):
             )
         for start in range(0, count, batch):
             stop = min(start + batch, count)
-            generated = video[:, :, start:stop].to(device)
+            generated = (
+                video.frames(start, stop)[..., :height, :width] if isinstance(video, _Blend)
+                else video[:, :, start:stop].to(device)
+            )
             if corrector is not None:
                 # Through pinned staging on its own stream (_PinnedStaging).
                 style = lq_to(reference[:, :, start:stop], device=device, dtype=torch.float32)
@@ -450,6 +490,26 @@ class TiledStreamRunner(StreamRunner):
             if segment_writer is not None and device.type == "cuda" else None
         )
         chunk_done = None
+        # A large frame in one piece (--full-frame at 4K): weights wait in
+        # host memory while other stages need the VRAM. The LQ projection's
+        # (0.5 GiB, and its causal caches) are used only at the start of a
+        # chunk. The DiT's (2.6 GiB) make room for the decoder; quantized they
+        # are half as large, and parking them gained only 0.15 GiB.
+        parked_projection = parked_dit = weight_stream = None
+        if tiling.full_frame and subtiles > 1 and device.type == "cuda":
+            weight_stream = torch.cuda.Stream(device=device)
+            owned = [*projection.parameters(), *projection.buffers()]
+            if getattr(projection, "_int8", None) is None:
+                parked_projection = ParkedWeights(owned, pool, ("weights", "lq_projection"))
+            owned = {id(tensor) for tensor in owned}
+            denoiser = self.bundle.denoiser
+            parked_dit = ParkedWeights(
+                (tensor for tensor in (*denoiser.parameters(), *denoiser.buffers())
+                 if id(tensor) not in owned),
+                pool, ("weights", "dit"),
+            )
+            if parked_dit.nbytes < PARK_DIT_BYTES:
+                parked_dit = None
         try:
             while True:
                 started = time.perf_counter()
@@ -480,11 +540,13 @@ class TiledStreamRunner(StreamRunner):
                     model_height // down, model_width // down,
                     generator=generator, device=device, dtype=dtype,
                 )
-                accumulator = None
-                video = None
+                parts = []
                 for tile in tiles:
                     region = tile.region
-                    if not single:
+                    for weights_out in (parked_projection, parked_dit):
+                        if weights_out is not None:
+                            weights_out.restore(device, weight_stream)
+                    if not single or (parked_projection is not None and process_index):
                         with timer.stage("tile_swap"):
                             self._activate(tile, device)
                     with timer.stage("lq_projection"):
@@ -492,6 +554,10 @@ class TiledStreamRunner(StreamRunner):
                             region.crop(projection_chunk), process_index,
                             device=device, dtype=dtype, frame_offset=frame_offset,
                         )
+                    if parked_projection is not None:
+                        with timer.stage("tile_swap"):
+                            self._park(tile)
+                            parked_projection.park(device)
                     with timer.stage("dit"):
                         current = noise[
                             ..., region.top // down:region.bottom // down,
@@ -509,44 +575,31 @@ class TiledStreamRunner(StreamRunner):
                         with timer.stage("tile_swap"):
                             self._park(tile)
                     release_scratch()  # INT8 / INT4 LQ projection buffers
+                    if parked_dit is not None:
+                        parked_dit.park(device)
                     with timer.stage("decoder"):
-                        decoded = self._decode(
+                        parts.append((region, self._decode(
                             tile, denoised, region.crop(decoder_lq_model),
                             first=(process_index == 0),
-                        )
+                        ), tile.weight))
                         del denoised
-                    with timer.stage("blend"):
-                        if single:
-                            video = decoded[..., :height, :width].float()
-                        else:
-                            if accumulator is None:
-                                accumulator = torch.zeros(
-                                    1, 3, decoded.shape[2], model_height, model_width,
-                                    dtype=torch.float32, device=decoded.device,
-                                )
-                            elif decoded.shape[2] != accumulator.shape[2]:
-                                raise RuntimeError("tiles decoded different frame counts")
-                            region.crop(accumulator).addcmul_(
-                                decoded, tile.weight
-                            )
-                        del decoded
                 del noise, decoder_lq_model
-                if not single:
-                    with timer.stage("blend"):
-                        video = accumulator.div_(weight_total)
-                        if pad_h or pad_w:
-                            video = video[..., :height, :width].contiguous()
-                        del accumulator
+                # Blended per frame batch in _finish_frames.
+                video = _Blend(parts, weight_total, model_height, model_width)
+                frame_count = video.count
+                del parts
                 # uint8 (or float16 with 16-bit input) on the host; color
                 # correction normalizes it on device.
-                reference = decoder_lq[:, :, :video.shape[2]]
+                reference = decoder_lq[:, :, :frame_count]
                 if factor > 1:
                     with timer.stage("temporal_merge"):
                         first = process_index == 0
                         video = _merge_segment_groups(
-                            video, factor, first=first, mode=self.config.temporal_merge,
+                            video.frames(0, frame_count)[..., :height, :width], factor,
+                            first=first, mode=self.config.temporal_merge,
                             sigma=self.config.temporal_gaussian_sigma,
                         )
+                        frame_count = video.shape[2]
                         reference = _merge_segment_groups(
                             reference.materialize(), factor, first=first, mode="first",
                             sigma=self.config.temporal_gaussian_sigma,
@@ -558,12 +611,12 @@ class TiledStreamRunner(StreamRunner):
                         else min(limit, input_stream.source_frames)
                     )
                 if limit is not None:
-                    video = video[:, :, :max(limit - produced_frames, 0)]
-                frame_count = video.shape[2]
+                    frame_count = min(frame_count, max(limit - produced_frames, 0))
                 if frame_count:
                     with timer.stage("color" if corrector is not None else "quantize"):
                         frames = self._finish_frames(
-                            corrector, video, reference[:, :, :frame_count], device,
+                            corrector, video, reference[:, :, :frame_count],
+                            (frame_count, height, width), device,
                             depth=getattr(segment_writer, "input_depth", 8),
                             download=download,
                         )
@@ -604,6 +657,14 @@ class TiledStreamRunner(StreamRunner):
                     pass  # the error that got us here is the one to report
             if transfer_stream is not None:
                 transfer_stream.synchronize()
+            if weight_stream is not None:
+                try:  # leave the model as it was
+                    for weights_out in (parked_projection, parked_dit):
+                        if weights_out is not None:
+                            weights_out.restore(device, weight_stream)
+                except RuntimeError:
+                    pass  # out of memory: the error that got us here is the one to report
+                weight_stream.synchronize()
             for tile in tiles:
                 tile.stream.attention_cache.clear()
                 tile.stream.attention_cache_ready_events.clear()

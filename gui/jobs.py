@@ -161,8 +161,8 @@ def _saved_values(values: dict, defaults: dict | None, keys=None) -> dict:
 # ---------------------------------------------------------------------------
 
 # The CLI defaults match the original FlashVSR+. "Quality" presets add only
-# what never degrades the output (4K in one piece with --full-frame: VRAM is
-# tight without INT8 but 300 frames completed, 0.870 fps), the
+# what never degrades the output (4K in one piece with --full-frame: about
+# 12 GiB of GPU memory with AV1 NVENC, 28 GiB of RAM), the
 # fused / FP16 Tiny Decoder and FP16 LQ projection (closer to FP32 than the
 # original BF16) and 16-bit input for 10/12-bit sources. "Performance" presets add the
 # options that trade a little accuracy for speed: fast-norm, INT8 DiT layers,

@@ -199,6 +199,38 @@ Fastest 6.45 → 6.28. `4K: Performance` drops from 13.03 to 10.39 GiB, mostly
 by no longer keeping decoder memory on the GPU (see above); with AV1 NVENC
 its GPU memory peaks at 13.3 GiB.
 
+### Less VRAM for 4K
+
+GPU memory with the AV1 NVENC encoder (2.2 GiB of it) and the desktop, 121
+frames of a 960x540 10-bit source, two back-to-back runs each. The output is
+the same (FFV1 MD5 of all presets, 16:9 and 4:3).
+
+| Preset | GPU memory (GiB) | PyTorch in use / reserved (GiB) | fps |
+|---|---|---|---|
+| `4K: Quality` | 15.1 → 12.1 | 10.50 / 11.95 → 7.87 / 8.94 | 0.924 / 0.923 → 0.925 / 0.923 |
+| `4K: Balanced` | 15.0 → 12.3 | 11.36 / 11.70 → 8.74 / 9.02 | 1.537 / 1.503 → 1.531 / 1.494 |
+| `4K: Performance` | 12.6 → 10.7 | 9.07 / 9.37 → 7.18 / 7.39 | 1.890 / 1.887 → 1.885 / 1.886 |
+| `FHD: Fastest` | 8.0 → 7.9 | 5.47 / 6.20 → 5.36 / 6.08 | 8.275 / 8.539 → 8.475 / 8.485 |
+| `FHD: Quality` | 12.7 → 12.6 | 9.84 / 11.70 → 9.74 / 11.64 | 3.059 / 3.043 → 3.093 / 3.068 |
+
+Over 361 frames `4K: Balanced` stays at 12.3 GiB (1.617 fps) and
+`4K: Quality` at 12.1 GiB (0.998 fps), chunk times steady. What changed:
+
+- Decoded tiles and sub-tiles are blended a few frames at a time, right
+  before the color correction, not into a float32 copy of the whole chunk
+  (1.5 GiB) that sat beside the decoder's workspace.
+- The TensorRT decoder's temporal memories use two sets of buffers in turn
+  instead of three (0.7 GiB for a 2048x1152 region).
+- The block-sparse attention of the Quality presets gets its Q, K and V as
+  views: they were copied for every layer (2.2 GiB at 4K).
+- Q, K and V with their cached history, and the LQ condition of the first
+  layer, are freed as soon as they have been used, and the CPU runs one layer
+  ahead of the GPU, not two.
+- 4K with `--full-frame`: the LQ projection's weights and caches (0.9 GiB)
+  wait in host RAM except at the start of each chunk, and without
+  `--dit-quant` the DiT's weights (2.6 GiB) while the decoder runs. This takes
+  about 1 GiB (Balanced) and 3.7 GiB (Quality, 27.8 GiB in all) more RAM.
+
 The INT8 / INT4 LQ projection (Performance and Fastest) also gives its work
 buffers (up to 1.2 GiB) back before every decode, where VRAM use peaks: 4K
 Performance peaks at 9.07 instead of 10.09 GiB in use (12.5 instead of

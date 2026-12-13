@@ -113,9 +113,15 @@ def _run_block_sparse(
             "block_sparse_attn requires a compact 128-token block mask with "
             f"shape {expected_shape}, got {tuple(block_mask.shape)}"
         )
-    q_flat = q.transpose(1, 2).reshape(batch * query_tokens, heads, head_dim).contiguous()
-    k_flat = k.transpose(1, 2).reshape(batch * key_tokens, heads, head_dim).contiguous()
-    v_flat = v.transpose(1, 2).reshape(batch * key_tokens, heads, head_dim).contiguous()
+    if batch == 1:
+        # [S, H, D] views: the kernel takes any row and head stride and needs
+        # only the last dimension contiguous (the interface copies it
+        # otherwise). Saves a copy of Q, K and V (2.2 GiB at 4K full frame).
+        q_flat, k_flat, v_flat = (value[0].transpose(0, 1) for value in (q, k, v))
+    else:
+        q_flat = q.transpose(1, 2).reshape(batch * query_tokens, heads, head_dim).contiguous()
+        k_flat = k.transpose(1, 2).reshape(batch * key_tokens, heads, head_dim).contiguous()
+        v_flat = v.transpose(1, 2).reshape(batch * key_tokens, heads, head_dim).contiguous()
     cu_q = torch.arange(batch + 1, device=q.device, dtype=torch.int32) * query_tokens
     cu_k = torch.arange(batch + 1, device=q.device, dtype=torch.int32) * key_tokens
     head_mask_type = torch.ones(heads, device=q.device, dtype=torch.int32)
