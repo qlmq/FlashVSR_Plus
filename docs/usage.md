@@ -137,6 +137,11 @@ By default the output is encoded as HEVC Main 10 (BT.709, `hvc1` tag for `.mp4`/
 For 10-bit output formats the frames are piped to ffmpeg as 16-bit RGB
 (`rgb48le`), so gradations finer than 8 bits survive into the 10-bit encode;
 8-bit formats (`--video-pix-fmt yuv420p`) use `rgb24`.
+The RGB to YUV conversion uses zimg (`zscale`), like the input: chroma is
+left-sited, as players assume for 4:2:0, and limited-range levels are exact
+(10-bit white is 940). It used swscale until 2026-12-13, which centered the
+chroma (colors half a pixel too far left) and made 10-bit output slightly too
+bright (white 943).
 The default encoder is `hevc_nvenc`, which keeps CPU and RAM usage low and
 needs about 2 GiB of VRAM at 4K (`av1_nvenc` about 2.2 GiB; with constant
 quality, `-rc-lookahead` 8 to 60 gave the same size and PSNR, while 32 needs

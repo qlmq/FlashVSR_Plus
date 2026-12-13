@@ -238,14 +238,40 @@ def _warn(message: str) -> None:
     print(f"[video encoder] {message}", file=sys.stderr, flush=True)
 
 
-# RGB -> YUV with the BT.709 matrix (HD/4K) and matching tags, so players do
-# not fall back to BT.601 and shift colors. setparams stamps the frames;
-# ffmpeg derives the encoder VUI from frame properties.
-_COLOR_FILTER = (
-    "scale=out_color_matrix=bt709:out_range=tv"
-    ":flags=lanczos+accurate_rnd+full_chroma_int,"
-    "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
-)
+def _color_filter(
+    pixel_format: str, depth: int, frame_size: tuple[int, int] | None = None,
+) -> str:
+    """RGB (``depth`` bits) -> limited-range BT.709 YUV with zimg.
+
+    Chroma is left-sited, which is how players read untagged 4:2:0 and 4:2:2.
+    swscale centers it, so colors sat half a pixel left of the luma, and its
+    16-bit RGB input came out too bright (10-bit white 943 instead of 940).
+    zscale also stamps the frames with matrix, range, primaries, transfer and
+    siting; ffmpeg derives the encoder's tags from them, so players do not
+    fall back to BT.601. Only the matrix and range are converted: transfer
+    and primaries are declared equal on both sides.
+
+    zscale refuses to subsample odd sizes: with an odd ``frame_size``
+    (height, width) the last row / column is doubled and cropped again.
+    """
+    planar = "gbrp16le" if depth == 16 else "gbrp"
+    # zscale has no semi-planar output; ffmpeg repacks to p010le unchanged.
+    target = "yuv420p10le" if pixel_format == "p010le" else pixel_format
+    height, width = frame_size or (0, 0)
+    pad = crop = ""
+    if height % 2 or width % 2:
+        bottom, right = height % 2, width % 2
+        pad = (
+            f"pad={width + right}:{height + bottom},"
+            f"fillborders=right={right}:bottom={bottom}:mode=smear,"
+        )
+        crop = f",crop={width}:{height}:0:0:exact=1"
+    return (
+        f"format={planar},{pad}"
+        "zscale=matrixin=709:rangein=full:transferin=709:primariesin=709"
+        ":matrix=709:range=limited:transfer=709:primaries=709"
+        f":chromal=left:filter=bicubic:dither=none,format={target}{crop}"
+    )
 
 
 @dataclass(frozen=True)
@@ -438,8 +464,12 @@ class VideoEncoderConfig:
                 + completed.stderr.strip()
             )
 
-    def output_params(self, destination: Path) -> list[str]:
-        params = ["-vf", _COLOR_FILTER]
+    def output_params(
+        self, destination: Path, frame_size: tuple[int, int] | None = None,
+    ) -> list[str]:
+        """ffmpeg output options; ``frame_size`` is (height, width)."""
+        params = ["-vf", _color_filter(
+            self.resolved_pixel_format, self.input_bit_depth, frame_size)]
         family = self.spec.family
         if family == "ffv1":
             params += [*FFV1_OPTIONS, "-threads", str(self.resolved_threads)]
@@ -687,10 +717,12 @@ class IncrementalVideoWriter:
         # -crf / -cq. macro_block_size=1: never resize.
         if self.destination is None:
             target = "-"
-            output_params = [*self.encoder.output_params(Path(os.devnull)), "-f", "null"]
+            output_params = [
+                *self.encoder.output_params(Path(os.devnull), (height, width)), "-f", "null",
+            ]
         else:
             target = str(self.destination)
-            output_params = self.encoder.output_params(self.destination)
+            output_params = self.encoder.output_params(self.destination, (height, width))
         self.writer = imageio_ffmpeg.write_frames(
             target, (width, height),
             pix_fmt_in=pix_fmt_in, pix_fmt_out=self.encoder.resolved_pixel_format,
