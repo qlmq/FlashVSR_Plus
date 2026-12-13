@@ -150,7 +150,7 @@
   "GPU-resident decoder memory": "デコーダーのメモリを GPU に残す",
   "With a frame split, keep the decoder's temporal memory of the first N decoder sub-tiles (or all) on the GPU between chunks instead of host RAM.": "フレーム分割ありで、先頭 N 枚（または all で全部）のデコーダーのサブタイルの時間メモリを、チャンクの間ホスト RAM ではなく GPU に置く。",
   "4K Fastest, all: +4% (+5% at 380 frames); FHD, all: +2 to 4%; 4K Performance, 4 of 6: +1.5%": "4K Fastest で all: +4%（380 フレームでは +5%）、FHD で all: +2〜4%、4K Performance で 6 枚中 4 枚: +1.5%",
-  "0.5 GiB per 4K tile sub-tile, 0.7 GiB at FHD; reserved 8.2 -> 12.0 GiB (4K Fastest), 10.9 -> 13.0 GiB (4K Performance, 4), 9.4 -> 11.7 GiB (FHD Balanced). All 6 with 4K Performance and 4K full frame run out of VRAM": "4K のタイルのサブタイル 1 枚あたり 0.5 GiB、FHD で 0.7 GiB。確保量は 8.2 → 12.0 GiB（4K Fastest）、10.9 → 13.0 GiB（4K Performance、4 枚）、9.4 → 11.7 GiB（FHD Balanced）。4K Performance で 6 枚すべて、4K のフレーム全体では VRAM が足りない",
+  "0.5 GiB per 4K tile sub-tile, 0.7 GiB at FHD; reserved 8.2 -> 12.0 GiB (4K Fastest), 10.9 -> 13.0 GiB (4K Performance, 4), 9.4 -> 11.7 GiB (FHD Balanced). 4K Performance with 4 and the AV1 NVENC encoder (2.2 GiB at 4K) and 4K full frame run out of VRAM": "4K のタイルのサブタイル 1 枚あたり 0.5 GiB、FHD で 0.7 GiB。確保量は 8.2 → 12.0 GiB（4K Fastest）、10.9 → 13.0 GiB（4K Performance、4 枚）、9.4 → 11.7 GiB（FHD Balanced）。4K Performance の 4 枚と AV1 NVENC エンコーダー（4K で 2.2 GiB）の組み合わせ、4K のフレーム全体では VRAM が足りない",
   "Slightly less": "わずかに減る",
   "GUI only": "GUI のみ",
   "Gaussian sigma": "ガウスの σ",

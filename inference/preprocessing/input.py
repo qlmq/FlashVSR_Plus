@@ -113,14 +113,18 @@ class _PinnedStaging:
         if self.stream is None:
             self.stream = torch.cuda.Stream(device)
         current = torch.cuda.current_stream(device)
+        # Allocated on the compute stream: PyTorch keeps one cache per stream,
+        # and the copy stream's own cache held 0.76 GiB (4K full frame) that
+        # the computation could never reuse. The block may have been freed by
+        # compute work still queued, so the copy waits for the compute stream
+        # to get here first (the CPU is at most two uploads ahead anyway).
+        result = torch.empty(value.shape, dtype=value.dtype, device=device)
+        self.stream.wait_stream(current)
         with torch.cuda.stream(self.stream):
-            # Allocated on the copy stream, handed to the compute stream.
-            result = torch.empty(value.shape, dtype=value.dtype, device=device)
             result.copy_(staging, non_blocking=True)
             copied = self.copied[slot] = torch.cuda.Event()
             copied.record(self.stream)
         current.wait_event(copied)
-        result.record_stream(current)
         return result
 
 

@@ -65,18 +65,46 @@ def _rope_rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
 
 
 # The tables depend only on (shape, offset, head_dim, device), which every
-# DiT layer of a stream chunk shares; keep the most recent pair.
+# DiT layer of a stream chunk shares; keep the most recent pair. The offset
+# moves every chunk (4 latent frames). With expandable segments (the tile /
+# full-frame runs) tables of the same shape are refilled in place: new ones
+# each chunk landed in a different hole of the one segment and, alive until
+# the next chunk, split the free space the decoder's multi-GiB buffers need
+# (4K full frame, 361 frames: 12.3 GiB reserved, still growing, against
+# 11.7 GiB). PyTorch's default allocator is the other way round (FHD without
+# tiles: 11.8 GiB reserved with new tables, 12.4 GiB refilling them).
+# ``_ROPE_GENERATION`` counts the new values, for the split table below.
 _ROPE_TABLE_CACHE: dict = {}
+_ROPE_GENERATION = 0
+
+
+def _refill_in_place(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    settings = getter() if getter is not None else ""
+    return "expandable_segments:true" in settings.replace(" ", "").lower()
 
 
 def _rope_tables(shape, head_dim: int, device: torch.device, temporal_offset: int):
+    global _ROPE_GENERATION
     key = (tuple(shape), head_dim, device, temporal_offset)
     tables = _ROPE_TABLE_CACHE.get(key)
     if tables is None:
+        _ROPE_GENERATION += 1
         angles = rope_angles_3d(
             shape, head_dim, device, temporal_offset=temporal_offset
         ).to(dtype=torch.float64)
-        tables = (angles.cos().contiguous(), angles.sin().contiguous())
+        old = next(iter(_ROPE_TABLE_CACHE.values()), None)
+        if (old is not None and old[0].shape == angles.shape and old[0].device == angles.device
+                and _refill_in_place(angles.device)):
+            # Same values as new tables; earlier readers are on the same
+            # stream, so they run before the refill.
+            torch.cos(angles, out=old[0])
+            torch.sin(angles, out=old[1])
+            tables = old
+        else:
+            tables = (angles.cos().contiguous(), angles.sin().contiguous())
         _ROPE_TABLE_CACHE.clear()
         _ROPE_TABLE_CACHE[key] = tables
     return tables
@@ -221,21 +249,32 @@ if triton is not None:
             tl.store(out_ptr + o_offsets + 1, out_second.to(tl.float32).to(dtype), mask=mask)
 
 
-# The hi / lo float32 split of the most recent float64 tables (see above).
+# The hi / lo float32 split of the most recent float64 tables (see above):
+# [cos, sin, table, generation]. The tables may be refilled in place, so the
+# generation, not only their identity, says whether the split is current;
+# the split is refilled in place under the same condition.
 _ROPE_SPLIT_CACHE: list = []
 
 
 def _rope_split_table(cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    if _ROPE_SPLIT_CACHE and _ROPE_SPLIT_CACHE[0] is cos and _ROPE_SPLIT_CACHE[1] is sin:
+    if (
+        _ROPE_SPLIT_CACHE
+        and _ROPE_SPLIT_CACHE[0] is cos
+        and _ROPE_SPLIT_CACHE[1] is sin
+        and _ROPE_SPLIT_CACHE[3] == _ROPE_GENERATION
+    ):
         return _ROPE_SPLIT_CACHE[2]
     cos_hi = cos.to(torch.float32)
     sin_hi = sin.to(torch.float32)
-    table = torch.stack(
-        (cos_hi, (cos - cos_hi.to(torch.float64)).to(torch.float32),
-         sin_hi, (sin - sin_hi.to(torch.float64)).to(torch.float32)),
-        dim=-1,
-    ).contiguous()
-    _ROPE_SPLIT_CACHE[:] = [cos, sin, table]
+    parts = (cos_hi, (cos - cos_hi.to(torch.float64)).to(torch.float32),
+             sin_hi, (sin - sin_hi.to(torch.float64)).to(torch.float32))
+    old = _ROPE_SPLIT_CACHE[2] if _ROPE_SPLIT_CACHE else None
+    if (old is not None and old.shape == (*cos.shape, 4) and old.device == cos.device
+            and _refill_in_place(cos.device)):
+        table = torch.stack(parts, dim=-1, out=old)
+    else:
+        table = torch.stack(parts, dim=-1).contiguous()
+    _ROPE_SPLIT_CACHE[:] = [cos, sin, table, _ROPE_GENERATION]
     return table
 
 

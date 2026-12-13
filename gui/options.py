@@ -454,7 +454,8 @@ OPTIONS: tuple[Option, ...] = (
                  "Performance, 4 of 6: +1.5%",
            vram="0.5 GiB per 4K tile sub-tile, 0.7 GiB at FHD; reserved 8.2 -> 12.0 GiB (4K "
                 "Fastest), 10.9 -> 13.0 GiB (4K Performance, 4), 9.4 -> 11.7 GiB (FHD "
-                "Balanced). All 6 with 4K Performance and 4K full frame run out of VRAM",
+                "Balanced). 4K Performance with 4 and the AV1 NVENC encoder (2.2 GiB at 4K) "
+                "and 4K full frame run out of VRAM",
            ram="Slightly less"),
     Option("ffn_chunk_tokens", "FFN token chunk", "Memory", "int", None, "--ffn-chunk-tokens",
            nullable=True, placeholder="Automatic (32768 for full frame, else 0 = whole)",

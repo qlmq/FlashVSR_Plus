@@ -139,11 +139,13 @@ below, 61 frames, 16:9 and 4:3; the PyTorch decoder too); each sub-tile costs
 0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of VRAM, and the allocator
 reserves more than that (the memory stays where the decoder left it, between
 blocks that the DiT reuses). The built-in presets use `all` for 4K Fastest
-and the FHD Balanced / Performance / Fastest presets, and 4 of the 6
-sub-tiles for 4K Performance (all 6 ran out of VRAM at 380 frames; 5 were no
-faster than 4 there). 4K full frame does not fit. FHD Quality runs without
-tiles and moves the memory only once per `--decode-every` segment, so the
-option does not apply.
+and the FHD Balanced / Performance / Fastest presets. 4K Performance used 4
+of its 6 sub-tiles at first (all 6 ran out of VRAM at 380 frames), but with
+the AV1 NVENC encoder, which itself takes 2.2 GiB at 4K, the GPU ran out of
+memory: Windows then moves memory to shared GPU memory and the run crawls
+(0.48 instead of 1.90 fps, 960x540 10-bit source). 4K full frame does not
+fit. FHD Quality runs without tiles and moves the memory only once per
+`--decode-every` segment, so the option does not apply.
 
 `--benchmark`, 90 frames (FHD: 150 frames of a 720p source), mean of two
 back-to-back runs each (4:3: one run):
@@ -158,7 +160,52 @@ back-to-back runs each (4:3: one run):
 | FHD: Fastest (all) | 9.813 | 10.199 | +3.9% | 3.7 → 3.1 | 5.57 / 6.52 → 5.57 / 6.45 |
 
 At 380 frames, 4K Fastest went from 3.006 to 3.162 fps (+5.2%) and its
-reserved VRAM stayed at 11.98 GiB.
+reserved VRAM stayed at 11.98 GiB. With AV1 NVENC (241 frames of a 960x540
+10-bit source) its GPU memory peaks at 14.4 GiB, chunk times steady.
+
+### Reserved VRAM on long runs
+
+A 16 GB GPU has to hold, besides PyTorch's cache, the AV1 NVENC encoder at
+4K (2.2 GiB with the default options: p7, multipass, 20-frame lookahead), the
+CUDA context and the desktop: about 3.1 GiB. When the total passes about
+15.5 GiB, Windows moves memory to shared GPU memory over PCIe and a job seems
+to hang. `4K: Balanced` (full frame) did, from about 60 frames on: PyTorch's
+cache kept growing to 13.6 GiB although the peak in use is 11.4 GiB. Two
+causes, both fixed without changing the output (FFV1 MD5 of the presets):
+
+- The RoPE tables (about 0.25 GiB at 4K) depend on the chunk's temporal
+  offset and were made anew every chunk. Allocated wherever a hole was free
+  and alive until the next chunk, they split the free space so that the
+  decoder's TensorRT workspace (3.9 GiB in one piece) no longer fit and the
+  cache grew. With tiles or `--full-frame` (expandable segments) they are
+  now refilled in place. Without tiles PyTorch's default allocator does
+  better with new tables (refilled: 11.8 → 12.4 GiB on FHD Quality), so
+  they stay as they were there.
+- The LQ uploads and the color correction references were allocated on
+  their copy streams. PyTorch keeps one cache per stream, and those two held
+  1.1 GiB the computation could never use. They are now allocated on the
+  compute stream (the copy waits for it to get there; no measurable cost).
+
+| 4K full frame (`4K: Balanced`), 960x540 10-bit source | Reserved (GiB) | GPU memory with AV1 NVENC (GiB) | fps with AV1 NVENC |
+|---|---|---|---|
+| Before (361 frames) | 13.55 | 15.5 (full) | 0.93 |
+| After (361 frames) | 11.70 | 14.7 | 1.54 |
+
+Reserved VRAM of the other presets, 61 frames (`--benchmark`-like FFV1 runs,
+so without the encoder): 4K Quality 12.36 → 11.62 GiB, 4K Fastest 11.86 →
+11.20, 4:3 Balanced 11.58 → 11.00, 4:3 Performance 8.63 → 8.26, FHD Quality
+11.80 → 11.70, FHD Balanced 11.72 → 9.16, FHD Performance 10.02 → 9.82, FHD
+Fastest 6.45 → 6.28. `4K: Performance` drops from 13.03 to 10.39 GiB, mostly
+by no longer keeping decoder memory on the GPU (see above); with AV1 NVENC
+its GPU memory peaks at 13.3 GiB.
+
+`--benchmark` speed is unchanged (4K Balanced 1.526 / 1.526 → 1.528 / 1.517
+fps, Performance 2.041 / 2.056 → 2.050 / 2.047, FHD Performance 6.73 → 6.72,
+FHD Quality 3.238 / 3.237 → 3.233 / 3.246, two back-to-back runs, 90 / 61
+frames; Performance still with 4 resident decoder sub-tiles in both). Keeping the LQ projection's causal
+caches in place as well saved another 0.14 GiB on 4K Balanced but cost
+4K Performance 1 GiB (tiles restore them every chunk anyway), so it was left
+out.
 
 ## Precision options
 

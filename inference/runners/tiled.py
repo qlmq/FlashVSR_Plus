@@ -305,14 +305,17 @@ class TiledStreamRunner(StreamRunner):
             self._reference_copied[slot].synchronize()
         fill_from(staging, reference)
         stream = self._reference_stream
+        current = torch.cuda.current_stream(device)
+        # Allocated on the compute stream (see _PinnedStaging.upload: the copy
+        # stream's own cache held 0.37 GiB the computation could not reuse).
+        on_device = torch.empty(staging.shape, dtype=staging.dtype, device=device)
+        stream.wait_stream(current)
         with torch.cuda.stream(stream):
-            on_device = staging.to(device, non_blocking=True)
+            on_device.copy_(staging, non_blocking=True)
             copied = torch.cuda.Event()
             copied.record(stream)
         self._reference_copied[slot] = copied
-        current = torch.cuda.current_stream(device)
         current.wait_event(copied)
-        on_device.record_stream(current)
         return lq_to(on_device, device=device, dtype=torch.float32)
 
     @torch.inference_mode()
