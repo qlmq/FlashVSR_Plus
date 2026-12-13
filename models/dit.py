@@ -164,12 +164,22 @@ class FlashVSRDiT(nn.Module):
         context_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Numerically compatible FlashVSR 1.1 streaming DiT forward."""
-        if timestep.ndim == 0:
-            timestep = timestep.expand(x.shape[0])
-        time_embedding = self.time_embedding(
-            sinusoidal_embedding_1d(self.freq_dim, timestep).to(dtype=x.dtype)
-        )
-        time_modulation = self.time_projection(time_embedding).unflatten(1, (6, self.dim))
+        # The runners pass the same timestep object for every chunk and tile
+        # (one denoising step): compute the time embedding and modulation
+        # once per job and hand the blocks the same object, so they can keep
+        # their modulation chunks too. Same values.
+        cached_time = getattr(self, "_time_cache", None)
+        if cached_time is not None and cached_time[0] is timestep and cached_time[1] == x.dtype:
+            time_embedding, time_modulation = cached_time[2], cached_time[3]
+        else:
+            source_timestep = timestep
+            if timestep.ndim == 0:
+                timestep = timestep.expand(x.shape[0])
+            time_embedding = self.time_embedding(
+                sinusoidal_embedding_1d(self.freq_dim, timestep).to(dtype=x.dtype)
+            )
+            time_modulation = self.time_projection(time_embedding).unflatten(1, (6, self.dim))
+            self._time_cache = (source_timestep, x.dtype, time_embedding, time_modulation)
         # The prompt is the same tensor for every chunk and tile: embed it
         # once and hand the cross-attention layers the same object, so they
         # can keep its K/V too (see CrossAttention._context_kv). Same values.
@@ -258,6 +268,7 @@ class FlashVSRDiT(nn.Module):
 
         if prefetch_stream is not None:
             prefetch(0)
+        run_ahead = []
         for block_index, block in enumerate(self.blocks):
             if block_index < len(layer_conditions):
                 condition = layer_conditions[block_index].to(device=x.device, dtype=x.dtype)
@@ -368,56 +379,68 @@ class FlashVSRDiT(nn.Module):
                 current_stream = (
                     torch.cuda.current_stream(x.device) if x.is_cuda else None
                 )
+                retire_after = None
                 if transfer_stream is not None and current_stream is not None:
                     transfer_stream.wait_stream(current_stream)
+                    # Every read of this layer's old host cache (the H2D before
+                    # its attention) precedes this point on the transfer stream.
+                    retire_after = transfer_stream.record_event()
                 for cache_index, value in enumerate(next_cache):
                     value = value.detach()
+                    host_value = None
                     if getattr(state, "attention_cache_pin_memory", True):
-                        try:
-                            previous = None if cache is None else cache[cache_index]
-                            host_buffers = getattr(state, "host_buffers", None)
-                            if host_buffers is not None:
-                                # The old contents of this buffer were this
-                                # layer's previous cache, already copied to
-                                # the GPU synchronously by attention, and the
-                                # transfer stream waits for that work above.
-                                host_value = host_buffers.get(
-                                    (block_index, cache_index), value
-                                )
-                            elif (
-                                getattr(state, "reuse_host_cache", False)
-                                and previous is not None
-                                and previous.device.type == "cpu"
-                                and previous.is_pinned()
-                                and previous.shape == value.shape
-                                and previous.dtype == value.dtype
-                            ):
-                                # H2D consumption precedes block completion on
-                                # the compute stream. The transfer stream wait
-                                # above prevents overwriting a still-read source.
-                                host_value = previous
-                            else:
+                        previous = None if cache is None else cache[cache_index]
+                        host_buffers = getattr(state, "host_buffers", None)
+                        if host_buffers is not None:
+                            # The old contents of this buffer were this
+                            # layer's previous cache. Its last read (the H2D
+                            # before this layer's attention, on the compute,
+                            # prefetch or cache copy stream; the compute
+                            # stream waited for it) is ordered before the
+                            # transfer stream's wait above, so the D2H below
+                            # cannot overwrite it early, and a replaced buffer
+                            # is unregistered only after ``retire_after``.
+                            # (The pool itself falls back to pageable memory
+                            # with a message if pinning fails.)
+                            host_value = host_buffers.get(
+                                (block_index, cache_index), value,
+                                retire_after=retire_after,
+                            )
+                        elif (
+                            getattr(state, "reuse_host_cache", False)
+                            and previous is not None
+                            and previous.device.type == "cpu"
+                            and previous.is_pinned()
+                            and previous.shape == value.shape
+                            and previous.dtype == value.dtype
+                        ):
+                            # H2D consumption precedes block completion on
+                            # the compute stream. The transfer stream wait
+                            # above prevents overwriting a still-read source.
+                            host_value = previous
+                        else:
+                            try:
                                 host_value = torch.empty_like(
                                     value, device="cpu", pin_memory=True
                                 )
-                            if transfer_stream is not None:
-                                value.record_stream(transfer_stream)
-                                with torch.cuda.stream(transfer_stream):
-                                    host_value.copy_(value, non_blocking=True)
-                            else:
-                                host_value.copy_(value, non_blocking=True)
-                        except RuntimeError:
-                            # Gracefully fall back on systems with an
-                            # insufficient pinned-memory limit. Correctness
-                            # is unchanged; only transfer throughput degrades.
-                            if transfer_stream is not None:
-                                transfer_stream.synchronize()
-                                transfer_stream = None
-                            # A failed pin allocation cannot be safely queued
-                            # on the transfer stream; fall back synchronously.
-                            host_value = value.to(device="cpu")
-                    else:
+                            except RuntimeError:
+                                # Gracefully fall back on systems with an
+                                # insufficient pinned-memory limit. Correctness
+                                # is unchanged; only transfer throughput
+                                # degrades. A failed pin allocation cannot be
+                                # queued on the transfer stream; copy
+                                # synchronously from here on.
+                                if transfer_stream is not None:
+                                    transfer_stream.synchronize()
+                                    transfer_stream = None
+                    if host_value is None:
                         host_value = value.to(device="cpu")
+                    elif transfer_stream is not None:
+                        value.record_stream(transfer_stream)
+                        with torch.cuda.stream(transfer_stream):
+                            host_value.copy_(value, non_blocking=True)
+                    else:
+                        host_value.copy_(value, non_blocking=True)
                     host_cache.append(host_value)
                 next_cache = tuple(host_cache)
                 ready_event = None
@@ -443,6 +466,16 @@ class FlashVSRDiT(nn.Module):
                 })
             next_caches.append(next_cache)
             del runtime, cache
+            if x.is_cuda:
+                # Keep the CPU at most two layers ahead of the GPU. The KV of a
+                # layer is record_stream()ed to the transfer stream; freed by
+                # the CPU before the GPU has run that layer, its block cannot
+                # be reused until then, so many layers ahead the allocator
+                # takes new memory (4K Balanced reserved 13.6 vs 12.2 GiB).
+                # Waiting for the layer two back does not empty the queue.
+                run_ahead.append(torch.cuda.current_stream(x.device).record_event())
+                if len(run_ahead) > 2:
+                    run_ahead.pop(0).synchronize()
         state.attention_cache = next_caches
         state.attention_cache_ready_events = next_ready_events
         return self.unpatchify(self.head(x, time_embedding), token_shape)

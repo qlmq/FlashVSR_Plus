@@ -37,3 +37,7 @@ class StreamState:
     # Optional CUDA stream that copies the next layer's host KV cache to the
     # GPU while the current layer computes (H2D prefetch, one layer ahead).
     attention_cache_prefetch_stream: Any = None
+    # GPU buffers of that prefetch (two sets, used alternately), keyed by
+    # ``layer % 2``. Created by the DiT when None; the tiled runner hands all
+    # tiles the same dict, since tiles run one after another.
+    attention_cache_prefetch_buffers: dict[int, Any] | None = None

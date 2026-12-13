@@ -44,7 +44,7 @@ def _quantize_k_kernel(k_ptr, mean_ptr, out_ptr, scale_ptr, tokens,
 @triton.jit
 def _sage_block_sparse_kernel(q_ptr, k_ptr, k_scale_ptr, v_ptr, row_counts, col_idx, out_ptr,
                               q_tokens, k_tokens, q_blocks, k_blocks, softmax_scale,
-                              heads, grid_h, grid_w,
+                              heads, grid_h, grid_w, mask_bh_scale,
                               HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr,
                               BLOCK_N: tl.constexpr, TOKEN_LAYOUT: tl.constexpr,
                               WIN_F: tl.constexpr, WIN_H: tl.constexpr, WIN_W: tl.constexpr):
@@ -64,8 +64,9 @@ def _sage_block_sparse_kernel(q_ptr, k_ptr, k_scale_ptr, v_ptr, row_counts, col_
     m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
-    count = tl.load(row_counts + bh * q_blocks + q_block)
-    col_base = col_idx + (bh * q_blocks + q_block) * k_blocks
+    mask_bh = bh * mask_bh_scale
+    count = tl.load(row_counts + mask_bh * q_blocks + q_block)
+    col_base = col_idx + (mask_bh * q_blocks + q_block) * k_blocks
     k_scale_base = k_scale_ptr + bh * (k_tokens // BLOCK_N)
     kv_base = bh * k_tokens * HEAD_DIM
     for selected in tl.range(0, count):
@@ -122,6 +123,31 @@ def _packed_mask(block_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return counts.contiguous(), order.to(torch.int32).contiguous()
 
 
+_STATIC_PACKED: dict = {}
+
+
+def _packed_mask_cached(block_mask: torch.Tensor):
+    """``_packed_mask`` plus the kernel's mask (batch, head) step.
+
+    A mask broadcast over heads (and batch) is the static candidate mask of
+    ``build_stream_sparse_layout``, the same object on every call for one
+    shape: it is packed once, for one head only (full-frame 4K: 12 MB instead
+    of 125 MB per shape), and the kernel reads it with a step of 0. Returns
+    ``(counts, indices, step)``.
+    """
+    # A batch of one keeps its own stride after expand(), so only the head
+    # stride tells a broadcast mask apart. The entry keeps the mask alive, so
+    # its id is not reused while cached.
+    if block_mask.stride(1) == 0 and (block_mask.stride(0) == 0 or block_mask.shape[0] == 1):
+        entry = _STATIC_PACKED.get(id(block_mask))
+        if entry is None or entry[0] is not block_mask:
+            counts, order = _packed_mask(block_mask[:1, :1])
+            entry = _STATIC_PACKED[id(block_mask)] = (block_mask, counts, order)
+        return entry[1], entry[2], 0
+    counts, order = _packed_mask(block_mask)
+    return counts, order, 1
+
+
 def stream_sage_attention(
     q_windows: torch.Tensor,
     k_windows: torch.Tensor,
@@ -160,9 +186,10 @@ def stream_sage_attention(
     k_int8 = torch.empty(k.shape, dtype=torch.int8, device=k.device)
     k_scale = torch.empty((bh, k_tokens // BLOCK_N), dtype=torch.float32, device=k.device)
     _quantize_k_kernel[(k_tokens // BLOCK_N, bh)](
-        k, k_mean, k_int8, k_scale, k_tokens, HEAD_DIM=head_dim, BLOCK=BLOCK_N, num_warps=4
+        k, k_mean, k_int8, k_scale, k_tokens, HEAD_DIM=head_dim, BLOCK=BLOCK_N, num_warps=4,
+        enable_fp_fusion=False,
     )
-    row_counts, col_idx = _packed_mask(block_mask)
+    row_counts, col_idx, mask_bh_scale = _packed_mask_cached(block_mask)
     token_layout = token_shape is not None
     if token_layout:
         frames, grid_h, grid_w = token_shape
@@ -180,9 +207,9 @@ def stream_sage_attention(
     _sage_block_sparse_kernel[(query_blocks, bh)](
         q, k_int8, k_scale, v, row_counts, col_idx, out,
         q_tokens, k_tokens, query_blocks, key_blocks, LOG2E / math.sqrt(head_dim),
-        heads, grid_h, grid_w,
+        heads, grid_h, grid_w, mask_bh_scale,
         HEAD_DIM=head_dim, BLOCK_M=BLOCK_TOKENS, BLOCK_N=BLOCK_N,
         TOKEN_LAYOUT=token_layout, WIN_F=win_f, WIN_H=win_h, WIN_W=win_w,
-        num_warps=8, num_stages=2,
+        num_warps=8, num_stages=2, enable_fp_fusion=False,
     )
     return out

@@ -104,10 +104,11 @@ class _PinnedStaging:
         if buffer is None or buffer.numel() < nbytes:
             self.buffers[slot] = None
             buffer = self.buffers[slot] = self.pool.get(
-                ("lq_upload", slot), torch.empty(nbytes, dtype=torch.uint8, device="meta")
+                ("lq_upload", slot), torch.empty(nbytes, dtype=torch.uint8, device="meta"),
+                retire_after=self.copied[slot],
             )
         staging = buffer[:nbytes].view(value.dtype).view(value.shape)
-        staging.copy_(value)
+        fill_from(staging, value)
         if self.stream is None:
             self.stream = torch.cuda.Stream(device)
         current = torch.cuda.current_stream(device)
@@ -125,6 +126,13 @@ class _PinnedStaging:
 _STAGING: dict = {}
 
 
+def fill_from(out: torch.Tensor, value) -> torch.Tensor:
+    """``out.copy_(value)``, gathering a LazyWindow straight into ``out``."""
+    if isinstance(value, torch.Tensor):
+        return out.copy_(value)
+    return value.copy_into(out)
+
+
 def _upload(value: torch.Tensor, device) -> torch.Tensor:
     """Copy a host tensor to a CUDA ``device`` through pinned staging."""
     device = torch.device(device)
@@ -134,7 +142,7 @@ def _upload(value: torch.Tensor, device) -> torch.Tensor:
         or not value.numel()
         or value.is_pinned()
     ):
-        return value
+        return value if isinstance(value, torch.Tensor) else value.materialize()
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     staging = _STAGING.get(device)

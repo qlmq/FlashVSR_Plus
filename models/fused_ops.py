@@ -11,11 +11,15 @@ unavailable or the layout is unsupported.
 
 from __future__ import annotations
 
+import sys
+from functools import lru_cache
+
 import torch
 
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 except Exception:  # pragma: no cover - optional dependency
     triton = None
 
@@ -75,14 +79,147 @@ if triton is not None:
                  mask=mask)
 
 
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
-    """Eager RMSNorm (``models.attention.RMSNorm``) with its element-wise steps
-    fused, or None when unsupported.
+    @triton.jit
+    def _rms_norm_onepass_kernel(
+        x_ptr, w_ptr, out_ptr, rows, x_row_stride, eps, factor,
+        COLS: tl.constexpr, BM: tl.constexpr,
+    ):
+        # Eager RMSNorm in one pass. The sum of squares follows torch.mean's
+        # CUDA reduction order for contiguous float32 rows (ATen Reduce.cuh,
+        # found and verified bitwise on torch 2.15): one warp per row, lane l
+        # adds float4 number l + 32k into one accumulator per vector slot,
+        # the four are added in order, then shuffle-down with offsets 16, 8,
+        # 4, 2, 1 (tl.sum cannot fix the tree, so the lanes are split and
+        # added explicitly); the mean is the sum times
+        # float(rows) / float(rows * cols). rsqrt is libdevice's, as torch's.
+        # The output repeats _rms_scale_kernel's two roundings (the second
+        # read of x hits the cache).
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        lane = tl.arange(0, 32)
+        slot = tl.arange(0, 4)
+        base = x_ptr + row[:, None, None] * x_row_stride + lane[None, :, None] * 4 + slot[None, None, :]
+        acc = tl.zeros((BM, 32, 4), tl.float32)
+        for k in tl.static_range(COLS // 128):
+            v = tl.load(base + k * 128, mask=rmask[:, None, None], other=0.0).to(tl.float32)
+            acc = acc + v * v
+        s02, s13 = tl.split(tl.reshape(acc, (BM, 32, 2, 2)))
+        a0, a2 = tl.split(s02)
+        a1, a3 = tl.split(s13)
+        v = ((a0 + a1) + a2) + a3
+        v = tl.permute(tl.reshape(v, (BM, 2, 16)), (0, 2, 1))
+        lo, hi = tl.split(v)
+        v = lo + hi
+        v = tl.permute(tl.reshape(v, (BM, 2, 8)), (0, 2, 1))
+        lo, hi = tl.split(v)
+        v = lo + hi
+        v = tl.permute(tl.reshape(v, (BM, 2, 4)), (0, 2, 1))
+        lo, hi = tl.split(v)
+        v = lo + hi
+        v = tl.permute(tl.reshape(v, (BM, 2, 2)), (0, 2, 1))
+        lo, hi = tl.split(v)
+        v = lo + hi
+        v = tl.permute(tl.reshape(v, (BM, 2, 1)), (0, 2, 1))
+        lo, hi = tl.split(v)
+        v = lo + hi
+        rstd = libdevice.rsqrt(tl.reshape(v, (BM,)) * factor + eps)
+        col = tl.arange(0, 128)
+        dtype = out_ptr.dtype.element_ty
+        for k in tl.static_range(COLS // 128):
+            x = tl.load(x_ptr + row[:, None] * x_row_stride + k * 128 + col[None, :],
+                        mask=rmask[:, None], other=0.0).to(tl.float32)
+            normalized = (x * rstd[:, None]).to(dtype)
+            w = tl.load(w_ptr + k * 128 + col).to(tl.float32)
+            tl.store(out_ptr + row[:, None] * COLS + k * 128 + col[None, :],
+                     (normalized.to(tl.float32) * w[None, :]).to(dtype), mask=rmask[:, None])
 
-    The squares and the final scaling run as two Triton passes; the mean and
-    rsqrt stay PyTorch ops on the same float32 values, so the reduction order
-    and the result are bit-identical. Eager needs about 7 passes over a
-    float32 copy of the tensor.
+
+@lru_cache(maxsize=None)
+def _mean_factor(rows: int, cols: int) -> float:
+    # MeanOps multiplies the sum by float(outputs) / float(inputs), both
+    # rounded to float32 first.
+    return float(torch.tensor(rows, dtype=torch.float32)
+                 / torch.tensor(rows * cols, dtype=torch.float32))
+
+
+def _rms_norm_onepass(x, weight, eps, rows, cols, stride) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    block_rows = 1 if rows < 65536 else 4
+    _rms_norm_onepass_kernel[(triton.cdiv(rows, block_rows),)](
+        x, weight, out, rows, stride, float(eps), _mean_factor(rows, cols),
+        COLS=cols, BM=block_rows, num_warps=8, enable_fp_fusion=False,
+    )
+    return out
+
+
+def _rms_norm_threepass(x, weight, eps, rows, cols, stride) -> torch.Tensor:
+    block = triton.next_power_of_2(cols)
+    squares = torch.empty(x.shape, dtype=torch.float32, device=x.device)
+    _square_kernel[(rows,)](
+        x, squares, rows, cols, stride, BLOCK=block, num_warps=4, enable_fp_fusion=False,
+    )
+    rstd = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
+    del squares
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    _rms_scale_kernel[(rows,)](
+        x, rstd, weight, out, rows, cols, stride, BLOCK=block, num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return out
+
+
+def _same_values(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return bool(((a == b) | (a.isnan() & b.isnan())).all())
+
+
+_ONEPASS_OK: dict[tuple, bool] = {}
+
+
+def _onepass_ok(x, weight, eps, rows, cols, stride) -> bool:
+    """Whether the one-pass kernel reproduces the three-pass result.
+
+    torch.mean's reduction order is an ATen implementation detail that may
+    change with the PyTorch version. Each new shape is checked once on its
+    first input (and each width also on an input with outliers); on a
+    mismatch a warning is printed and the three-pass path stays in use.
+    """
+    key = (x.device, x.dtype, rows, cols)
+    ok = _ONEPASS_OK.get(key)
+    if ok is not None:
+        return ok
+    ok = _same_values(_rms_norm_onepass(x, weight, eps, rows, cols, stride),
+                      _rms_norm_threepass(x, weight, eps, rows, cols, stride))
+    probe_key = (x.device, x.dtype, None, cols)
+    if ok and probe_key not in _ONEPASS_OK:
+        generator = torch.Generator(device=x.device).manual_seed(0)
+        probe = torch.randn(257, cols, device=x.device, generator=generator)
+        probe *= torch.rand(257, 1, device=x.device, generator=generator) * 64
+        probe[::7, ::13] *= 100
+        probe = probe.to(x.dtype)
+        _ONEPASS_OK[probe_key] = _same_values(
+            _rms_norm_onepass(probe, weight, eps, 257, cols, cols),
+            _rms_norm_threepass(probe, weight, eps, 257, cols, cols),
+        )
+    ok = ok and _ONEPASS_OK.get(probe_key, True)
+    if not ok:
+        print(
+            f"[fused ops] one-pass RMSNorm differs from PyTorch's reduction "
+            f"(torch {torch.__version__}, {rows}x{cols}); using the three-pass path",
+            file=sys.stderr, flush=True,
+        )
+    _ONEPASS_OK[key] = ok
+    return ok
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """Eager RMSNorm (``models.attention.RMSNorm``) fused, or None when
+    unsupported.
+
+    Widths that are a multiple of 128 run in one Triton pass that reproduces
+    torch.mean's reduction order (checked per shape, see ``_onepass_ok``);
+    others square and scale in two Triton passes with the mean and rsqrt
+    left to PyTorch on the same float32 values. Both are bit-identical to
+    eager, which needs about 7 passes over a float32 copy of the tensor.
     """
     if (
         triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16)
@@ -98,19 +235,9 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor 
         return None
     rows = rows_2d.shape[0]
     stride = rows_2d.stride(0) if rows > 1 else cols
-    block = triton.next_power_of_2(cols)
-    squares = torch.empty(x.shape, dtype=torch.float32, device=x.device)
-    _square_kernel[(rows,)](
-        x, squares, rows, cols, stride, BLOCK=block, num_warps=4, enable_fp_fusion=False,
-    )
-    rstd = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
-    del squares
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    _rms_scale_kernel[(rows,)](
-        x, rstd, weight, out, rows, cols, stride, BLOCK=block, num_warps=4,
-        enable_fp_fusion=False,
-    )
-    return out
+    if cols % 128 == 0 and _onepass_ok(x, weight, eps, rows, cols, stride):
+        return _rms_norm_onepass(x, weight, eps, rows, cols, stride)
+    return _rms_norm_threepass(x, weight, eps, rows, cols, stride)
 
 
 def _rows_ok(value: torch.Tensor) -> bool:

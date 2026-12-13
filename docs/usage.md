@@ -220,6 +220,15 @@ time, fps, output file size, peak VRAM and RAM against the installed amounts,
 and a per-stage timing chart). Colors are used on terminals only; set
 `NO_COLOR` to disable them.
 
+With `--tile` / `--full-frame` the stage chart shows GPU time: each stage is
+timed with CUDA events from its start to the end of the work it queued, so
+the CPU can prepare the next stage while the GPU still runs the previous one.
+CPU work hidden under GPU work counts about 0, and the stages add up to about
+the inference time. `FLASHVSR_STAGE_SYNC=1` restores the earlier wall-clock
+timing, which synchronizes the GPU at every stage boundary (about 20 times
+per chunk; 4K Performance about 2% slower). Shares from the two methods are
+not comparable.
+
 Without `--tile` / `--full-frame` the progress counts the frames through the
 DiT, reported at most every 10 seconds (chunks take about 3 s at FHD): decoded frames only appear once per `--decode-every`
 segment (or at the very end with `auto`), so the bar can reach the total while
@@ -292,6 +301,7 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
 | `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
+| `--decoder-mem-resident N\|all` | `0` | With `--tile` / `--full-frame`: keep the Tiny Decoder's temporal memory of the first N decoder sub-tiles (tile by tile), or of all, on the GPU between chunks instead of host memory. Same output; saves a device-to-host and a host-to-device copy per sub-tile and chunk for 0.5 GiB (768x2048 sub-tile) to 0.74 GiB (1152x2048) of VRAM each. The built-in presets use `all` for 4K Fastest and the FHD tile / full-frame presets and `4` (of 6) for 4K Performance; 4K full frame does not fit. |
 | `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
 | `--cross-attn-dedup` | off | Attend to each distinct prompt token once (the 451 padding tokens as one, weighted by their count); about 1.5% faster, PSNR 52 dB. |
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |

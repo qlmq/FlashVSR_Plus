@@ -33,7 +33,18 @@ class HostBufferPool:
         self.pin = bool(pin) and torch.cuda.is_available()
         # key -> (tensor view, backing tensor, registered pointer or None)
         self._buffers: dict[Hashable, tuple[torch.Tensor, torch.Tensor, int | None]] = {}
+        self._retired: list = []
         self.nbytes = 0
+
+    def _reap(self) -> None:
+        if self._retired:
+            keep = []
+            for entry, event in self._retired:
+                if event.query():
+                    self._release(entry)
+                else:
+                    keep.append((entry, event))
+            self._retired = keep
 
     def _allocate(self, shape, dtype) -> tuple[torch.Tensor, torch.Tensor, int | None]:
         itemsize = torch.empty((), dtype=dtype).element_size()
@@ -69,18 +80,26 @@ class HostBufferPool:
         if pointer is not None:
             torch.cuda.cudart().cudaHostUnregister(pointer)
 
-    def get(self, key: Hashable, like: torch.Tensor) -> torch.Tensor:
+    def get(self, key: Hashable, like: torch.Tensor, retire_after=None) -> torch.Tensor:
         """Return this key's host buffer, (re)allocated to match ``like``.
 
-        The caller must guarantee that the previous contents of the buffer
-        are no longer needed (they have already been copied back to the GPU).
+        When the buffer is replaced, the old one is unregistered once
+        ``retire_after`` (a CUDA event recorded after every queued read of the
+        old buffer) has completed; without it the device is synchronized first.
         """
+        self._reap()
         entry = self._buffers.get(key)
         if entry is not None:
             value = entry[0]
             if value.shape == like.shape and value.dtype == like.dtype:
                 return value
-            self._release(entry)
+            if entry[2] is not None and retire_after is not None:
+                self._retired.append((entry, retire_after))
+            else:
+                if entry[2] is not None:
+                    # Asynchronous copies may still read the old buffer.
+                    torch.cuda.synchronize()
+                self._release(entry)
         entry = self._allocate(tuple(like.shape), like.dtype)
         self._buffers[key] = entry
         self.nbytes += entry[0].numel() * entry[0].element_size()
@@ -102,6 +121,9 @@ class HostBufferPool:
             torch.cuda.synchronize()
         for entry in self._buffers.values():
             self._release(entry)
+        for entry, _ in self._retired:
+            self._release(entry)
+        self._retired = []
         self._buffers.clear()
         self.nbytes = 0
 
@@ -113,8 +135,8 @@ class ScopedHostBuffers:
         self.pool = pool
         self.prefix = prefix
 
-    def get(self, key: Hashable, like: torch.Tensor) -> torch.Tensor:
-        return self.pool.get(self.prefix + (key,), like)
+    def get(self, key: Hashable, like: torch.Tensor, retire_after=None) -> torch.Tensor:
+        return self.pool.get(self.prefix + (key,), like, retire_after=retire_after)
 
     def stash(self, key: Hashable, value: torch.Tensor) -> torch.Tensor:
         return self.pool.stash(self.prefix + (key,), value)

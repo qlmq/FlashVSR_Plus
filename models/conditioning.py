@@ -106,7 +106,10 @@ class LQProjection(nn.Module):
         """
         from .lq_int8 import Int8ConvNormAct
 
-        # conv1 sees the LQ pixels ([-1, 1], no outlier channels).
+        # conv1 sees the LQ pixels ([-1, 1], no outlier channels). Each
+        # wrapper releases its fp16 conv weight and bias once it has quantized
+        # them (conv1 now, conv2 on its first call for SmoothQuant): 0.53 GiB
+        # of VRAM. Only the stream forward works afterwards.
         self._int8 = (
             Int8ConvNormAct(self.conv1, self.norm1, bits=bits),
             Int8ConvNormAct(self.conv2, self.norm2, smooth=True, bits=bits),
@@ -198,6 +201,10 @@ class LQProjection(nn.Module):
         return self._outputs(tokens)
 
     def forward(self, video: torch.Tensor) -> list[torch.Tensor]:
+        if self._int8 is not None:
+            # The INT8 / INT4 convolutions run only in the stream path; the
+            # fp16 conv weights are released once quantized.
+            raise RuntimeError("LQProjection.forward does not support --lq-proj-dtype int8/int4")
         if video.ndim != 5:
             raise ValueError(f"LQProjection expects [B,C,F,H,W], got {video.shape}")
         if self.compute_dtype is not None:

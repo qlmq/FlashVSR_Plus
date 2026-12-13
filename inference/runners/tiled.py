@@ -26,7 +26,7 @@ from inference.config import INPUT_MULTIPLE, TEMPORAL_DOWNSAMPLE
 from inference.postprocessing import WaveletColorCorrector
 from inference.output import quantize_frames, video_to_frames
 from inference.preprocessing import TemporalVideoStream
-from inference.preprocessing.input import lq_to
+from inference.preprocessing.input import fill_from, lq_to
 from inference.streaming import StreamState
 from inference.streaming.host_memory import HostBufferPool, ScopedHostBuffers
 from inference.tiling import (
@@ -36,17 +36,6 @@ from inference.timing import ChunkProgress, StageTimer
 
 from .base import RunnerOutput
 from .stream import StreamRunner, _merge_segment_groups
-
-
-def _pad_frames(value: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
-    """Replicate-pad [B,C,F,H,W] on the bottom/right edges (any dtype)."""
-    if pad_h:
-        edge = value[..., -1:, :].expand(*value.shape[:-2], pad_h, value.shape[-1])
-        value = torch.cat((value, edge), dim=-2)
-    if pad_w:
-        edge = value[..., -1:].expand(*value.shape[:-1], pad_w)
-        value = torch.cat((value, edge), dim=-1)
-    return value
 
 
 class _FrameDownload:
@@ -131,9 +120,11 @@ class _TileState:
     host: ScopedHostBuffers
     projection: dict[str, Any] = field(default_factory=dict)
     # Decoder sub-tile layout (regions, weights, weight sum) and the temporal
-    # memory of each sub-tile, kept on the host between chunks.
+    # memory of each sub-tile, kept on the host between chunks, or on the GPU
+    # for the sub-tiles in ``resident_mems`` (--decoder-mem-resident).
     decoder_plan: tuple | None = None
     decoder_mems: dict[int, list] = field(default_factory=dict)
+    resident_mems: frozenset = frozenset()
 
 
 _PROJECTION_STATE = ("_stream_cache1", "_stream_cache2", "_stream_clip_index")
@@ -163,7 +154,10 @@ class TiledStreamRunner(StreamRunner):
         projection.clear_cache()
         for name, value in tile.projection.items():
             if isinstance(value, torch.Tensor):
-                value = value.to(device)
+                # Pinned host buffer: queued on the compute stream without
+                # stalling the CPU. The next D2H into it (_park) is queued
+                # after this on the same stream.
+                value = value.to(device, non_blocking=True)
             setattr(projection, name, value)
         # Attention layers copy host caches to the GPU on demand.
 
@@ -217,16 +211,20 @@ class TiledStreamRunner(StreamRunner):
             memory = tile.decoder_mems.get(sub.index)
             if memory is not None:
                 decoder.module.mem = memory
+            resident = sub.index in tile.resident_mems
             decoded = decoder.decode_stream_segment(
                 latents[..., sub.top // down:sub.bottom // down, sub.left // down:sub.right // down],
                 sub.crop(lq),
                 first=first,
                 keep_on_device=True,
-                memory_stash=lambda index, value, sub=sub.index: tile.host.stash(
-                    ("decoder", sub, index), value
+                memory_stash=None if resident else (
+                    lambda index, value, sub=sub.index: tile.host.stash(
+                        ("decoder", sub, index), value
+                    )
                 ),
+                keep_memory_on_device=resident,
             ).video
-            tile.decoder_mems[sub.index] = decoder.module.mem  # already on host
+            tile.decoder_mems[sub.index] = decoder.module.mem  # host buffers or GPU
             decoder.reset()
             if weight is None:
                 return decoded
@@ -237,7 +235,7 @@ class TiledStreamRunner(StreamRunner):
                 )
             elif decoded.shape[2] != accumulator.shape[2]:
                 raise RuntimeError("decoder sub-tiles decoded different frame counts")
-            sub.crop(accumulator).addcmul_(decoded.float(), weight)
+            sub.crop(accumulator).addcmul_(decoded, weight)
             del decoded
         return accumulator.div_(total)
 
@@ -305,7 +303,7 @@ class TiledStreamRunner(StreamRunner):
         if self._reference_copied[slot] is not None:
             # This buffer's previous upload must finish before it is reused.
             self._reference_copied[slot].synchronize()
-        staging.copy_(reference)
+        fill_from(staging, reference)
         stream = self._reference_stream
         with torch.cuda.stream(stream):
             on_device = staging.to(device, non_blocking=True)
@@ -444,6 +442,32 @@ class TiledStreamRunner(StreamRunner):
             )
             for region, weight in zip(regions, weights)
         ]
+        # Tiles run one after another, so they can share the GPU buffers of
+        # the KV prefetch: the next tile's first prefetch waits for the main
+        # stream, where the previous tile's layers are queued. Two sets in
+        # all instead of two per tile (4K, three 768x3840 tiles: about
+        # 0.5 GiB less). Same values.
+        shared_prefetch = {}
+        for tile in tiles:
+            tile.stream.attention_cache_prefetch_buffers = shared_prefetch
+        # --decoder-mem-resident: the first N decoder sub-tiles, tile by tile,
+        # keep their temporal memory on the GPU (each saves a device-to-host
+        # and a host-to-device copy per chunk on the compute stream).
+        subtile_indices = [
+            [sub.index for sub in self._decoder_plan(tile.region.height, tile.region.width)[0]]
+            for tile in tiles
+        ]
+        subtiles = sum(len(indices) for indices in subtile_indices)
+        mem_resident = (
+            subtiles if tiling.decoder_mem_resident is None
+            else min(tiling.decoder_mem_resident, subtiles)
+        )
+        remaining = mem_resident
+        for tile, indices in zip(tiles, subtile_indices):
+            tile.resident_mems = frozenset(indices[:remaining])
+            remaining -= len(tile.resident_mems)
+        if progress is not None and mem_resident:
+            progress(f"Decoder: temporal memory of {mem_resident} of {subtiles} sub-tiles kept on the GPU")
         color_config = self.config.color_correction
         corrector = (
             WaveletColorCorrector(levels=color_config.levels, chunk_size=tiling.color_batch_frames)
@@ -452,6 +476,9 @@ class TiledStreamRunner(StreamRunner):
         factor = TEMPORAL_DOWNSAMPLE // self.config.temporal_compression
         chunk_latents = self.config.streaming.chunk_latents
         timestep = self.bundle.scheduler.timesteps(1, device, dtype)[0]
+        # One object for every chunk and tile: the DiT reuses its time
+        # embedding and modulation (computed once per job, same values).
+        timestep_batch = timestep.expand(1)
         generator = torch.Generator(device=device).manual_seed(self.config.seed)
         projection = self.bundle.denoiser.LQ_proj_in
         decoder = self.bundle.decoder
@@ -462,16 +489,25 @@ class TiledStreamRunner(StreamRunner):
         produced_frames = 0
         process_count = 0
         pinned_peak = 0
-        # The projection window is only read (cropped and uploaded per tile),
-        # so it can be a view of the buffered input instead of a copy.
-        chunks = input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE, copy=False)
+        # The input windows are only read (cropped and uploaded per tile):
+        # LazyWindows over the buffered input, padded and gathered only into
+        # the page-locked upload buffers (no per-chunk CPU copies).
+        chunks = input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE, lazy=True)
         download = (
             _FrameDownload(segment_writer, pool, device, 4 * chunk_latents)
             if segment_writer is not None and device.type == "cuda" else None
         )
+        chunk_done = None
         try:
             while True:
                 started = time.perf_counter()
+                if chunk_done is not None:
+                    # Start a chunk only after the previous one's GPU work:
+                    # with the lazy windows the CPU otherwise queues the next
+                    # chunk's uploads under the previous chunk's tail, and the
+                    # two chunks' buffers raise reserved VRAM by about 1 GiB
+                    # (4K full-frame). Costs nothing measurable.
+                    chunk_done.synchronize()
                 with timer.stage("input"):
                     item = next(chunks, None)
                     if item is None:
@@ -480,9 +516,11 @@ class TiledStreamRunner(StreamRunner):
                     latent_offset = process_index * chunk_latents
                     decode_start = max(0, 4 * latent_offset - 3)
                     decode_stop = 4 * (latent_offset + chunk_latents) - 3
-                    decoder_lq = input_stream.window(decode_start, decode_stop)
-                    projection_chunk = _pad_frames(projection_chunk, pad_h, pad_w)
-                    decoder_lq_model = _pad_frames(decoder_lq, pad_h, pad_w)
+                    # Edge padding up to the model size (bottom / right rows
+                    # and columns repeat the last ones) is applied lazily too.
+                    decoder_lq = input_stream.lazy_window(decode_start, decode_stop)
+                    projection_chunk = projection_chunk.padded(pad_h, pad_w)
+                    decoder_lq_model = decoder_lq.padded(pad_h, pad_w)
                 # One full-frame noise draw per chunk; tiles crop it so their
                 # overlaps start from identical latent noise.
                 noise = torch.randn(
@@ -510,7 +548,7 @@ class TiledStreamRunner(StreamRunner):
                         tile.stream.chunk_index = process_index
                         tile.stream.write_cache = not last_chunk
                         prediction = self.bundle.denoiser.forward_stream(
-                            current, timestep.expand(1), embedded,
+                            current, timestep_batch, embedded,
                             layer_conditions=conditions, state=tile.stream,
                         )
                         denoised = self.bundle.scheduler.step(prediction, timestep, current)
@@ -536,15 +574,10 @@ class TiledStreamRunner(StreamRunner):
                             elif decoded.shape[2] != accumulator.shape[2]:
                                 raise RuntimeError("tiles decoded different frame counts")
                             region.crop(accumulator).addcmul_(
-                                decoded.float(), tile.weight
+                                decoded, tile.weight
                             )
                         del decoded
                 del noise, decoder_lq_model
-                if device.type == "cuda":
-                    # Decoder sub-tiles and DiT layers allocate differently
-                    # sized blocks; return the unused ones so the next
-                    # chunk's DiT workspace is not starved by fragmentation.
-                    torch.cuda.empty_cache()
                 if not single:
                     with timer.stage("blend"):
                         video = accumulator.div_(weight_total)
@@ -562,7 +595,7 @@ class TiledStreamRunner(StreamRunner):
                             sigma=self.config.temporal_gaussian_sigma,
                         )
                         reference = _merge_segment_groups(
-                            reference, factor, first=first, mode="first",
+                            reference.materialize(), factor, first=first, mode="first",
                             sigma=self.config.temporal_gaussian_sigma,
                         )
                 limit = output_frame_limit
@@ -602,6 +635,8 @@ class TiledStreamRunner(StreamRunner):
                         produced=produced_frames, seconds=time.perf_counter() - started,
                     ))
                 del video, reference, decoder_lq, projection_chunk
+                if device.type == "cuda":
+                    chunk_done = torch.cuda.current_stream(device).record_event()
             if download is not None:
                 with timer.stage("write"):
                     download.close()

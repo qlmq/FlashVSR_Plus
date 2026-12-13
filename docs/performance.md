@@ -74,6 +74,92 @@ and the FHD peak RAM from 12.3 to 9.9 GiB; the weights and the output are
 unchanged. If the checkpoints do not cover every parameter, the model is
 built the regular way.
 
+### Fewer GPU stalls (bit-identical)
+
+A set of changes keeps the GPU queue from running empty between layers and
+chunks, and removes work whose result is known in advance. The output is
+unchanged: the FFV1 MD5 of every built-in preset (61 frames, 4K and FHD, 16:9
+and 4:3; 180 frames for 4K Balanced and Performance) matches the code before.
+
+- The stream sparse attention mask skips the draft scores (block means,
+  softmax, top-k) where top-k would keep every candidate whatever the scores
+  are: every layer of the 4K presets, and the sliding layers elsewhere. The
+  empty-row check no longer synchronizes with the GPU. The sage kernel reads
+  such a mask packed once for one head.
+- The time embedding and modulation are computed once per job; the per-chunk
+  `torch.cuda.empty_cache()` is gone; the CPU stays at most two DiT layers
+  ahead of the GPU (otherwise freed KV blocks pile up in the allocator).
+- Without `--kv-prefetch` (full-frame), the host KV cache of each layer is
+  uploaded on a side stream that overlaps the Q/K/V projection, instead of a
+  synchronous copy. Replaced page-locked host buffers are released once the
+  GPU has read them, without a device synchronization.
+- The stage timer uses CUDA events instead of synchronizing at every stage
+  boundary (see [Usage](usage.md#console-report-and-progress)).
+- The input windows are no longer padded and concatenated on the CPU every
+  chunk: they are cropped, edge-padded and gathered straight into the
+  page-locked upload buffers (4K full-frame: two copies of about 0.4 GB per
+  chunk).
+- The eager RMSNorm (without `--fast-norm`) runs in one Triton pass that
+  reproduces `torch.mean`'s reduction order; each shape is checked against
+  the three-pass version on first use (a PyTorch update could change the
+  order), which stays in use with a warning if they differ.
+- The tiles share one set of KV prefetch buffers, and the fp16 weights of
+  the LQ projection convolutions are released once quantized (`--lq-proj-dtype
+  int8` / `int4`): about 1 GiB less peak VRAM for 4K Performance / Fastest.
+- Color correction uses the Triton kernels for row-padded frames too (4:3
+  full-frame used to fall back to the slower convolution).
+- The Triton kernels of `sage_block_sparse` and the INT8 / INT4 LQ projection
+  disable FP contraction explicitly, like the other kernels; their output no
+  longer depends on `TRITON_DEFAULT_FP_FUSION`.
+
+`--benchmark`, 90 frames (FHD: 150 frames of a 720p source), mean of two
+back-to-back runs each:
+
+| Preset | Before (fps) | After (fps) | Change | Peak VRAM (GiB) |
+|---|---|---|---|---|
+| 4K: Quality | 0.928 | 1.015 | +9.4% | 10.50 → 10.50 |
+| 4K: Balanced | 1.473 | 1.657 | +12.5% | 11.32 → 11.36 |
+| 4K: Performance | 2.042 | 2.202 | +7.8% | 11.14 → 10.09 |
+| 4K: Fastest | 2.497 | 2.733 | +9.4% | 7.80 → 6.75 |
+| 4K: Balanced, 4:3 source | 1.763 | 1.996 | +13.2% | 10.82 → 10.84 |
+| 4K: Performance, 4:3 source | 2.661 | 2.892 | +8.7% | 9.00 → 8.08 |
+| FHD: Quality | 3.628 | 3.732 | +2.9% | 9.82 → 9.82 |
+| FHD: Balanced | 5.739 | 6.651 | +15.9% | 8.86 → 8.86 |
+| FHD: Performance | 6.916 | 8.029 | +16.1% | 9.91 → 9.39 |
+| FHD: Fastest | 8.616 | 9.777 | +13.5% | 6.10 → 5.57 |
+
+### Decoder memory on the GPU (`--decoder-mem-resident`)
+
+With `--tile` / `--full-frame`, each decoder sub-tile parks its temporal
+memory in page-locked host memory between chunks: a device-to-host and a
+host-to-device copy per sub-tile and chunk, on the compute stream.
+`--decoder-mem-resident N|all` keeps the memory of the first N sub-tiles (or
+all) on the GPU instead. The output is unchanged (FFV1 MD5 of the presets
+below, 61 frames, 16:9 and 4:3; the PyTorch decoder too); each sub-tile costs
+0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of VRAM, and the allocator
+reserves more than that (the memory stays where the decoder left it, between
+blocks that the DiT reuses). The built-in presets use `all` for 4K Fastest
+and the FHD Balanced / Performance / Fastest presets, and 4 of the 6
+sub-tiles for 4K Performance (all 6 ran out of VRAM at 380 frames; 5 were no
+faster than 4 there). 4K full frame does not fit. FHD Quality runs without
+tiles and moves the memory only once per `--decode-every` segment, so the
+option does not apply.
+
+`--benchmark`, 90 frames (FHD: 150 frames of a 720p source), mean of two
+back-to-back runs each (4:3: one run):
+
+| Preset | Off (fps) | Preset value (fps) | Change | Decoder (s) | Peak / reserved VRAM (GiB) |
+|---|---|---|---|---|---|
+| 4K: Performance (4) | 2.201 | 2.234 | +1.5% | 13.5 → 12.7 | 10.09 / 10.92 → 12.06 / 13.03 |
+| 4K: Performance, 4:3 source (4) | 2.902 | 2.962 | +2.1% | 9.8 → 9.2 | 8.08 / 8.69 → 9.55 / 10.29 |
+| 4K: Fastest (all) | 2.742 | 2.852 | +4.0% | 9.2 → 7.8 | 6.75 / 8.17 → 9.21 / 11.96 |
+| FHD: Balanced (all) | 6.633 | 6.774 | +2.1% | 5.5 → 5.0 | 8.86 / 9.35 → 8.86 / 11.72 |
+| FHD: Performance (all) | 8.001 | 8.239 | +3.0% | 5.4 → 4.9 | 9.39 / 9.88 → 9.39 / 10.02 |
+| FHD: Fastest (all) | 9.813 | 10.199 | +3.9% | 3.7 → 3.1 | 5.57 / 6.52 → 5.57 / 6.45 |
+
+At 380 frames, 4K Fastest went from 3.006 to 3.162 fps (+5.2%) and its
+reserved VRAM stayed at 11.98 GiB.
+
 ## Precision options
 
 `--fast-norm` (off by default) fuses the DiT

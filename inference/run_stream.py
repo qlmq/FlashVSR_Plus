@@ -24,6 +24,19 @@ from inference.output import CODECS, add_video_encoder_args, video_encoder_from_
 from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_config_for_mode
 
 
+def _resident_count(value: str) -> int | str:
+    """--decoder-mem-resident: a non-negative count or "all"."""
+    if value.strip().lower() == "all":
+        return "all"
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number or all, got {value!r}") from None
+    if count < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return count
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run a FlashVSR+ stream inference checkpoint"
@@ -244,6 +257,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --tile / --full-frame, keep the KV cache of the first N DiT layers "
              "(of 30) on the GPU for every tile instead of host memory: less RAM and "
              "fewer transfers for more VRAM (default: 0, numerically identical)",
+    )
+    parser.add_argument(
+        "--decoder-mem-resident",
+        type=_resident_count,
+        default="0",
+        metavar="N|all",
+        help="with --tile / --full-frame, keep the decoder's temporal memory of the first N "
+             "decoder sub-tiles (or all) on the GPU between chunks instead of host memory: "
+             "faster for 0.5 GiB (4K tiles) to 0.74 GiB (FHD, 4K full frame) of VRAM per "
+             "sub-tile (default: 0, numerically identical)",
     )
     parser.add_argument(
         "--kv-prefetch",
@@ -619,6 +642,9 @@ def main() -> None:
             pin_memory=args.pin_host_memory,
             kv_prefetch=args.kv_prefetch,
             kv_resident_layers=args.kv_resident_layers,
+            decoder_mem_resident=(
+                None if args.decoder_mem_resident == "all" else args.decoder_mem_resident
+            ),
             decoder_tile_height=args.decoder_tile_height,
             decoder_tile_width=args.decoder_tile_width,
             decoder_min_overlap=args.decoder_tile_overlap,
@@ -632,6 +658,11 @@ def main() -> None:
         warnings.append(
             "--cache-offload-mode / --offload-original-cache are ignored with "
             "--tile / --full-frame (every layer's KV cache is kept in host RAM)"
+        )
+    if not (args.tile or args.full_frame) and args.decoder_mem_resident != 0:
+        warnings.append(
+            "--decoder-mem-resident is ignored without --tile / --full-frame (the decoder "
+            "memory moves to host memory once per --decode-every segment)"
         )
     if (args.tile or args.full_frame) and str(args.decode_every) != "auto":
         warnings.append(

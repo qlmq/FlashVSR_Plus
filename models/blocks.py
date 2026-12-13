@@ -65,10 +65,18 @@ class DiTBlock(nn.Module):
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor] | None,
     ]:
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-            self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device)
-            + time_modulation
-        ).chunk(6, dim=1)
+        # The DiT passes the same time_modulation object for the whole job
+        # (see FlashVSRDiT.forward_stream): add the block's modulation once.
+        cached_mod = getattr(self, "_modulation_cache", None)
+        if cached_mod is not None and cached_mod[0] is time_modulation:
+            chunks = cached_mod[1]
+        else:
+            chunks = (
+                self.modulation.to(dtype=time_modulation.dtype, device=time_modulation.device)
+                + time_modulation
+            ).chunk(6, dim=1)
+            self._modulation_cache = (time_modulation, chunks)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = chunks
         # --fast-norm with --dit-quant int8: LayerNorm + modulation run inside the INT8
         # quantizer of the following Linear (models.int8_norm).
         fuse = getattr(self, "int8_layernorm_fusion", False)
@@ -171,8 +179,14 @@ class OutputHead(nn.Module):
         self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
 
     def forward(self, x: torch.Tensor, timestep_embedding: torch.Tensor) -> torch.Tensor:
-        shift, scale = (
-            self.modulation.to(dtype=timestep_embedding.dtype, device=timestep_embedding.device)
-            + timestep_embedding[:, None]
-        ).chunk(2, dim=1)
+        # Same object for the whole job (see FlashVSRDiT.forward_stream).
+        cached_mod = getattr(self, "_modulation_cache", None)
+        if cached_mod is not None and cached_mod[0] is timestep_embedding:
+            shift, scale = cached_mod[1]
+        else:
+            shift, scale = (
+                self.modulation.to(dtype=timestep_embedding.dtype, device=timestep_embedding.device)
+                + timestep_embedding[:, None]
+            ).chunk(2, dim=1)
+            self._modulation_cache = (timestep_embedding, (shift, scale))
         return self.proj(self.norm(x) * (1 + scale) + shift)

@@ -180,6 +180,49 @@ def _stream_candidate_mask(
     )
 
 
+@lru_cache(maxsize=64)
+def _stream_mask_constants(
+    query_blocks: int,
+    key_blocks: int,
+    rows: int,
+    cols: int,
+    local_range: int | None,
+    groups: int,
+    topk: int,
+    batch: int,
+    heads: int,
+    device_type: str,
+    device_index: int,
+):
+    """Per-shape constants of ``build_stream_sparse_layout`` (one sync each).
+
+    Returns ``(candidates, fallback, rows_filled, keeps_all)``:
+    ``candidates`` is the candidate mask expanded to ``[batch, heads, Qb, Kb]``
+    (the same object on every call, so kernels can cache what they derive
+    from it); ``fallback`` ``[1, 1, Qb, Kb]`` holds each row's first
+    candidate, which an empty row of the selection gets; ``rows_filled`` says
+    every row has a candidate (always, unless ``local_range`` < 1);
+    ``keeps_all`` says the top-k selection keeps every candidate whatever the
+    scores are. ``_grouped_topk`` keeps the scores above the (count + 1)-th
+    largest of a group; non-candidates are -inf there, so when no group has
+    more than ``count`` candidates that threshold is -inf and the selection is
+    exactly the candidate mask (non-NaN scores). With full-frame 4K and the
+    768x3840 tiles this holds for every layer.
+    """
+    base = _stream_candidate_mask(
+        query_blocks, key_blocks, rows, cols, local_range, device_type, device_index
+    )
+    per_group = (query_blocks // groups) * key_blocks
+    count = min(per_group - 1, max(int(topk), 0))
+    keeps_all = int(base.reshape(groups, per_group).sum(dim=-1).max()) <= count
+    rows_filled = bool(base.any(dim=-1).all())
+    first = base.to(torch.int32).argmax(dim=-1, keepdim=True)
+    fallback = torch.zeros_like(base).scatter_(-1, first, True)
+    fallback = fallback.view(1, 1, query_blocks, key_blocks)
+    candidates = base.view(1, 1, query_blocks, key_blocks).expand(batch, heads, -1, -1)
+    return candidates, fallback, rows_filled, keeps_all
+
+
 def _candidate_mask(
     grid_shape: tuple[int, int, int],
     config: AttentionConfig,
@@ -409,19 +452,13 @@ def build_stream_sparse_layout(
     device_index = q_windows.device.index
     if device_index is None:
         device_index = 0
-    candidate_base = _stream_candidate_mask(
-        query_blocks,
-        key_blocks,
-        rows,
-        cols,
-        local_range,
-        q_windows.device.type,
-        device_index,
+    grouped_temporal_blocks = temporal_windows // temporal_block_size
+    candidates, fallback, rows_filled, keeps_all = _stream_mask_constants(
+        query_blocks, key_blocks, rows, cols, local_range,
+        grouped_temporal_blocks, int(topk), batch, heads,
+        q_windows.device.type, device_index,
     )
-    candidates = candidate_base.view(1, 1, query_blocks, key_blocks).expand(
-        batch, heads, -1, -1
-    )
-    if is_sparse:
+    if is_sparse and not keeps_all:
         q_pooled = q_windows.mean(dim=3, dtype=torch.float32)
         k_pooled = k_windows.mean(dim=3, dtype=torch.float32)
         scores = torch.einsum("bhqd,bhkd->bhqk", q_pooled, k_pooled)
@@ -431,21 +468,22 @@ def build_stream_sparse_layout(
         # not coexist as two full FP32 matrices on long 4K streams.
         scores.masked_fill_(~candidates, -torch.inf)
         scores.sub_(torch.logsumexp(scores, dim=-1, keepdim=True)).exp_()
-        grouped_temporal_blocks = temporal_windows // temporal_block_size
         block_mask = _grouped_topk(
             scores, candidates, grouped_temporal_blocks, topk
         )
-    else:
-        block_mask = candidates
-    # Strict top-k uses ``score > threshold`` and can theoretically produce an
-    # empty row when all draft scores tie.  Resolve that rare case here, once,
-    # so the production attention wrapper can skip cloning/scanning the mask
-    # again on every layer.
-    empty = ~block_mask.any(dim=-1, keepdim=True)
-    if empty.any():
-        first_candidate = candidates.to(torch.int32).argmax(dim=-1, keepdim=True)
-        fallback = torch.zeros_like(block_mask).scatter_(-1, first_candidate, True)
+        # Strict top-k uses ``score > threshold`` and can theoretically
+        # produce an empty row when all draft scores tie. Resolve that rare
+        # case here, once, so the attention kernels can skip scanning the
+        # mask again on every layer. Unconditional (no ``if empty.any()``
+        # device sync): non-empty rows are kept as they are.
+        empty = ~block_mask.any(dim=-1, keepdim=True)
         block_mask = torch.where(empty, fallback, block_mask)
+    elif rows_filled:
+        # Top-k would keep every candidate (or the layer is not sparse): the
+        # mask does not depend on Q/K, so the draft scores are skipped.
+        block_mask = candidates
+    else:
+        block_mask = torch.where(~candidates.any(dim=-1, keepdim=True), fallback, candidates)
     keep = min(
         max(int(cache_temporal_groups), 1) * spatial_blocks,
         key_blocks,

@@ -196,10 +196,20 @@ class Int8ConvNormAct:
             self.weight_int4, self.weight_scale = quantize_weight(weight, torch.kron(h16, h16))
             self.bias_bf16 = self.bias.to(torch.bfloat16)
             self.weight_t = self.weight_int4  # marks the weights as quantized
+            self._drop_conv()
             return
         scale = weight.abs().amax(dim=1).clamp_min(1e-12) / 127
         self.weight_t = torch.round(weight / scale[:, None]).to(torch.int8).t()
         self.weight_scale = scale.contiguous()
+        self._drop_conv()
+
+    def _drop_conv(self) -> None:
+        # The fp16 convolution is not used once its weights are quantized:
+        # release its parameters (LQProjection.conv1 / conv2 keep the module;
+        # runners.stream._park_module skips None parameters).
+        self.conv.weight = None
+        self.conv.bias = None
+        self.conv = None
 
     def __call__(self, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         """x: [T, H, W, C]. Returns [(T - 4) // 2 + 1, H, W, Cout] in out_dtype."""
@@ -216,13 +226,14 @@ class Int8ConvNormAct:
         amax = torch.zeros(1, device=x.device, dtype=torch.float32)
         n = x.numel()
         _amax_kernel[(triton.cdiv(n, block),)](
-            x, inverse, amax, n, C=channels, SMOOTH=smooth, BLOCK=block)
+            x, inverse, amax, n, C=channels, SMOOTH=smooth, BLOCK=block,
+            enable_fp_fusion=False)
         padded = _scratch("padded", (frames, height + 2, width + 2, channels), torch.int8,
                           x.device)
         n_padded = padded.numel()
         _quantize_pad_kernel[(triton.cdiv(n_padded, block),)](
             x, inverse, amax, padded, n_padded, height, width,
-            C=channels, SMOOTH=smooth, BLOCK=block)
+            C=channels, SMOOTH=smooth, BLOCK=block, enable_fp_fusion=False)
         st = padded.stride()
         # [output frame, row, column, time tap, kernel row, kernel column, channel]
         patches = padded.as_strided(
@@ -245,7 +256,8 @@ class Int8ConvNormAct:
             _epilogue_kernel[(count,)](
                 accum, self.weight_scale, amax, self.bias, self.norm_weight,
                 rows[start * width:start * width + count], N=out_channels,
-                norm_scale=self.norm_scale, BLOCK=block_n, num_warps=8)
+                norm_scale=self.norm_scale, BLOCK=block_n, num_warps=8,
+                enable_fp_fusion=False)
         return result
 
     def _call_int4(self, x: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
@@ -265,6 +277,7 @@ class Int8ConvNormAct:
             x, self.inverse_scale if smooth else self.bias, _hadamard16(x.device),
             padded, scales, pixels, height, width,
             C=channels, SMOOTH=smooth, BM=rows_per_program, num_warps=4,
+            enable_fp_fusion=False,
         )
         out_channels = self.weight_int4.shape[0]
         result = torch.empty(outputs, height, width, out_channels, device=x.device,
@@ -284,5 +297,6 @@ class Int8ConvNormAct:
             start = first * frame_rows
             _norm_act_kernel[(count * frame_rows,)](
                 product, self.norm_weight, rows[start:start + count * frame_rows],
-                N=out_channels, norm_scale=self.norm_scale, BLOCK=block_n, num_warps=8)
+                N=out_channels, norm_scale=self.norm_scale, BLOCK=block_n, num_warps=8,
+                enable_fp_fusion=False)
         return result

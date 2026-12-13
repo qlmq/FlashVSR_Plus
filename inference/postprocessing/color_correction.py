@@ -44,16 +44,16 @@ def _wavelet_low_frequency(value: torch.Tensor, levels: int) -> torch.Tensor:
 if triton is not None:
 
     @triton.jit
-    def _blur_tile(base, rows, cols, H, W, R):
+    def _blur_tile(base, rows, cols, H, W, S, R):
         # Same taps, replicate border and summation order as the cuDNN
         # depthwise conv of _wavelet_blur (row-major from 0). The weights are
         # powers of two, so every product is exact and the sum rounds the
         # same with or without FMA: the result is bit-identical.
         # Clamped on both sides: rows / cols past the edge of the last tile
         # (masked on store) must still read inside the plane.
-        r0 = tl.minimum(tl.maximum(rows - R, 0), H - 1) * W
-        r1 = tl.minimum(rows, H - 1) * W
-        r2 = tl.minimum(rows + R, H - 1) * W
+        r0 = tl.minimum(tl.maximum(rows - R, 0), H - 1) * S
+        r1 = tl.minimum(rows, H - 1) * S
+        r2 = tl.minimum(rows + R, H - 1) * S
         c0 = tl.minimum(tl.maximum(cols - R, 0), W - 1)
         c1 = tl.minimum(cols, W - 1)
         c2 = tl.minimum(cols + R, W - 1)
@@ -73,8 +73,8 @@ if triton is not None:
     def _wavelet_level_kernel(
         content_in, style_in, content_out, style_out, original, result,
         frames, H, W,
-        in_s0, in_s1, in_s2, sty_s0, sty_s1, sty_s2, org_s0, org_s1, org_s2,
-        res_s0, res_s1, res_s2,
+        in_s0, in_s1, in_s2, in_s3, sty_s0, sty_s1, sty_s2, sty_s3,
+        org_s0, org_s1, org_s2, org_s3, res_s0, res_s1, res_s2, res_s3,
         R, FINAL: tl.constexpr, BH: tl.constexpr, BW: tl.constexpr,
     ):
         """One blur level of content and style planes; FINAL also combines.
@@ -91,22 +91,22 @@ if triton is not None:
         cols = tl.program_id(0) * BW + tl.arange(0, BW)[None, :]
         mask = (rows < H) & (cols < W)
         own = plane.to(tl.int64) * H * W + rows * W + cols
-        low_c = _blur_tile(content_in + b.to(tl.int64) * in_s0 + c * in_s1 + f * in_s2, rows, cols, H, W, R)
-        low_s = _blur_tile(style_in + b.to(tl.int64) * sty_s0 + c * sty_s1 + f * sty_s2, rows, cols, H, W, R)
+        low_c = _blur_tile(content_in + b.to(tl.int64) * in_s0 + c * in_s1 + f * in_s2, rows, cols, H, W, in_s3, R)
+        low_s = _blur_tile(style_in + b.to(tl.int64) * sty_s0 + c * sty_s1 + f * sty_s2, rows, cols, H, W, sty_s3, R)
         if FINAL:
             org = original + b.to(tl.int64) * org_s0 + c * org_s1 + f * org_s2
-            value = tl.load(org + rows * W + cols, mask=mask).to(tl.float32)
+            value = tl.load(org + rows * org_s3 + cols, mask=mask).to(tl.float32)
             value = (value - low_c) + low_s
             value = tl.clamp(value, -1.0, 1.0, propagate_nan=tl.PropagateNan.ALL)
             res = result + b.to(tl.int64) * res_s0 + c * res_s1 + f * res_s2
-            tl.store(res + rows * W + cols, value.to(result.dtype.element_ty), mask=mask)
+            tl.store(res + rows * res_s3 + cols, value.to(result.dtype.element_ty), mask=mask)
         else:
             tl.store(content_out + own, low_c, mask=mask)
             tl.store(style_out + own, low_s, mask=mask)
 
 
 def _planes_ok(value: torch.Tensor) -> bool:
-    return value.is_cuda and value.stride(-1) == 1 and value.stride(-2) == value.shape[-1]
+    return value.is_cuda and value.stride(-1) == 1
 
 
 def _wavelet_correct_triton(
@@ -139,10 +139,10 @@ def _wavelet_correct_triton(
         _wavelet_level_kernel[grid](
             content_in, style_in, content_out, style_out, content, out,
             frames, height, width,
-            content_in.stride(0), content_in.stride(1), content_in.stride(2),
-            style_in.stride(0), style_in.stride(1), style_in.stride(2),
-            content.stride(0), content.stride(1), content.stride(2),
-            out.stride(0), out.stride(1), out.stride(2),
+            content_in.stride(0), content_in.stride(1), content_in.stride(2), content_in.stride(3),
+            style_in.stride(0), style_in.stride(1), style_in.stride(2), style_in.stride(3),
+            content.stride(0), content.stride(1), content.stride(2), content.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
             R=2**level, FINAL=final, BH=BH, BW=BW, num_warps=4, enable_fp_fusion=False,
         )
         content_in, style_in = content_out, style_out

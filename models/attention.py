@@ -154,7 +154,18 @@ class DenseSelfAttention(nn.Module):
         return self.o(output), next_cache
 
 
-def _cache_prefixed(cache: torch.Tensor, current_shape, dtype: torch.dtype, device):
+_CACHE_COPY_STREAMS: dict = {}
+
+
+def _cache_copy_stream(device):
+    """The side stream that uploads host KV caches (one per device)."""
+    stream = _CACHE_COPY_STREAMS.get(device)
+    if stream is None:
+        stream = _CACHE_COPY_STREAMS[device] = torch.cuda.Stream(device)
+    return stream
+
+
+def _cache_prefixed(cache: torch.Tensor, current_shape, dtype: torch.dtype, device, copy_stream=None):
     """``[B,H,cached+blocks,...]`` holding ``cache`` in its leading blocks.
 
     Returns the whole tensor and the view of its trailing ``current_shape``
@@ -162,11 +173,21 @@ def _cache_prefixed(cache: torch.Tensor, current_shape, dtype: torch.dtype, devi
     ``torch.cat([cache.to(current), current], dim=2)`` without copying
     ``current`` a second time.
 
-    The (possibly host-resident) cache is copied synchronously, so a reused
-    host buffer may be overwritten as soon as this returns. The leading part
-    is strided across (batch, head); a host->device copy into a strided
-    target would be staged through a temporary GPU tensor, so each (batch,
-    head) slab, contiguous on both sides, is copied on its own.
+    The leading part is strided across (batch, head); a host->device copy
+    into a strided target would be staged through a temporary GPU tensor, so
+    each (batch, head) slab, contiguous on both sides, is copied on its own.
+
+    Without ``copy_stream`` the cache is copied synchronously on the current
+    stream. With it, the output is still allocated on the current stream (a
+    block allocated on the copy stream would sit in that stream's own pool,
+    which the compute stream's freed KV blocks cannot serve: 4K full-frame
+    ran out of memory), the copy stream first waits for everything queued
+    on the current stream (earlier users of the reused memory, and the wait
+    for the previous chunk's D2H into the host buffer), and the copies run
+    there asynchronously. The caller must make the current stream wait for
+    the copy stream before reading the output; the host buffer is not
+    rewritten before that (the D2H of the next cache is queued after this
+    layer on the transfer stream).
     """
     shape = list(current_shape)
     cached = cache.shape[2]
@@ -174,8 +195,14 @@ def _cache_prefixed(cache: torch.Tensor, current_shape, dtype: torch.dtype, devi
     output = torch.empty(shape, dtype=dtype, device=device)
     leading = output.view(-1, *shape[2:])
     source = cache.reshape(-1, *cache.shape[2:])
-    for index in range(leading.shape[0]):
-        leading[index, :cached].copy_(source[index])
+    if copy_stream is not None:
+        copy_stream.wait_stream(torch.cuda.current_stream(output.device))
+        with torch.cuda.stream(copy_stream):
+            for index in range(leading.shape[0]):
+                leading[index, :cached].copy_(source[index], non_blocking=True)
+    else:
+        for index in range(leading.shape[0]):
+            leading[index, :cached].copy_(source[index])
     return output, output[:, :, cached:]
 
 
@@ -245,6 +272,40 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             )
         # RoPE writes Q/K straight into the window-partitioned layout (one
         # pass instead of rotate + permute copy; bit-identical).
+        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
+        k_full = v_full = k_tail = v_tail = None
+        # x may be an Int8Activation / Int4Activation (fused LayerNorm quantizer).
+        x_device = x.device if isinstance(x, torch.Tensor) else x.qdata.device
+        act_dtype = self.norm_k.weight.dtype
+        cache_ready = None
+        block_tokens = window[0] * window[1] * window[2]
+        if use_cache and runtime.stream_cache is not None:
+            # The current K/V blocks are written straight behind the cached
+            # ones (RoPE / window partition output) instead of being copied
+            # again to concatenate them. Bit-identical. A host cache (no KV
+            # prefetch: full-frame) is uploaded on a side stream started
+            # before the Q/K/V projection, so the copy overlaps that work
+            # instead of stalling the CPU and the GPU queue every layer.
+            # x is not projected yet: its shape is the token shape and the
+            # K/V dtype is the model's (checked below).
+            cache_k, cache_v = runtime.stream_cache
+            current = (
+                x.shape[0], self.num_heads, x.shape[1] // block_tokens,
+                block_tokens, self.head_dim,
+            )
+            if x_device.type == "cuda" and cache_k.device.type == "cpu":
+                copy_stream = _cache_copy_stream(x_device)
+                k_full, k_tail = _cache_prefixed(
+                    cache_k, current, act_dtype, x_device, copy_stream=copy_stream
+                )
+                v_full, v_tail = _cache_prefixed(
+                    cache_v, current, v_dtype or act_dtype, x_device,
+                    copy_stream=copy_stream,
+                )
+                cache_ready = copy_stream.record_event()
+            else:
+                k_full, k_tail = _cache_prefixed(cache_k, current, act_dtype, x_device)
+                v_full, v_tail = _cache_prefixed(cache_v, current, v_dtype or act_dtype, x_device)
         q_proj, k_proj, v_proj = self._project_qkv(x)
         # With --fast-norm the Q/K RMSNorm is applied inside the RoPE kernel
         # (only the per-token rstd is computed first; same values).
@@ -259,22 +320,15 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         )
         del q_scale
         k_heads = self._heads(k_proj if k_scale is not None else self.norm_k(k_proj))
-        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
-        k_full = v_full = k_tail = v_tail = None
-        if use_cache and runtime.stream_cache is not None:
-            # The current K/V blocks are written straight behind the cached
-            # ones (RoPE / window partition output) instead of being copied
-            # again to concatenate them. Bit-identical.
-            cache_k, cache_v = runtime.stream_cache
-            block_tokens = window[0] * window[1] * window[2]
-            current = (
-                k_heads.shape[0], self.num_heads, k_heads.shape[2] // block_tokens,
-                block_tokens, self.head_dim,
+        if k_full is not None and (
+            k_heads.dtype != k_full.dtype or (v_dtype is None and v_proj.dtype != v_full.dtype)
+        ):
+            raise RuntimeError(
+                f"stream KV cache prepared as {k_full.dtype}/{v_full.dtype}, "
+                f"projection gave {k_heads.dtype}/{v_proj.dtype}"
             )
-            k_full, k_tail = _cache_prefixed(cache_k, current, k_heads.dtype, k_heads.device)
-            v_full, v_tail = _cache_prefixed(
-                cache_v, current, v_dtype or v_proj.dtype, k_heads.device
-            )
+        if cache_ready is not None:
+            torch.cuda.current_stream(x_device).wait_event(cache_ready)
         k_windows = apply_rope_3d_windows(
             k_heads,
             runtime.token_shape,

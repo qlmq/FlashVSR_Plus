@@ -1,6 +1,7 @@
 # Modified from the original FlashVSR+ (2026): segment list instead of re-concatenating the buffer.
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 
 import torch
@@ -73,6 +74,26 @@ class TemporalVideoStream:
             self._append(expanded)
         return self.expanded_frames >= stop
 
+    def lazy_window(self, start: int, stop: int) -> LazyWindow:
+        """Frames ``[start, stop)`` as a LazyWindow over the buffered segments."""
+        self.ensure(stop)
+        if start < self.offset or stop <= start:
+            raise ValueError("Requested frames have already been released or window is empty")
+        pieces = []
+        position = self.offset
+        for segment in self.segments:
+            length = segment.shape[2]
+            low, high = max(start, position), min(stop, position + length)
+            if low < high:
+                pieces.append(segment[:, :, low - position:high - position])
+            position += length
+            if position >= stop:
+                break
+        missing = stop - start - sum(piece.shape[2] for piece in pieces)
+        if missing:
+            pieces.append(self.last_frame.repeat(1, 1, missing, 1, 1))
+        return LazyWindow(pieces, *pieces[0].shape[-2:])
+
     def window(self, start: int, stop: int, *, copy: bool = True) -> torch.Tensor:
         """Frames ``[start, stop)``. With ``copy`` False a window inside one
         buffered segment is returned as a view of it (read-only; it keeps the
@@ -110,13 +131,14 @@ class TemporalVideoStream:
                 self.segments[0] = self.segments[0][:, :, frame - self.offset:].clone()
                 self.offset = frame
 
-    def projection_chunks(self, chunk_latents: int, model_compression: int, *, copy: bool = True):
+    def projection_chunks(self, chunk_latents: int, model_compression: int, *, copy: bool = True,
+                          lazy: bool = False):
         index = 0
         stride = chunk_latents * model_compression
         while self.ensure(1 + index * stride):
             start = 0 if index == 0 else 1 + index * stride
             stop = 1 + (index + 1) * stride
-            value = self.window(start, stop, copy=copy)
+            value = self.lazy_window(start, stop) if lazy else self.window(start, stop, copy=copy)
             last = self.eof and self.expanded_frames < stop
             yield index, value, start, last
             index += 1
@@ -127,3 +149,97 @@ class TemporalVideoStream:
             close()
         self.segments = []
         self.last_frame = None
+
+
+class LazyWindow:
+    """A window of buffered LQ frames that is only gathered when uploaded.
+
+    It refers to the stream's segments (views, no copy) and keeps a frame
+    range and a row / column range; rows and columns past the source size
+    replicate the last row / column (edge padding). Indexing narrows the
+    ranges; ``copy_into`` gathers it into a destination tensor (the pinned
+    staging buffer), so the CPU copies each byte once.
+    """
+
+    ndim = 5
+
+    def __init__(self, pieces, height, width, frames=None, rows=None, cols=None):
+        self.pieces = pieces
+        self.height, self.width = height, width
+        self.frames = frames if frames is not None else (0, sum(p.shape[2] for p in pieces))
+        self.rows = rows if rows is not None else (0, height)
+        self.cols = cols if cols is not None else (0, width)
+        self.dtype = pieces[0].dtype
+        self.device = pieces[0].device
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size((*self.pieces[0].shape[:2], self.frames[1] - self.frames[0],
+                           self.rows[1] - self.rows[0], self.cols[1] - self.cols[0]))
+
+    def numel(self) -> int:
+        return math.prod(self.shape)
+
+    def element_size(self) -> int:
+        return self.pieces[0].element_size()
+
+    def is_pinned(self) -> bool:
+        return False
+
+    def padded(self, pad_h: int, pad_w: int) -> "LazyWindow":
+        return LazyWindow(self.pieces, self.height, self.width, self.frames,
+                          (self.rows[0], self.rows[1] + pad_h), (self.cols[0], self.cols[1] + pad_w))
+
+    def __getitem__(self, key) -> "LazyWindow":
+        if not isinstance(key, tuple):
+            key = (key,)
+        if any(k is Ellipsis for k in key):
+            at = key.index(Ellipsis)
+            key = key[:at] + (slice(None),) * (5 - len(key) + 1) + key[at + 1:]
+        key = key + (slice(None),) * (5 - len(key))
+        ranges = [None, None, self.frames, self.rows, self.cols]
+        for dim, k in enumerate(key):
+            if not isinstance(k, slice) or k.step not in (None, 1):
+                raise TypeError("LazyWindow supports plain slices only")
+            if dim < 2:
+                if k != slice(None):
+                    raise TypeError("LazyWindow cannot slice batch or channels")
+                continue
+            low, high = ranges[dim]
+            start, stop, _ = k.indices(high - low)
+            ranges[dim] = (low + start, low + max(start, stop))
+        return LazyWindow(self.pieces, self.height, self.width, ranges[2], ranges[3], ranges[4])
+
+    def copy_into(self, out: torch.Tensor) -> torch.Tensor:
+        if tuple(out.shape) != tuple(self.shape):
+            raise ValueError(f"LazyWindow of {tuple(self.shape)} into {tuple(out.shape)}")
+        (f0, f1), (r0, r1), (c0, c1) = self.frames, self.rows, self.cols
+        if r0 >= self.height or c0 >= self.width:
+            raise ValueError("LazyWindow crop starts in the padding")
+        rows = min(r1, self.height) - r0
+        cols = min(c1, self.width) - c0
+        written = position = 0
+        for piece in self.pieces:
+            length = piece.shape[2]
+            low, high = max(f0, position), min(f1, position + length)
+            if low < high:
+                out[:, :, written:written + high - low, :rows, :cols].copy_(
+                    piece[:, :, low - position:high - position, r0:r0 + rows, c0:c0 + cols]
+                )
+                written += high - low
+            position += length
+            if position >= f1:
+                break
+        if written != f1 - f0:
+            raise RuntimeError("LazyWindow frames are not buffered")
+        # Edge padding as torch.cat of the expanded last row, then column.
+        if rows < r1 - r0:
+            edge = out[:, :, :, rows - 1:rows, :cols]
+            out[:, :, :, rows:, :cols].copy_(edge.expand(*edge.shape[:3], r1 - r0 - rows, cols))
+        if cols < c1 - c0:
+            edge = out[..., cols - 1:cols]
+            out[..., cols:].copy_(edge.expand(*edge.shape[:4], c1 - c0 - cols))
+        return out
+
+    def materialize(self) -> torch.Tensor:
+        return self.copy_into(torch.empty(self.shape, dtype=self.dtype, device=self.device))

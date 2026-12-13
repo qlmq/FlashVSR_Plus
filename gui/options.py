@@ -444,6 +444,18 @@ OPTIONS: tuple[Option, ...] = (
            quality=SAME, speed="Not faster (prefetch already hides the transfers)",
            vram="More per layer (4 layers ran out of VRAM on long videos)",
            ram="Less per layer"),
+    Option("decoder_mem_resident", "GPU-resident decoder memory", "Memory", "str", "0",
+           "--decoder-mem-resident", enabled=_tiled,
+           description="With a frame split, keep the decoder's temporal memory of the first N "
+                       "decoder sub-tiles (or all) on the GPU between chunks instead of host "
+                       "RAM.",
+           quality=SAME,
+           speed="4K Fastest, all: +4% (+5% at 380 frames); FHD, all: +2 to 4%; 4K "
+                 "Performance, 4 of 6: +1.5%",
+           vram="0.5 GiB per 4K tile sub-tile, 0.7 GiB at FHD; reserved 8.2 -> 12.0 GiB (4K "
+                "Fastest), 10.9 -> 13.0 GiB (4K Performance, 4), 9.4 -> 11.7 GiB (FHD "
+                "Balanced). All 6 with 4K Performance and 4K full frame run out of VRAM",
+           ram="Slightly less"),
     Option("ffn_chunk_tokens", "FFN token chunk", "Memory", "int", None, "--ffn-chunk-tokens",
            nullable=True, placeholder="Automatic (32768 for full frame, else 0 = whole)",
            description="Run the DiT's FFN in slabs of this many tokens to bound VRAM; 0 = "

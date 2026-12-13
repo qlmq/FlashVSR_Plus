@@ -325,6 +325,9 @@ class StreamRunner(BaseRunner):
         process_count = padded_latents // chunk_latents
         timesteps = self.bundle.scheduler.timesteps(1, device, dtype)
         timestep = timesteps[0]
+        # The same timestep object every chunk lets the DiT reuse its time
+        # embedding and modulation (computed once per job, same values).
+        timestep_batch = None
         generator = torch.Generator(device=device).manual_seed(self.config.seed)
         outputs = []
         pending_latents = []
@@ -376,9 +379,11 @@ class StreamRunner(BaseRunner):
                 # No subsequent chunk can consume this cache. Avoid the final
                 # KV gather/copy while preserving the denoiser output exactly.
                 state.write_cache = not last_chunk
+                if timestep_batch is None or timestep_batch.shape[0] != current.shape[0]:
+                    timestep_batch = timestep.expand(current.shape[0])
                 prediction = self.bundle.denoiser.forward_stream(
                     current,
-                    timestep.expand(current.shape[0]),
+                    timestep_batch,
                     embedded,
                     layer_conditions=conditions,
                     state=state,
