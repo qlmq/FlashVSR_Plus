@@ -43,6 +43,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -67,6 +68,10 @@ BUILD_WORKSPACE = 8 << 30  # the fused full-graph tactic needs about 4.4 GiB at 
 ENGINE_FORMAT = "r2"
 # Builds in all: the first (times the tactics) and up to four from its timing cache.
 BUILD_PASSES = 5
+# A serialized engine whose longest run of zero bytes is at least this long
+# still holds the block above (257 MiB in a 344 MiB FP16 engine); the kernels
+# of a clean one have none longer than 0.1 MiB.
+ZERO_BLOCK_LIMIT = 16 << 20
 
 
 def tensorrt_available() -> bool:
@@ -245,7 +250,6 @@ def _insert_int8_qdq(onnx_path: Path, targets: dict[str, nn.Conv2d],
     QuantizeLinear/DequantizeLinear on each target's input (per-tensor scale
     from the calibrated range) and an INT8 weight with a per-output-channel
     DequantizeLinear. TensorRT (strongly typed) turns these into INT8 convs."""
-    import numpy as np
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
@@ -314,15 +318,25 @@ def _insert_int8_qdq(onnx_path: Path, targets: dict[str, nn.Conv2d],
     onnx.save(model, str(onnx_path))
 
 
+def _zero_block(blob) -> int:
+    """Length of the longest run of zero bytes in a serialized engine."""
+    data = np.frombuffer(blob, dtype=np.uint8)
+    edges = np.diff(np.concatenate(([0], (data == 0).view(np.int8), [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    return int((ends - starts).max()) if len(starts) else 0
+
+
 class _Engine:
-    def __init__(self, path: Path, logger):
+    def __init__(self, source: Path | bytes, logger):
+        """``source``: a cached engine file, or the serialized engine."""
         import tensorrt as trt
 
         self.trt = trt
         runtime = trt.Runtime(logger)
-        self.engine = runtime.deserialize_cuda_engine(path.read_bytes())
+        data = source.read_bytes() if isinstance(source, Path) else source
+        self.engine = runtime.deserialize_cuda_engine(data)
         if self.engine is None:
-            raise RuntimeError(f"cannot load TensorRT engine {path}")
+            raise RuntimeError(f"cannot load TensorRT engine {source if isinstance(source, Path) else ''}")
         self.context = self.engine.create_execution_context(
             trt.ExecutionContextAllocationStrategy.USER_MANAGED
         )
@@ -440,15 +454,30 @@ class TensorRTDecoderRunner:
         if self.observer.segments >= INT8_CALIBRATION_SEGMENTS:
             self._save_ranges()
 
+    def finish_calibration(self) -> None:
+        """At the end of a job: save a calibration still short of
+        INT8_CALIBRATION_SEGMENTS (a short job; FHD decodes one segment per
+        chunk), so the next job does not calibrate again with the slower
+        FP16 engines and observed PyTorch steps."""
+        if self.observer is not None and self.observer.segments:
+            self._save_ranges()
+
     def _save_ranges(self) -> None:
         observer, self.observer = self.observer, None
         observer.close()
         path = self._ranges_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"segments": observer.segments, "amax": observer.amax}
-        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        partial = path.with_suffix(".tmp")
+        partial.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        partial.replace(path)
         self.int8 = False  # this job stays on the FP16 engines
-        self.log(f"TensorRT INT8: calibration saved ({observer.segments} segments)")
+        self.log(f"TensorRT INT8: calibration saved ({observer.segments} segments) to {path}; "
+                 "delete it to calibrate again")
+        if observer.segments < INT8_CALIBRATION_SEGMENTS:
+            self.log(f"TensorRT INT8: warning: calibrated from only {observer.segments} of "
+                     f"{INT8_CALIBRATION_SEGMENTS} segments (a short job); brighter scenes "
+                     "may clip. Delete the file after a longer job to calibrate again")
 
     # -- engine cache ---------------------------------------------------------
     def _engine_path(self, height: int, width: int) -> Path:
@@ -472,15 +501,22 @@ class TensorRTDecoderRunner:
         if key in self.engines:
             return
         path = self._engine_path(height, width)
-        if not path.exists():
-            self.log(f"TensorRT: building the {self.precision} decoder engine for "
-                     f"{width * 8}x{height * 8} (first time only, about a minute)")
-            started = time.perf_counter()
-            self._build(height, width, path)
-            self.log(f"TensorRT: decoder engine built in {time.perf_counter() - started:.0f}s")
-        self.engines[key] = _Engine(path, self.logger)
+        if path.exists():
+            self.engines[key] = _Engine(path, self.logger)
+            return
+        self.log(f"TensorRT: building the {self.precision} decoder engine for "
+                 f"{width * 8}x{height * 8} (first time only, about a minute)")
+        started = time.perf_counter()
+        blob, cache = self._build(height, width, path)
+        self.log(f"TensorRT: decoder engine built in {time.perf_counter() - started:.0f}s")
+        if cache:
+            partial = path.with_suffix(".tmp")
+            partial.write_bytes(blob)
+            partial.replace(path)
+        self.engines[key] = _Engine(blob, self.logger)
 
-    def _build(self, height: int, width: int, path: Path) -> None:
+    def _build(self, height: int, width: int, path: Path) -> tuple[bytes, bool]:
+        """The serialized engine, and whether to cache it."""
         trt = self.trt
         device = next(self.module.parameters()).device
         x = torch.zeros(1, self.module.latent_channels, height, width, device=device,
@@ -527,11 +563,12 @@ class TensorRTDecoderRunner:
             free = torch.cuda.mem_get_info(device)[0]
             workspace = int(min(BUILD_WORKSPACE, max(free - (1 << 30), 1 << 30)))
             timing = b""
-            blob = None
+            blob, block = None, 0
             # See ENGINE_FORMAT. Whether a build from the timing cache drops
             # the zero block varies from build to build (a 1920x1152 INT8
-            # engine came out at 414 MB once and 52 MB another time), so keep
-            # rebuilding while the result still shrinks and keep the smallest.
+            # engine came out at 414 MB once and 52 MB another time, and two
+            # bloated builds in a row happen), so rebuild until one comes out
+            # without it, keeping the smallest.
             for attempt in range(BUILD_PASSES):
                 config = builder.create_builder_config()
                 config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace)
@@ -543,12 +580,21 @@ class TensorRTDecoderRunner:
                 timing = bytes(cache.serialize())
                 if attempt == 0:
                     continue
-                if blob is not None and built.nbytes >= blob.nbytes * 0.99:
+                if blob is None or built.nbytes < len(blob):
+                    blob, block = bytes(built), _zero_block(built)
+                del built
+                if block < ZERO_BLOCK_LIMIT:
                     break
-                blob = built
-        partial = path.with_suffix(".tmp")
-        partial.write_bytes(bytes(blob))
-        partial.replace(path)
+        if block >= ZERO_BLOCK_LIMIT:
+            self.log(f"TensorRT: warning: every build of the {self.precision} decoder engine "
+                     f"kept a {block / 2**20:.0f} MiB block of zeros (that much more VRAM); "
+                     f"delete {path.name} in {path.parent} to build it again")
+        cache = workspace >= BUILD_WORKSPACE
+        if not cache:
+            # Tactics needing more workspace were left out: maybe slower.
+            self.log(f"TensorRT: warning: only {free / 2**30:.1f} GiB of VRAM was free for the "
+                     f"build (other programs?); the engine is used for this run only, not cached")
+        return blob, cache
 
     # -- execution ------------------------------------------------------------
     def __call__(self, x: torch.Tensor, mem: list) -> tuple[torch.Tensor, list]:

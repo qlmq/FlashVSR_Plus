@@ -593,6 +593,15 @@ OPTIONS: tuple[Option, ...] = (
            enabled=lambda v: _family(v) == "svtav1",
            description="Extra libsvtav1 parameters key=value:key=value, overriding the "
                        "built-in tune and tuning."),
+    Option("audio_fallback", "Audio that cannot be copied", "Encoding", "choice", "stop",
+           "--audio-fallback", choices=("stop", "flac", "alac", "pcm", "aac"),
+           choice_labels={"stop": "stop before the run", "flac": "FLAC (lossless, not .mov)",
+                          "alac": "ALAC (lossless)", "pcm": "PCM (lossless)",
+                          "aac": "AAC 320 kb/s"},
+           description="When the source audio cannot be copied into the output container as "
+                       "it is (DVD LPCM into .mp4 / .mkv / .mov, TrueHD into .mp4 / .mov, "
+                       "FLAC / Opus into .mov): stop before the model loads, or convert it. "
+                       "Checked before the run; audio that can be copied is always copied."),
     # -- advanced -------------------------------------------------------------
     Option("device", "Device", "Advanced", "str", "cuda:0", "--device",
            description="CUDA device used for inference."),

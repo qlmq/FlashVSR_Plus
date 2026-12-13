@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import subprocess
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -161,6 +160,7 @@ class MainWindow(QMainWindow):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self._probe_tasks: dict[str, _ProbeTask] = {}
+        self._quitting = False  # closing once the running job has stopped
 
         # -- widgets ----------------------------------------------------------
         self.table = JobTable(self)
@@ -474,10 +474,15 @@ class MainWindow(QMainWindow):
         self._schedule_save()
 
     def _stop(self) -> None:
-        if self.runner.busy and QMessageBox.question(
+        # The queue keeps running while the question is open: cancel only the
+        # job the user was asked about, not one that started meanwhile.
+        job = self.runner.current
+        if job is not None and QMessageBox.question(
                 self, tr("Stop"), tr("Cancel the running job?")) != QMessageBox.StandardButton.Yes:
             return
-        self.runner.stop()
+        if not self.runner.stop(job):
+            self.log_event(
+                "info", tr("The job had already finished; the queue stops after the current job"))
 
     # -- selection / tabs -------------------------------------------------------
     def _selection_changed(self, *_args) -> None:
@@ -648,17 +653,25 @@ class MainWindow(QMainWindow):
                 return True, result
         return super().nativeEvent(event_type, message)
 
+    def _close_when_stopped(self, running: bool) -> None:
+        if not running and not self.runner.busy:
+            self.close()
+
     def closeEvent(self, event) -> None:
         if self.runner.busy:
-            if QMessageBox.question(self, tr("Quit"), tr("Cancel the running job and quit?")) \
-                    != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
-            self.runner.stop()
-            deadline = time.time() + 10
-            while self.runner.busy and time.time() < deadline:
-                QApplication.processEvents()
-                time.sleep(0.05)
+            # Close once the job has stopped (it removes its temporary files;
+            # killed after CANCEL_TIMEOUT_MS), so it is not saved as running.
+            if not self._quitting:
+                if QMessageBox.question(self, tr("Quit"), tr("Cancel the running job and quit?")) \
+                        != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+                self._quitting = True
+                self.runner.running_changed.connect(self._close_when_stopped)
+                self.runner.stop()
+                self.log_event("info", tr("Stopping the running job…"))
+            event.ignore()
+            return
         settings = self._settings()
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("top_split", self.top_split.saveState())

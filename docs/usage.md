@@ -235,7 +235,16 @@ segment (or at the very end with `auto`), so the bar can reach the total while
 the last segment is still being decoded.
 
 `--progress-json` additionally prints `@@progress {json}` lines (`start`,
-`chunk`, `done` events) for front ends such as the [Batch GUI](gui.md).
+`chunk`, `done` events, and `temporary` with the path of each temporary file)
+for front ends such as the [Batch GUI](gui.md). With it, a `cancel` line on
+stdin stops the run like Ctrl+C.
+
+Ctrl+C (or `cancel`) stops the encoder without waiting for it to write out the
+frames it holds (SVT-AV1 at 4K would take about 20 s), removes the temporary
+files and exits with status 130, within a few seconds (once the GPU finishes
+the work already queued). The output file is replaced only by a complete
+result, so a canceled run never leaves a broken file under the output's name
+or removes an earlier output.
 
 ## Environment file (`.env`)
 
@@ -254,9 +263,11 @@ override the environment (Windows always sets `TEMP` and `TMP`), and `${VAR}` /
 `inference` package does not read it, so host applications are unaffected.
 
 The video is first encoded without audio to a temporary file
-(`.<output name>.<random><ext>`), and the source audio is then muxed into the
-output. That file goes next to the output unless `FLASHVSR_TEMP_VIDEO_DIR`
-names another folder (created when missing), for example:
+(`.<output name>.<random><ext>`), and the source audio is then muxed into
+`.<output name>.<random>.partial<ext>` next to the output, which replaces the
+output once complete. The first file goes next to the output unless
+`FLASHVSR_TEMP_VIDEO_DIR` names another folder (created when missing), for
+example:
 
 ```text
 FLASHVSR_TEMP_VIDEO_DIR=D:\Temp\flashvsr
@@ -269,13 +280,18 @@ reading and writing, e.g. one with libsvtav1 for `--video-codec libsvtav1`:
 IMAGEIO_FFMPEG_EXE=C:\Enc\FFmpeg\bin\ffmpeg.exe
 ```
 
-`run_stream` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless
-it is already set (in the environment or `.env`). Without it, PyTorch's cache
-fragments between the DiT and the TensorRT decoder's multi-GiB workspace: at
-4K the reserved VRAM was 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it),
-close enough to 16 GB for Windows to start moving memory to the shared GPU
-memory. Speed and output are unchanged. Set the variable to an empty value to
-use PyTorch's default.
+With `--tile` / `--full-frame`, `run_stream` sets
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless it is already set
+(in the environment or `.env`). Without it, PyTorch's cache fragments between
+the DiT and the TensorRT decoder's multi-GiB workspace: at 4K the reserved
+VRAM was 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it), close enough to
+16 GB for Windows to start moving memory to the shared GPU memory. Speed and
+output are unchanged. Set the variable to an empty value to use PyTorch's
+default. Runs without tiles keep PyTorch's default: there, running out of
+memory with expandable segments raises an error that leaves the allocator
+unusable, so the Tiny Decoder could not fall back from parallel to serial
+decoding (`--tiny-decoder-mode auto`, the default) and the run failed (FHD:
+Quality reserves about 0.7 GiB more without it, same output).
 
 ## Options added or changed
 
@@ -283,7 +299,7 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 
 | Option | Default | Description |
 |---|---:|---|
-| `--output PATH` | none | Output file path; takes precedence over the two options below. |
+| `--output PATH` | none | Output file path; takes precedence over the two options below. The codec's extension is added when it has none (ffmpeg picks the container from it). |
 | `--output-dir DIR` | input's folder | Output folder. |
 | `--output-name NAME` | `<input name>-flashvsrp.mp4` | Output file name (the codec's extension, `.mp4` or `.mkv` for FFV1, is added when it has none). |
 | `--width N` / `--height N` | — | Output size. Give one of them and the other follows the input's display aspect ratio (SAR applied), rounded to a multiple of 8. Untiled sizes that are not multiples of 128 are processed at a larger multiple of 128 and downscaled at the end. |
@@ -325,8 +341,9 @@ These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#
 | `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
 | `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
 | `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
+| `--audio-fallback {stop,flac,alac,pcm,aac}` | `stop` | When the source audio cannot be copied into the output container as it is (DVD LPCM into `.mp4` / `.mkv` / `.mov`, TrueHD into `.mp4` / `.mov`, FLAC / Opus into `.mov`): `stop` before the model loads (checked by writing a second of it), or convert it to FLAC (lossless, not into `.mov`), ALAC (lossless), PCM (lossless, 16 or 24-bit as the source) or AAC 320 kb/s. Audio that can be copied is always copied. |
 | `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options. |
-| `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`). |
+| `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`, `temporary`) and stop like Ctrl+C on a `cancel` line on stdin. |
 
 ## Attention backends
 

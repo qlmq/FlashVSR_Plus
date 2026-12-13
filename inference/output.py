@@ -9,11 +9,13 @@ from pathlib import Path
 import os
 import queue
 import re
+import secrets
 import shlex
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 import cv2
@@ -53,6 +55,13 @@ os.environ.setdefault("SVT_LOG", "2")
 # at 4K 30 fps.
 # h264_nvenc and av1_nvenc show no such cap and get no limit.
 HEVC_NVENC_RATE_LIMIT = ("-maxrate", "80M", "-bufsize", "160M")
+# What to do when the source audio cannot be copied into the output container
+# as it is (DVD LPCM into any of mp4 / mkv / mov, TrueHD into mp4 / mov, FLAC
+# and Opus into mov): stop before the run, or convert it (FLAC, ALAC and PCM
+# are lossless; FLAC does not go into mov).
+AUDIO_FALLBACKS = ("stop", "flac", "alac", "pcm", "aac")
+AAC_BITRATE = "320k"
+_AUDIO_FALLBACK_NAMES = {"flac": "FLAC", "alac": "ALAC", "pcm": "PCM", "aac": f"AAC {AAC_BITRATE}"}
 
 
 @dataclass(frozen=True)
@@ -211,7 +220,8 @@ def _encoder_help(codec: str) -> str | None:
         try:
             completed = subprocess.run(
                 [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-h", f"encoder={codec}"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=30,
             )
             text = completed.stdout
             _ENCODER_HELP_CACHE[codec] = text if f"Encoder {codec}" in text else None
@@ -250,6 +260,8 @@ class VideoEncoderConfig:
     NVENC options; in every case the later value wins. ``threads`` sizes the
     x265 pool and the x264 / FFV1 threads (None: the codec's default, 32 for
     x264 / x265 on a 16C/32T CPU and 0 = ffmpeg's automatic count for FFV1).
+    ``audio_fallback`` (one of AUDIO_FALLBACKS) applies when the source audio
+    cannot be copied into the output container.
     """
 
     codec: str = DEFAULT_VIDEO_CODEC
@@ -262,6 +274,7 @@ class VideoEncoderConfig:
     x264_params: str = ""
     svtav1_params: str = ""
     nvenc_options: str = ""
+    audio_fallback: str = "stop"
 
     @property
     def spec(self) -> CodecSpec:
@@ -304,6 +317,10 @@ class VideoEncoderConfig:
     def validate(self) -> None:
         if self.codec not in CODECS:
             raise ValueError(f"codec must be one of {VIDEO_CODECS}, got {self.codec!r}")
+        if self.audio_fallback not in AUDIO_FALLBACKS:
+            raise ValueError(
+                f"audio fallback must be one of {AUDIO_FALLBACKS}, got {self.audio_fallback!r}"
+            )
         spec = self.spec
         if spec.lossless:
             given = [name for name, value in (("preset", self.preset), ("quality", self.quality),
@@ -412,7 +429,8 @@ class VideoEncoderConfig:
             "-f", "null", "-",
         ]
         completed = subprocess.run(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
         )
         if completed.returncode != 0:
             raise RuntimeError(
@@ -657,6 +675,7 @@ class IncrementalVideoWriter:
         self.first_frame = None
         self._error: BaseException | None = None
         self._closed = False
+        self._aborting = False
         self._queue: queue.Queue = queue.Queue(maxsize=max(1, queue_chunks))
         self._thread = threading.Thread(target=self._consume, name="video-writer", daemon=True)
         self._thread.start()
@@ -685,8 +704,8 @@ class IncrementalVideoWriter:
             frames = self._queue.get()
             if frames is self._CLOSE:
                 return
-            if self._error is not None:
-                continue  # drain without writing after a failure
+            if self._error is not None or self._aborting:
+                continue  # drain without writing after a failure or an abort
             try:
                 if self.writer is None:
                     self._open(frames[0])
@@ -733,14 +752,30 @@ class IncrementalVideoWriter:
             video_to_frames(video, depth=self.input_depth, value_range=value_range)
         )
 
-    def close(self, *, raise_errors: bool = True):
+    def close(self, *, raise_errors: bool = True, abort: bool = False):
+        """Finish the encode, waiting for ffmpeg to write out what it holds.
+
+        ``abort`` (after a failure or a cancel) drops the queued frames and
+        kills ffmpeg instead; the file is left incomplete for the caller to
+        remove. SVT-AV1 at 4K would otherwise encode for another ~20 s.
+        """
         if not self._closed:
             self._closed = True
+            self._aborting = abort
             self._queue.put(self._CLOSE)
             self._thread.join()
             try:
                 if self.writer is not None:
-                    self.writer.close()
+                    if abort:
+                        # imageio-ffmpeg kills ffmpeg (instead of waiting for
+                        # it) when the generator receives a BaseException
+                        # that is not GeneratorExit, then re-raises it.
+                        try:
+                            self.writer.throw(KeyboardInterrupt())
+                        except KeyboardInterrupt:
+                            pass
+                    else:
+                        self.writer.close()
             except BaseException as error:
                 if self._error is None:
                     self._error = error
@@ -843,7 +878,7 @@ class DiscardingVideoWriter:
                 video_to_frames(video, depth=self.input_depth, value_range=value_range)
             )
 
-    def close(self, *, raise_errors: bool = True):
+    def close(self, *, raise_errors: bool = True, abort: bool = False):
         pass
 
     def verify(self):
@@ -869,7 +904,7 @@ def save_tensor_video(
     value_range: str = "neg_one_to_one",
     encoder: VideoEncoderConfig | None = None,
 ) -> dict[str, Any]:
-    """Save an RGB tensor as HEVC and verify the first decoded frame
+    """Encode an RGB tensor and verify the first decoded frame
     (``path`` None: encode into the null muxer, nothing is saved)."""
     if video.ndim == 4:
         if video.shape[0] in (1, 3) and video.shape[1] not in (1, 3):
@@ -878,8 +913,10 @@ def save_tensor_video(
     writer = IncrementalVideoWriter(path, fps, encoder=encoder)
     try:
         writer.append(video, value_range=value_range)
-    finally:
-        writer.close()
+    except BaseException:
+        writer.close(raise_errors=False, abort=True)
+        raise
+    writer.close()
     return writer.verify()
 
 
@@ -908,44 +945,177 @@ def temporary_video_path(destination: str | Path) -> Path:
     return path
 
 
+def remove_file(path: str | Path, *, attempts: int = 30) -> bool:
+    """Delete ``path`` if it exists; retries while Windows still reports it
+    in use (an ffmpeg that was just killed). False if it could not."""
+    for _ in range(attempts):
+        try:
+            Path(path).unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            time.sleep(0.1)
+        except OSError:
+            return False
+    return False
+
+
+def _stderr_tail(text: str | None, lines: int = 8) -> str:
+    tail = [line for line in (text or "").splitlines() if line.strip()][-lines:]
+    return "\n".join(tail) or "(ffmpeg gave no message)"
+
+
+def _run_ffmpeg(arguments: list[str]) -> subprocess.CompletedProcess:
+    # Never the inherited stdin: see run_stream._watch_cancel.
+    return subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), *arguments],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", errors="replace",
+    )
+
+
+def source_audio(path: str | Path) -> str | None:
+    """ffmpeg's description of the first audio stream of ``path`` (e.g.
+    "pcm_dvd, 48000 Hz, stereo, s32 (24 bit), 4608 kb/s"), or None."""
+    completed = _run_ffmpeg(["-hide_banner", "-i", str(path)])
+    for line in completed.stderr.splitlines():
+        match = re.search(r"Stream #\d+:\d+\S*: Audio: (.+)", line)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _audio_name(description: str) -> str:
+    return re.split(r"[\s,(]", description, maxsplit=1)[0]
+
+
+def _audio_codec_args(fallback: str, description: str) -> list[str]:
+    """ffmpeg options that convert the audio for ``fallback``."""
+    if fallback == "pcm":
+        # 24-bit for anything wider than 16-bit integer samples.
+        wide = re.search(r"\((?:1[7-9]|2\d|3[0-2]) bit\)|\b(?:s32|s64|flt|dbl)p?\b", description)
+        return ["-c:a", "pcm_s24le" if wide else "pcm_s16le"]
+    if fallback == "aac":
+        return ["-c:a", "aac", "-b:a", AAC_BITRATE]
+    return ["-c:a", fallback]  # flac / alac
+
+
+def _try_audio(source: str | Path, suffix: str, codec_args: list[str]) -> str | None:
+    """Write 1 s of the source's first audio stream with ``codec_args`` into a
+    file of the output's format: ffmpeg's error, or None if it worked. A file,
+    not the null muxer: the container rejects the stream when it writes its
+    header."""
+    fd, name = tempfile.mkstemp(prefix="flashvsr-audio-check.", suffix=suffix)
+    os.close(fd)
+    try:
+        completed = _run_ffmpeg([
+            "-hide_banner", "-v", "error", "-i", str(source), "-map", "0:a:0",
+            "-vn", "-sn", "-dn", "-t", "1", *codec_args, "-y", name,
+        ])
+    finally:
+        remove_file(name)
+    return None if completed.returncode == 0 else _stderr_tail(completed.stderr)
+
+
+def check_source_audio(source: str | Path, destination: str | Path, fallback: str) -> str | None:
+    """Before a run: can the source audio go into ``destination``'s container?
+
+    Returns None when it is copied as it is (or there is none), a note when it
+    will be converted (``fallback``), and raises when it can be neither, so a
+    run never fails at the final mux after hours of inference.
+    """
+    description = source_audio(source)
+    if description is None:
+        return None
+    suffix = Path(destination).suffix or ".mp4"
+    copy_error = _try_audio(source, suffix, ["-c:a", "copy"])
+    if copy_error is None:
+        return None
+    audio = _audio_name(description)
+    if fallback == "stop":
+        raise RuntimeError(
+            f"ffmpeg: {copy_error}\n"
+            f"The source audio ({audio}) cannot be copied into {suffix}. Convert it with "
+            "--audio-fallback (flac / alac / pcm / aac) or write another container (--output)."
+        )
+    name = _AUDIO_FALLBACK_NAMES[fallback]
+    convert_error = _try_audio(source, suffix, _audio_codec_args(fallback, description))
+    if convert_error is not None:
+        raise RuntimeError(
+            f"ffmpeg: {convert_error}\n"
+            f"The source audio ({audio}) cannot be copied into {suffix}, nor converted to "
+            f"{name}. Choose another --audio-fallback or container (--output)."
+        )
+    return f"the source audio ({audio}) cannot be copied into {suffix}; converting it to {name}"
+
+
 def mux_source_audio(
     video_path: str | Path,
     source_path: str | Path,
     destination: str | Path,
     *,
     codec: str = DEFAULT_VIDEO_CODEC,
+    audio_fallback: str = "stop",
+    announce=None,
 ) -> None:
-    """Copy the source audio stream when one exists, otherwise keep video-only."""
+    """Add the source's first audio stream to the encoded video, copied, or
+    converted per ``audio_fallback`` when the container cannot take it as it
+    is (check_source_audio tells before the run); no audio: video only.
+
+    ffmpeg writes a temporary name next to ``destination`` (``announce(path)``
+    is told it) that replaces ``destination`` only once complete, so a failed
+    or interrupted mux leaves no broken file under the output's name and does
+    not remove an earlier output.
+    """
     video_path = Path(video_path)
     source_path = Path(source_path)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    command = [
-        ffmpeg,
-        "-y",
-        "-i", str(video_path),
-        "-i", str(source_path),
-        "-map", "0:v:0",
-        "-map", "1:a:0?",
-        "-c:v", "copy",
-        "-c:a", "copy",
-        "-shortest",
-    ]
-    if destination.suffix.lower() in HVC1_CONTAINERS:
-        if CODECS[codec].hevc:
-            # Stream copy does not keep the codec tag; set hvc1 again here.
-            command += ["-tag:v", "hvc1"]
-        command += ["-movflags", "+faststart"]
-    command.append(str(destination))
-    completed = subprocess.run(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    # Same extension: ffmpeg picks the container from it.
+    partial = destination.with_name(
+        f".{destination.stem}.{secrets.token_hex(4)}.partial{destination.suffix}"
     )
-    if completed.returncode != 0:
+    if announce is not None:
+        announce(partial)
+
+    def mux(audio_args: list[str]) -> subprocess.CompletedProcess:
+        command = [
+            "-y",
+            "-i", str(video_path),
+            "-i", str(source_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+            "-c:v", "copy",
+            *audio_args,
+            "-shortest",
+        ]
+        if destination.suffix.lower() in HVC1_CONTAINERS:
+            if CODECS[codec].hevc:
+                # Stream copy does not keep the codec tag; set hvc1 again here.
+                command += ["-tag:v", "hvc1"]
+            command += ["-movflags", "+faststart"]
+        command.append(str(partial))
+        return _run_ffmpeg(command)
+
+    try:
+        completed = mux(["-c:a", "copy"])
+        if completed.returncode != 0 and audio_fallback != "stop":
+            description = source_audio(source_path)
+            if description is not None:
+                completed = mux(_audio_codec_args(audio_fallback, description))
+        if completed.returncode != 0:
+            raise RuntimeError(
+                "Could not add the source audio with ffmpeg:\n" + _stderr_tail(completed.stderr)
+            )
+    except BaseException:
+        remove_file(partial)
+        raise
+    try:
+        os.replace(partial, destination)
+    except OSError as error:
+        # Kept: it holds the whole result (the output may be open elsewhere).
         raise RuntimeError(
-            "Could not preserve source audio with ffmpeg: "
-            + completed.stderr.splitlines()[-1]
-        )
+            f"Could not replace {destination} ({error}); the finished video is {partial}"
+        ) from error
 
 
 def add_video_encoder_args(parser) -> None:
@@ -1013,6 +1183,14 @@ def add_video_encoder_args(parser) -> None:
              "libsvtav1 (IMAGEIO_FFMPEG_EXE)",
     )
     group.add_argument(
+        "--audio-fallback", choices=AUDIO_FALLBACKS, default=defaults.audio_fallback,
+        help="when the source audio cannot be copied into the output container as it is "
+             "(DVD LPCM into mp4 / mkv / mov, TrueHD into mp4 / mov, FLAC / Opus into mov; "
+             "checked before the model loads): stop, or convert it to flac (lossless, not "
+             "into mov), alac (lossless), pcm (lossless, 16 or 24-bit) or aac "
+             f"({AAC_BITRATE}) (default: {defaults.audio_fallback})",
+    )
+    group.add_argument(
         "--nvenc-options", default=defaults.nvenc_options,
         help="extra raw ffmpeg options for the NVENC encoders, e.g. "
              "\"-bf 3 -rc-lookahead 48\", overriding the built-in options "
@@ -1032,6 +1210,7 @@ def video_encoder_from_args(args, *, preflight: bool = True) -> VideoEncoderConf
         x264_params=getattr(args, "x264_params", ""),
         svtav1_params=getattr(args, "svtav1_params", ""),
         nvenc_options=args.nvenc_options,
+        audio_fallback=getattr(args, "audio_fallback", "stop"),
     )
     encoder.validate()
     if preflight:

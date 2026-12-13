@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import os
+import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ from inference import (
 )
 from inference.console import Console, format_bytes, format_clock
 from inference.pipeline import open_tiled_input
-from inference.timing import ChunkProgress
+from inference.timing import ChunkProgress, TemporaryFile
 from inference.output import CODECS, add_video_encoder_args, video_encoder_from_args
 from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_config_for_mode
 
@@ -44,7 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", required=True)
     parser.add_argument(
         "--output", default=None,
-        help="output file path; overrides --output-dir / --output-name",
+        help="output file path; overrides --output-dir / --output-name; the codec's "
+             "extension is added when it has none",
     )
     parser.add_argument(
         "--output-dir", default=None,
@@ -371,7 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--progress-json",
         action="store_true",
         help="also print machine-readable progress lines ('@@progress {json}') for "
-             "front ends such as the GUI (default: false)",
+             "front ends such as the GUI, and stop the run like Ctrl+C on a 'cancel' "
+             "line on stdin (default: false)",
     )
     add_video_encoder_args(parser)
     return parser
@@ -384,13 +388,49 @@ def parse_args() -> argparse.Namespace:
 PROGRESS_PREFIX = "@@progress "
 
 
+# Exit status of a canceled run (Ctrl+C, or "cancel" from the GUI).
+CANCELED_EXIT_CODE = 130
+
+
+def _watch_cancel() -> None:
+    """With --progress-json (started by the GUI): a "cancel" line on stdin
+    stops the run like Ctrl+C, so the encoder is stopped and the temporary
+    files are removed. The GUI has no console to send Ctrl+C to, and killing
+    the process would leave them behind. Raised in the main thread once it
+    returns from what it is waiting for (a CUDA sync, a queue).
+
+    Every ffmpeg this process starts must get its own stdin (imageio-ffmpeg
+    pipes, DEVNULL elsewhere): ffmpeg polls stdin for key presses, and on a
+    handle shared with this thread's blocking read it waits for that read to
+    end (the SVT-AV1 test encode hung for minutes)."""
+    import _thread
+
+    if sys.stdin is None:
+        return
+
+    def watch() -> None:
+        try:
+            for line in sys.stdin:
+                if line.strip() == "cancel":
+                    _thread.interrupt_main()
+                    return
+        except (OSError, ValueError):
+            pass
+
+    threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
+
+
 def _emit(enabled: bool, event: str, **fields) -> None:
     """Print one machine-readable progress line (see --progress-json)."""
     if enabled:
         import json
 
-        print(PROGRESS_PREFIX + json.dumps({"event": event, **fields}, ensure_ascii=False),
-              flush=True)
+        # One write with the newline: the encoder's ffmpeg shares this pipe
+        # (merged with stderr by the GUI) and could land between two writes.
+        sys.stdout.write(
+            PROGRESS_PREFIX + json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n"
+        )
+        sys.stdout.flush()
 
 
 def _peak_process_ram_gib() -> float | None:
@@ -558,11 +598,16 @@ def resolve_output_path(args: argparse.Namespace) -> Path:
     next to the input as ``<input stem>-flashvsrp<ext>``, where the extension
     follows the codec (.mp4, or .mkv for ffv1)."""
     source = Path(args.input).expanduser().resolve()
+    extension = CODECS[args.video_codec].extension
     if args.output:
-        output = Path(args.output).expanduser().resolve()
+        output = Path(args.output).expanduser()
+        if not output.suffix:
+            # ffmpeg picks the container from the extension; without one the
+            # final mux would fail after the whole run.
+            output = output.with_name(output.name + extension)
+        output = output.resolve()
     else:
         folder = Path(args.output_dir).expanduser() if args.output_dir else source.parent
-        extension = CODECS[args.video_codec].extension
         name = args.output_name or f"{source.stem}{OUTPUT_SUFFIX}{extension}"
         if not Path(name).suffix:
             name += extension
@@ -576,14 +621,22 @@ def main() -> None:
     from inference.project_env import load_project_env
 
     load_project_env()  # .env (TEMP etc.) before anything creates temp files
-    # Read when CUDA first allocates. Without it the TensorRT decoder's
-    # multi-GiB workspace and the DiT's buffers fragment the cache: 4K full
-    # frame reserved 14.6 GiB for an 11.1 GiB peak (11.5 GiB with it), same
-    # speed and output. A value set by the user (or .env) wins.
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     started_at = datetime.now()
     started = time.perf_counter()
     args = parse_args()
+    if args.tile or args.full_frame:
+        # Read when CUDA first allocates. Without it the TensorRT decoder's
+        # multi-GiB workspace and the DiT's buffers fragment the cache: 4K
+        # full frame reserved 14.6 GiB for an 11.1 GiB peak (11.5 GiB with
+        # it), same speed and output. Not without tiles: running out of
+        # memory there raises a RuntimeError (cuMemSetAccess) instead of
+        # torch.OutOfMemoryError and leaves the allocator unusable, so the
+        # Tiny Decoder's parallel-to-serial fallback (auto mode, the
+        # original's default) cannot work. A value set by the user (or
+        # .env) wins.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if args.progress_json:
+        _watch_cancel()
     root = Path(__file__).resolve().parents[1]
     output = resolve_output_path(args)
     if not args.benchmark:
@@ -672,6 +725,13 @@ def main() -> None:
     # --benchmark inference still quantizes to the codec's bit depth but never
     # encodes, so it skips the test encode.
     video_encoder = video_encoder_from_args(args, preflight=args.benchmark != "inference")
+    # The source audio is muxed in at the very end; find out now whether the
+    # output container takes it (or how it is converted, --audio-fallback).
+    audio_note = None
+    if not args.benchmark:
+        from inference.output import check_source_audio
+
+        audio_note = check_source_audio(args.input, output, video_encoder.audio_fallback)
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available; run this command with host GPU access")
@@ -812,6 +872,8 @@ def main() -> None:
         console.cont(f"{size} · {_encoder_summary(video_encoder)}")
         for warning in warnings:
             console.warn(warning)
+        if audio_note:
+            console.note(audio_note)
 
         # Inference --------------------------------------------------------------
         console.section("Inference")
@@ -826,7 +888,10 @@ def main() -> None:
               width=args.width, height=args.height, total_frames=total_frames)
 
         def on_progress(event) -> None:
-            if isinstance(event, ChunkProgress):
+            if isinstance(event, TemporaryFile):
+                # For the GUI, which removes it if it has to kill the run.
+                _emit(emit, "temporary", path=event.path)
+            elif isinstance(event, ChunkProgress):
                 if total_frames and event.produced > total_frames:
                     # The untiled runner counts DiT chunks, whose last one is padded.
                     event = dataclasses.replace(
@@ -855,6 +920,9 @@ def main() -> None:
         torch.cuda.synchronize(device)
         finished_ok = True
         bar.produced = max(bar.produced, result.frames)  # runners without chunk events
+        finish_calibration = getattr(pipeline.bundle.decoder, "finish_calibration", None)
+        if finish_calibration is not None:
+            finish_calibration()
     finally:
         bar.close(finished=finished_ok)
     finished = time.perf_counter()
@@ -916,4 +984,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCanceled", file=sys.stderr, flush=True)
+        raise SystemExit(CANCELED_EXIT_CODE)

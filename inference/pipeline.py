@@ -15,6 +15,7 @@ from inference.output import (
     ShrinkingWriter,
     VideoEncoderConfig,
     mux_source_audio,
+    remove_file,
     save_tensor_video,
     shrink_video,
     temporary_video_path,
@@ -31,6 +32,7 @@ from inference.preprocessing.input import PrefetchIterator
 from inference.postprocessing import WaveletColorCorrector
 from inference.request import InferenceRequest, InferenceResult
 from inference.runners import StreamRunner, TiledStreamRunner
+from inference.timing import TemporaryFile
 from inference.randomness import set_inference_seed
 
 
@@ -121,6 +123,7 @@ class FlashVSRInferencePipeline:
             destination.parent.mkdir(parents=True, exist_ok=True)
             temporary_video = temporary_video_path(destination)
             encoded_path = temporary_video
+            _announce(progress, temporary_video)
         if progress is not None:
             progress("Iterative input ready" if input_stream is not None else "Input preprocessing complete")
         incremental = (
@@ -129,77 +132,82 @@ class FlashVSRInferencePipeline:
             and self.config.temporal_compression in (1, 2, 4)
         )
         writer = None
-        if incremental:
-            writer = _make_writer(request, encoded_path, fps, video_encoder)
-            if request.output_height is not None:
-                writer = ShrinkingWriter(writer, request.output_height, request.output_width)
-        try:
-            output = self.runner.run(
-                model_input, request.context, progress=progress,
-                segment_writer=writer,
-                output_frame_limit=(expansion.source_frames if writer is not None and expansion is not None else None),
-            )
-        except Exception:
-            if writer is not None:
-                writer.close(raise_errors=False)
-            if temporary_video is not None:
-                temporary_video.unlink(missing_ok=True)
-            raise
-        finally:
-            if input_stream is not None:
-                input_stream.close()
-        timeline = input_stream if input_stream is not None else expansion
-        if writer is not None:
-            writer.close()
-            artifact = writer.verify()
-            video = None
-        else:
-            if self.config.decoder.decode_every == "auto":
-                video = merge_temporal_output(
-                    output.video,
-                    expansion,
-                    mode=self.config.temporal_merge,
-                    gaussian_sigma=self.config.temporal_gaussian_sigma,
-                )
-            else:
-                # Numeric decode intervals already merge each segment onto
-                # the source timeline inside StreamRunner.
-                video = output.video
-            # The model input may contain repeated tail frames used only to
-            # satisfy its temporal grid. Never expose those synthetic frames.
-            video = video[:, :, : timeline.source_frames]
-        color_config = self.config.color_correction
-        if video is not None and self.color_corrector is not None and self.config.decoder.decode_every == "auto":
-            reference = lq_video[:, :, : video.shape[2]]
-            video = self.color_corrector(video, reference)
-            if progress is not None:
-                progress("Color correction complete")
-        elif self.color_corrector is not None and progress is not None:
-            progress("Color correction complete (per decode segment)")
-        if video is not None and request.output_height is not None:
-            video = shrink_video(video, request.output_height, request.output_width)
+        artifact = None
         output_path = None
-        artifact = locals().get("artifact", None)
-        if video is not None and (destination is not None or request.benchmark == "encode"):
-            # --benchmark encode: encoded_path is None (the null muxer).
-            artifact = save_tensor_video(
-                video[0].permute(1, 0, 2, 3),
-                encoded_path,
-                fps,
-                encoder=video_encoder,
-            )
-            if progress is not None and destination is not None:
-                progress("Video saved")
-        if destination is not None and audio_source is not None and encoded_path is not None:
-            mux_source_audio(encoded_path, audio_source, destination,
-                             codec=video_encoder.codec)
+        # Any failure or cancel (KeyboardInterrupt too) up to the final mux
+        # stops the encoder and removes the video-only temporary file.
+        try:
+            try:
+                if incremental:
+                    writer = _make_writer(request, encoded_path, fps, video_encoder)
+                    if request.output_height is not None:
+                        writer = ShrinkingWriter(writer, request.output_height, request.output_width)
+                output = self.runner.run(
+                    model_input, request.context, progress=progress,
+                    segment_writer=writer,
+                    output_frame_limit=(expansion.source_frames if writer is not None and expansion is not None else None),
+                )
+            finally:
+                if input_stream is not None:
+                    input_stream.close()
+            timeline = input_stream if input_stream is not None else expansion
+            if writer is not None:
+                writer.close()
+                artifact = writer.verify()
+                video = None
+            else:
+                if self.config.decoder.decode_every == "auto":
+                    video = merge_temporal_output(
+                        output.video,
+                        expansion,
+                        mode=self.config.temporal_merge,
+                        gaussian_sigma=self.config.temporal_gaussian_sigma,
+                    )
+                else:
+                    # Numeric decode intervals already merge each segment onto
+                    # the source timeline inside StreamRunner.
+                    video = output.video
+                # The model input may contain repeated tail frames used only to
+                # satisfy its temporal grid. Never expose those synthetic frames.
+                video = video[:, :, : timeline.source_frames]
+            color_config = self.config.color_correction
+            if video is not None and self.color_corrector is not None and self.config.decoder.decode_every == "auto":
+                reference = lq_video[:, :, : video.shape[2]]
+                video = self.color_corrector(video, reference)
+                if progress is not None:
+                    progress("Color correction complete")
+            elif self.color_corrector is not None and progress is not None:
+                progress("Color correction complete (per decode segment)")
+            if video is not None and request.output_height is not None:
+                video = shrink_video(video, request.output_height, request.output_width)
+            if video is not None and (destination is not None or request.benchmark == "encode"):
+                # --benchmark encode: encoded_path is None (the null muxer).
+                artifact = save_tensor_video(
+                    video[0].permute(1, 0, 2, 3),
+                    encoded_path,
+                    fps,
+                    encoder=video_encoder,
+                )
+                if progress is not None and destination is not None:
+                    progress("Video saved")
+            if destination is not None and audio_source is not None and encoded_path is not None:
+                mux_source_audio(encoded_path, audio_source, destination,
+                                 codec=video_encoder.codec,
+                                 audio_fallback=video_encoder.audio_fallback,
+                                 announce=lambda path: _announce(progress, path))
+                if temporary_video is not None:
+                    remove_file(temporary_video)
+                if artifact is not None:
+                    artifact["path"] = str(destination)
+                output_path = str(destination)
+            elif destination is not None and artifact is not None:
+                output_path = str(destination)
+        except BaseException:
+            if writer is not None:
+                writer.close(raise_errors=False, abort=True)
             if temporary_video is not None:
-                temporary_video.unlink(missing_ok=True)
-            if artifact is not None:
-                artifact["path"] = str(destination)
-            output_path = str(destination)
-        elif destination is not None and artifact is not None:
-            output_path = str(destination)
+                remove_file(temporary_video)
+            raise
         runner_metadata = dict(output.metadata)
         if "input_frames" in runner_metadata:
             runner_metadata["model_input_frames"] = runner_metadata.pop("input_frames")
@@ -300,47 +308,52 @@ class FlashVSRInferencePipeline:
             else None
         )
         encoded_path = destination
-        if destination is not None:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if audio_source is not None:
-                encoded_path = temporary_video_path(destination)
-        writer = (
-            _make_writer(request, encoded_path, fps, video_encoder)
-            if discard or encoded_path is not None else None
-        )
+        writer = None
+        # Any failure or cancel (KeyboardInterrupt too) up to the final mux
+        # stops the encoder and removes the video-only temporary file.
         try:
-            output = self.tiled_runner.run(
-                input_stream, request.context, progress=progress,
-                segment_writer=writer,
-            )
-        except Exception:
+            try:
+                if destination is not None:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if audio_source is not None:
+                        encoded_path = temporary_video_path(destination)
+                        _announce(progress, encoded_path)
+                if discard or encoded_path is not None:
+                    writer = _make_writer(request, encoded_path, fps, video_encoder)
+                output = self.tiled_runner.run(
+                    input_stream, request.context, progress=progress,
+                    segment_writer=writer,
+                )
+            finally:
+                input_stream.close()
+            artifact = None
+            timings = dict(output.metadata.get("timings", {}))
             if writer is not None:
-                writer.close(raise_errors=False)
+                finalize_started = time.perf_counter()
+                writer.close()
+                artifact = writer.verify()
+                if request.benchmark != "inference":
+                    timings["encode_finalize"] = time.perf_counter() - finalize_started
+                if not discard and progress is not None:
+                    progress("Video saved")
+            output_path = None
+            if destination is not None:
+                if audio_source is not None:
+                    mux_started = time.perf_counter()
+                    mux_source_audio(encoded_path, audio_source, destination,
+                                     codec=video_encoder.codec,
+                                     audio_fallback=video_encoder.audio_fallback,
+                                     announce=lambda path: _announce(progress, path))
+                    remove_file(encoded_path)
+                    timings["mux"] = time.perf_counter() - mux_started
+                    artifact["path"] = str(destination)
+                output_path = str(destination)
+        except BaseException:
+            if writer is not None:
+                writer.close(raise_errors=False, abort=True)
             if encoded_path is not None and encoded_path != destination:
-                encoded_path.unlink(missing_ok=True)
+                remove_file(encoded_path)
             raise
-        finally:
-            input_stream.close()
-        artifact = None
-        timings = dict(output.metadata.get("timings", {}))
-        if writer is not None:
-            finalize_started = time.perf_counter()
-            writer.close()
-            artifact = writer.verify()
-            if request.benchmark != "inference":
-                timings["encode_finalize"] = time.perf_counter() - finalize_started
-            if not discard and progress is not None:
-                progress("Video saved")
-        output_path = None
-        if destination is not None:
-            if audio_source is not None:
-                mux_started = time.perf_counter()
-                mux_source_audio(encoded_path, audio_source, destination,
-                                 codec=video_encoder.codec)
-                encoded_path.unlink(missing_ok=True)
-                timings["mux"] = time.perf_counter() - mux_started
-                artifact["path"] = str(destination)
-            output_path = str(destination)
         video = output.video
         frames = video.shape[2] if video is not None else int(artifact["frames"])
         color_config = self.config.color_correction
@@ -364,6 +377,13 @@ class FlashVSRInferencePipeline:
             "artifact": artifact,
         }
         return InferenceResult(video, output_path, frames, fps, metadata)
+
+
+def _announce(progress, path) -> None:
+    """Tell the caller about a temporary file this run creates (and removes),
+    so a supervisor that has to kill the process can remove it."""
+    if progress is not None:
+        progress(TemporaryFile(str(path)))
 
 
 def _make_writer(request: InferenceRequest, path, fps, video_encoder: VideoEncoderConfig):

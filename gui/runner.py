@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from gui.i18n import tr
 from gui.jobs import CANCELED, DONE, FAILED, RUNNING, WAITING, Job, format_size
@@ -17,6 +17,9 @@ from gui.options import to_args, validate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROGRESS_PREFIX = "@@progress "  # inference.run_stream.PROGRESS_PREFIX
+# A canceled job stops its encoder and removes its temporary files itself;
+# it is killed only if it has not exited after this long.
+CANCEL_TIMEOUT_MS = 30_000
 
 
 def python_exe() -> str:
@@ -46,6 +49,8 @@ class QueueRunner(QObject):
         self.active = False
         self._buffer = b""
         self._canceling = False
+        self._forced = False
+        self._temporaries: list[str] = []   # announced by the running job
 
     # -- queue control --------------------------------------------------------
     def start(self) -> None:
@@ -55,14 +60,33 @@ class QueueRunner(QObject):
         self.running_changed.emit(True)
         self._next()
 
-    def stop(self) -> None:
-        """Stop the queue and kill the running job."""
+    def stop(self, job: Job | None = None) -> bool:
+        """Stop the queue and cancel the running job: ``job`` if given (the
+        one the user confirmed), else whichever runs. False when ``job`` is
+        no longer running (it ended meanwhile; the queue still stops after
+        the current job).
+
+        The job is asked to stop ("cancel" on its stdin), which stops its
+        encoder and removes its temporary files; it is killed if it has not
+        exited after CANCEL_TIMEOUT_MS.
+        """
         self.active = False
-        if self.process is not None and self.current is not None:
-            self._canceling = True
-            self._kill()
-        else:
+        if self.process is None or self.current is None:
             self.running_changed.emit(False)
+            return job is None
+        if job is not None and job is not self.current:
+            return False
+        if not self._canceling:
+            self._canceling = True
+            process = self.process
+            process.write(b"cancel\n")
+            QTimer.singleShot(CANCEL_TIMEOUT_MS, lambda: self._force_stop(process))
+        return True
+
+    def _force_stop(self, process: QProcess) -> None:
+        if process is self.process and self.current is not None:
+            self._forced = True
+            self._kill()
 
     def _kill(self) -> None:
         pid = self.process.processId() if self.process is not None else 0
@@ -109,6 +133,7 @@ class QueueRunner(QObject):
         command = command_for(job)
         job.add_log("> " + subprocess.list2cmdline(command))
         self.current, self._buffer, self._canceling = job, b"", False
+        self._forced, self._temporaries = False, []
 
         process = QProcess(self)
         process.setWorkingDirectory(str(REPO_ROOT))
@@ -143,8 +168,13 @@ class QueueRunner(QObject):
             try:
                 data = json.loads(line[len(PROGRESS_PREFIX):])
             except ValueError:
+                job.add_log(line)  # garbled (e.g. interleaved with ffmpeg output)
+                self.job_log.emit(job, line)
                 return
             kind = data.get("event")
+            if kind == "temporary":
+                self._temporaries.append(data.get("path") or "")
+                return
             if kind in ("start", "chunk"):
                 if data.get("total_frames"):
                     job.total = data["total_frames"]
@@ -172,12 +202,37 @@ class QueueRunner(QObject):
             self._line(self._buffer.decode("utf-8", errors="replace"))
             self._buffer = b""
         if self._canceling:
-            self._complete(CANCELED, tr("Canceled (a partial output file may remain)"))
+            if self._forced:
+                left = self._remove_temporaries()
+                message = tr("Canceled (stopped forcibly)")
+                if left:
+                    message += " " + tr("Could not remove: {files}").format(files=", ".join(left))
+            else:
+                self._remove_temporaries()  # normally already gone
+                message = tr("Canceled")
+            self._complete(CANCELED, message)
         elif exit_code == 0 and self.current.result:
             self._complete(DONE, None)
         else:
             last = next((l for l in reversed(self.current.log) if l.strip()), "")
             self._complete(FAILED, tr("Exit code {code}: {line}").format(code=exit_code, line=last))
+
+    def _remove_temporaries(self) -> list[str]:
+        """Delete the temporary files the job announced; the ones left."""
+        left = []
+        for name in self._temporaries:
+            path = Path(name)
+            for _ in range(30):  # a just-killed ffmpeg may still hold it
+                try:
+                    path.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    time.sleep(0.1)
+                except OSError:
+                    break
+            if path.exists():
+                left.append(str(path))
+        return left
 
     def _complete(self, status: str, message: str | None) -> None:
         job = self.current

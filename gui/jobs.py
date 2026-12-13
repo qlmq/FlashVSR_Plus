@@ -247,7 +247,11 @@ class PresetStore:
             problems = []
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-                saved = data.get("presets", {})
+                # Built-in presets come from the code, so changes to them
+                # reach the GUI; the file holds only the user's own (files
+                # written before kept copies of the built-ins: ignored).
+                saved = {name: values for name, values in data.get("presets", {}).items()
+                         if name not in builtin}
                 for name, values in saved.items():
                     problems += [tr("Preset \"{name}\": {problem}").format(name=name, problem=problem)
                                  for problem in saved_value_problems(values, self.keys)]
@@ -289,19 +293,27 @@ class PresetStore:
         return preset is not None and all(values.get(k) == v for k, v in preset.items())
 
     def put(self, name: str, values: dict) -> None:
+        if name in self.builtin:
+            raise ValueError(f"built-in preset {name!r} cannot be overwritten")
         self.presets[name] = self._own(diff_from_defaults(values))
         self.save()
 
     def remove(self, name: str) -> None:
+        if name in self.builtin:
+            return
         self.presets.pop(name, None)
         if self.default == name:
             self.default = next(iter(self.presets), "")
         self.save()
 
     def save(self) -> None:
+        """Write the default and the user's presets (not the built-ins)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"default": self.default, "presets": self.presets}
-        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        own = {name: values for name, values in self.presets.items() if name not in self.builtin}
+        data = {"default": self.default, "presets": own}
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(self.path)
 
 
 # ---------------------------------------------------------------------------

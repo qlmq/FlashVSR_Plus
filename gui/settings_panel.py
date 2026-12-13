@@ -505,6 +505,10 @@ class SettingsPanel(QWidget):
         name = name.strip()
         if not ok or not name:
             return
+        if name in store.builtin:
+            QMessageBox.information(
+                self, title, tr("Built-in presets cannot be overwritten. Save under another name."))
+            return
         if name in store.names() and QMessageBox.question(
                 self, title, tr("Overwrite \"{name}\"?").format(name=name)
         ) != QMessageBox.StandardButton.Yes:

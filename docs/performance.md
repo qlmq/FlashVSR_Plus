@@ -228,8 +228,10 @@ levels, about 70% of its work) as INT8, with per-tensor activation and
 per-channel weight scales; the head and the full-resolution layers stay
 FP16. The activation ranges are calibrated once from real decoder inputs: the
 first job without `ckpts/tensorrt/tcdecoder_int8_ranges_*.json` decodes with
-the FP16 engine while recording them, and from the next job on INT8 engines
-are built (about a minute per decoder tile size) and used. At 4K the decoder
+the FP16 engine while recording them (12 decoder segments, or what the job
+had at its end, with a warning when fewer: FHD decodes one segment per
+chunk), and from the next job on INT8 engines are built (about a minute per
+decoder tile size) and used. Delete the file to calibrate again. At 4K the decoder
 stage drops from 21.4 to 15.9 s per 90 frames and the whole run is 8-9%
 faster (16:9 and 4:3); the output is 52.4 dB PSNR against the FP16 decoder
 (lowest frame 50.5 dB).
@@ -242,7 +244,13 @@ engine, so `--full-frame` ran out of memory). Engines are therefore built a
 second time from the first build's timing cache: same tactics and speed, a
 few seconds more, 55-92 MB files that load in well under a second and about
 0.06 GiB of VRAM. Engine file names end in `_r2`; older cached engines are
-rebuilt once and the old files can be deleted.
+rebuilt once and the old files can be deleted. Whether a rebuild drops the
+block varies (two bloated builds in a row happen), so up to four rebuilds run
+until one has no run of zero bytes of 16 MiB or more (clean engines have none
+over 0.1 MiB), keeping the smallest; if none does, a warning names the file to
+delete. An engine built while other programs left less than 9 GiB of VRAM free
+(a smaller build workspace, possibly slower tactics) is used for that run only
+and not cached.
 
 Whether the cached build drops the block varies from build to build: two
 cached INT8 engines (1536x1152 and 1920x1152, used at FHD) still had it after

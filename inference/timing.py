@@ -107,6 +107,17 @@ class ChunkProgress:
         )
 
 
+@dataclass(frozen=True)
+class TemporaryFile:
+    """Progress event: a temporary file the run creates and removes itself
+    (left behind only if the process is killed)."""
+
+    path: str
+
+    def __str__(self) -> str:
+        return f"Temporary file: {self.path}"
+
+
 def format_timings(timings: dict[str, float]) -> str:
     total = sum(timings.values())
     parts = []

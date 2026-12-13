@@ -5,6 +5,7 @@ from __future__ import annotations
 import queue
 import re
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -208,7 +209,8 @@ def probe_video(path) -> VideoProbe:
     """
     completed = subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace",
     )
     line = next((l for l in completed.stderr.splitlines() if " Video: " in l), None)
     if line is None:
@@ -272,7 +274,8 @@ def count_video_frames(path) -> tuple[int | None, str]:
             completed = subprocess.run(
                 [ffprobe, "-v", "error", "-select_streams", "v:0",
                  "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(path)],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=30,
             )
             value = completed.stdout.strip().split(",")[0]
             if value.isdigit() and int(value) > 0:
@@ -283,7 +286,8 @@ def count_video_frames(path) -> tuple[int | None, str]:
         completed = subprocess.run(
             [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", str(path),
              "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, errors="replace",
         )
     except OSError:
         return None, ""
@@ -483,7 +487,10 @@ def load_lq_video(
 
     path = Path(request.input_path).expanduser()
     probe = probe_video(path)
-    fps = float(request.fps or probe.fps or 24)
+    # The same rate as the other paths (OpenCV, as in the original): the
+    # ffmpeg banner rounds it (23.98 for 24000/1001, which the encoder would
+    # write as 1199/50 and the video would drift from its audio).
+    fps = get_lq_video_fps(request, probe)
     frames = list(iter_rgb_frames(path, probe, request.max_frames, request.input_depth))
     if not frames:
         raise ValueError(f"No frames decoded from: {request.input_path}")
@@ -506,17 +513,34 @@ def load_lq_video(
     return tensor, fps
 
 
-def get_lq_video_fps(request: InferenceRequest) -> float:
+def get_lq_video_fps(request: InferenceRequest, probe: VideoProbe | None = None) -> float:
+    """The input frame rate: ``request.fps``, else OpenCV's (exact, e.g.
+    23.976023 for 24000/1001), else the ffmpeg banner's (rounded), else 24
+    with a warning."""
     request.validate()
     if request.lq_video is not None:
         return float(request.fps or 24)
-    capture = cv2.VideoCapture(str(Path(request.input_path).expanduser()))
+    if request.fps:
+        return float(request.fps)
+    path = Path(request.input_path).expanduser()
+    capture = cv2.VideoCapture(str(path))
     try:
         if not capture.isOpened():
             raise ValueError(f"Could not open input video: {request.input_path}")
-        return float(request.fps or capture.get(cv2.CAP_PROP_FPS) or 24)
+        fps = capture.get(cv2.CAP_PROP_FPS)
     finally:
         capture.release()
+    if fps and fps > 0:
+        return float(fps)
+    if probe is None:
+        probe = probe_video(path)
+    if probe.fps:
+        return float(probe.fps)
+    print(
+        f"[input] could not read the frame rate of {path.name}; writing the output at 24 fps",
+        file=sys.stderr, flush=True,
+    )
+    return 24.0
 
 
 def iter_lq_video(

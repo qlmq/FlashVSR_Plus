@@ -176,6 +176,11 @@ class TinyDecoder:
         outputs.clear()
         return value
 
+    def finish_calibration(self) -> None:
+        """End of a job: save a TensorRT INT8 calibration still in progress."""
+        if self.tensorrt_runner is not None:
+            self.tensorrt_runner.finish_calibration()
+
     @torch.inference_mode()
     def decode_stream_segment(
         self, latents, lq_video, *, first: bool = False, keep_on_device: bool = False,
