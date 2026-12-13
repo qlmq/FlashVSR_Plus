@@ -22,21 +22,28 @@ from inference.request import InferenceRequest
 from inference.streaming.host_memory import HostBufferPool
 
 
-def _resize_tensor_video(value: torch.Tensor, height: int, width: int) -> torch.Tensor:
-    """Center-crop and resize a [B,C,F,H,W] tensor in its existing range."""
+def _resize_tensor_video(
+    value: torch.Tensor, height: int, width: int, crop_size: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    """Center-crop and resize a [B,C,F,H,W] tensor in its existing range.
+
+    The crop has the aspect ratio of ``crop_size`` (height, width), by
+    default the target's.
+    """
     if height <= 0 or width <= 0:
         raise ValueError("target height and width must be positive")
     source_height, source_width = value.shape[-2:]
-    if (source_height, source_width) == (height, width):
+    if (source_height, source_width) == (height, width) and crop_size is None:
         return value
+    crop_h, crop_w = crop_size or (height, width)
     source_aspect = source_height / source_width
-    target_aspect = height / width
+    target_aspect = crop_h / crop_w
     if source_aspect < target_aspect:
-        crop_width = max(1, int(source_height / height * width))
+        crop_width = max(1, int(source_height / crop_h * crop_w))
         left = max(0, (source_width - crop_width) // 2)
         value = value[..., :, left:left + crop_width]
     else:
-        crop_height = max(1, int(source_width / width * height))
+        crop_height = max(1, int(source_width / crop_w * crop_h))
         top = max(0, (source_height - crop_height) // 2)
         value = value[..., top:top + crop_height, :]
     batch, channels, frames = value.shape[:3]
@@ -389,24 +396,27 @@ def pil_center_crop_resize(
     *,
     resample: Image.Resampling = Image.Resampling.BILINEAR,
     pixel_aspect: float = 1.0,
+    crop_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
     """Center crop to the requested aspect ratio and resize with PIL.
 
     This mirrors the geometry used by the original full-video inference path;
     all spatial image operations are deliberately performed by PIL. The crop
-    is chosen in display space (see :func:`_crop_box`).
+    is chosen in display space (see :func:`_crop_box`) and has the aspect
+    ratio of ``crop_size`` (height, width), by default the target's.
     """
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError(f"Expected [F,H,W,3] RGB frames, got {frames.shape}")
     if target_height <= 0 or target_width <= 0:
         raise ValueError("target height and width must be positive")
+    crop_height, crop_width = crop_size or (target_height, target_width)
 
     def resize(frame: np.ndarray) -> np.ndarray:
         image = Image.fromarray(frame, mode="RGB")
         source_width, source_height = image.size
-        if source_width == target_width and source_height == target_height:
+        if crop_size is None and (source_width, source_height) == (target_width, target_height):
             return np.asarray(image)
-        box = _crop_box(source_width, source_height, target_width, target_height, pixel_aspect)
+        box = _crop_box(source_width, source_height, crop_width, crop_height, pixel_aspect)
         if box is not None:
             image = image.crop(box)
         image = image.resize((target_width, target_height), resample=resample)
@@ -427,6 +437,7 @@ def high_depth_to_planes(
     resample: Image.Resampling = Image.Resampling.BICUBIC,
     pixel_aspect: float = 1.0,
     dtype=np.float16,
+    crop_size: tuple[int, int] | None = None,
 ) -> np.ndarray:
     """uint16 ``[H,W,3]`` frames -> ``[3,F,H,W]`` array in [-1, 1].
 
@@ -442,9 +453,12 @@ def high_depth_to_planes(
         target_height, target_width = source_height, source_width
     if target_height <= 0 or target_width <= 0:
         raise ValueError("target height and width must be positive")
-    same_size = (source_width, source_height) == (target_width, target_height)
+    same_size = crop_size is None and (
+        (source_width, source_height) == (target_width, target_height)
+    )
+    crop_height, crop_width = crop_size or (target_height, target_width)
     box = None if same_size else _crop_box(
-        source_width, source_height, target_width, target_height, pixel_aspect
+        source_width, source_height, crop_width, crop_height, pixel_aspect
     )
     out = np.empty((3, count, target_height, target_width), dtype=dtype)
     scale = np.float32(2.0 / 65535.0)
@@ -484,7 +498,9 @@ def load_lq_video(
         if value.shape[1] != 3:
             raise ValueError("lq_video channel dimension must be 3")
         if request.height is not None:
-            value = _resize_tensor_video(value.float(), request.height, request.width)
+            value = _resize_tensor_video(
+                value.float(), request.height, request.width, request.crop_size
+            )
         if request.max_frames is not None:
             value = value[:, :, : request.max_frames]
         return value.float(), float(request.fps or 24)
@@ -511,6 +527,7 @@ def load_lq_video(
             request.width,
             resample=(Image.Resampling.BICUBIC if stream else Image.Resampling.BILINEAR),
             pixel_aspect=probe.pixel_aspect,
+            crop_size=request.crop_size,
         )
     tensor = torch.from_numpy(np.ascontiguousarray(array)).permute(0, 3, 1, 2).float()
     tensor = tensor.div(127.5).sub(1.0).permute(1, 0, 2, 3).unsqueeze(0)
@@ -582,7 +599,9 @@ def iter_lq_video(
         while start < value.shape[2]:
             clip = value[:, :, start:start + window_size].float()
             if request.height is not None:
-                clip = _resize_tensor_video(clip, request.height, request.width)
+                clip = _resize_tensor_video(
+                    clip, request.height, request.width, request.crop_size
+                )
             yield clip
             start += window_size
             window_size = chunk_frames
@@ -625,12 +644,14 @@ def _frames_to_tensor(frames, request, *, stream, as_uint8=False, pixel_aspect=1
         planes = high_depth_to_planes(
             frames, request.height, request.width, resample=resample,
             pixel_aspect=pixel_aspect, dtype=np.float16 if as_uint8 else np.float32,
+            crop_size=request.crop_size,
         )
         return torch.from_numpy(planes).unsqueeze(0)
     array = np.stack(frames)
     if request.height is not None:
         array = pil_center_crop_resize(
             array, request.height, request.width, resample=resample, pixel_aspect=pixel_aspect,
+            crop_size=request.crop_size,
         )
     if as_uint8:
         # Transpose with numpy so the tensor wraps numpy-owned memory: these

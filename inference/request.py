@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): input_depth (8 / 16-bit input decoding),
-#   discard_output, output_height / output_width (final downscale).
+#   discard_output, output_height / output_width (final downscale), crop_size.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -30,6 +30,19 @@ class InferenceRequest:
     # encoder (color correction, quantization, host copy) and drop the
     # frames. "encode": also encode them, into ffmpeg's null muxer.
     benchmark: str | None = None
+
+    @property
+    def crop_size(self) -> tuple[int, int] | None:
+        """(height, width) whose aspect ratio the input is center-cropped to.
+
+        The final output's: a processing size with another aspect ratio
+        (720x1280 runs at 768x1280) gets the output's picture stretched to
+        it, and the final downscale undoes the stretch. None: the aspect
+        ratio of the processing size itself.
+        """
+        if self.output_height is None or self.output_height * self.width == self.output_width * self.height:
+            return None
+        return self.output_height, self.output_width
 
     @property
     def discard_output(self) -> bool:

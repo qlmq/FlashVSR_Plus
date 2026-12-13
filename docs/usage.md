@@ -127,7 +127,8 @@ packet count without decoding) so the progress bar and ETA are correct.
   2048x1152 and 1440x1080 at 1536x1152. The aspect ratio is kept when that
   costs at most 25% more pixels than rounding each side up; otherwise each
   side is rounded up (1280x720 runs at 1280x768) and the downscale undoes the
-  slight stretch. The console shows the processing size next to the output
+  slight stretch (the input is cropped to the output's aspect ratio, so
+  nothing is cut off for the processing size). The console shows the processing size next to the output
   size.
 
 ## Output encoding
