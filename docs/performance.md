@@ -231,6 +231,11 @@ Over 361 frames `4K: Balanced` stays at 12.3 GiB (1.617 fps) and
   `--dit-quant` the DiT's weights (2.6 GiB) while the decoder runs. This takes
   about 1 GiB (Balanced) and 3.7 GiB (Quality, 27.8 GiB in all) more RAM.
 
+`4K: Balanced` spends part of it on `--kv-prefetch` (since 2026-12-13): 1.492 /
+1.521 → 1.584 / 1.612 fps (+6%, 121 frames, two back-to-back runs) for 13.6
+instead of 12.3 GiB of GPU memory (361 frames: 1.690 fps, chunks of 9.0 to
+9.2 s), same output. `4K: Quality` stays without it: 2 to 3% for 14.1 GiB.
+
 The INT8 / INT4 LQ projection (Performance and Fastest) also gives its work
 buffers (up to 1.2 GiB) back before every decode, where VRAM use peaks: 4K
 Performance peaks at 9.07 instead of 10.09 GiB in use (12.5 instead of

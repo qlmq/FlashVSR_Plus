@@ -434,9 +434,10 @@ OPTIONS: tuple[Option, ...] = (
            description="With a frame split, copy the next layer's KV cache to the GPU while "
                        "the current layer computes.",
            quality=SAME,
-           speed="About 3% faster with VRAM to spare (768x3840 tiles + INT8); slower when "
-                 "VRAM is tight",
-           vram="About 1 GiB more (full frame ran out of VRAM at 90 frames)", ram=NO_CHANGE),
+           speed="4K Balanced: 6% faster; 4K Performance: about 3%; 4K Quality: 2-3%. Slower "
+                 "when VRAM is tight",
+           vram="About 1 GiB more (GPU memory with AV1 NVENC: 4K Balanced 12.3 -> 13.6 GiB)",
+           ram=NO_CHANGE),
     Option("kv_resident_layers", "GPU-resident KV layers", "Memory", "int", 0,
            "--kv-resident-layers", enabled=_tiled,
            description="With a frame split, keep the KV caches of the first N DiT layers (of "

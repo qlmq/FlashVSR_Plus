@@ -175,9 +175,10 @@ _PERFORMANCE = {"fast_norm": True, "dit_quant": "int8", "decoder_tensorrt": True
                 "attn_kernel": "sage_block_sparse", "kv_cache_blocks": 1}
 # "Balanced" (between the two): the Performance options that cost the least
 # accuracy for their speed; at 4K with the whole frame in one piece (no tiles;
-# more coherent, about 8% slower than tiles; no KV prefetch, which ran out of
-# VRAM there on longer runs). Left out: fast-norm (PSNR 46 dB for 6-7%),
-# INT8 LQ projection (48.5 dB for 7-8%) and the shorter KV cache.
+# more coherent, about 8% slower than tiles) and with KV prefetch (6% faster;
+# 13.6 GiB of GPU memory with AV1 NVENC. Not in "4K: Quality": 2-3% for
+# 14.1 GiB). Left out: fast-norm (PSNR 46 dB for 6-7%), INT8 LQ projection
+# (48.5 dB for 7-8%) and the shorter KV cache.
 _BALANCED = {"dit_quant": "int8", "decoder_tensorrt": True, "decoder_int8": True,
              "attn_kernel": "sage_block_sparse"}
 # "Fastest": everything that makes it faster, whatever it costs in quality
@@ -215,7 +216,7 @@ _ALL_DECODER_MEM = {"decoder_mem_resident": "all"}
 
 BUILTIN_PRESETS = {
     "4K: Quality": {**_FULL_FRAME_4K, **_LOSSLESS},
-    "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED},
+    "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED, "kv_prefetch": True},
     "4K: Performance": {**_TILES_4K, **_LOSSLESS, **_PERFORMANCE},
     "4K: Fastest": {**_TILES_4K, **_LOSSLESS, **_FASTEST, **_ALL_DECODER_MEM},
     "FHD: Quality": {**_FHD, **_LOSSLESS},
