@@ -22,7 +22,7 @@ class SparseAttentionLayout:
 @dataclass(frozen=True)
 class StreamSparseAttentionLayout:
     block_mask: torch.Tensor
-    cache_indices: torch.Tensor
+    cache_blocks: int  # trailing key blocks (complete temporal windows) to cache
     block_token_size: int
 
 
@@ -95,6 +95,19 @@ def reverse_heads(
     return value[:, :, :frames, :height, :width].reshape(
         batch, heads, frames * height * width, dim
     )
+
+
+def windows_to_tokens(
+    output: torch.Tensor, token_shape: tuple[int, int, int], window: tuple[int, int, int]
+) -> torch.Tensor:
+    """[B,H,S,D] in window order -> [B,S,H*D] in token order, in one copy:
+    ``reverse_heads`` (without padding), then ``transpose(1, 2).reshape``."""
+    batch, heads, tokens, dim = output.shape
+    (frames, height, width), (wf, wh, ww) = token_shape, window
+    value = output.view(
+        batch, heads, frames // wf, height // wh, width // ww, wf, wh, ww, dim
+    )
+    return value.permute(0, 2, 5, 3, 6, 4, 7, 1, 8).reshape(batch, tokens, heads * dim)
 
 
 def _spatial_local_mask(
@@ -488,6 +501,4 @@ def build_stream_sparse_layout(
         max(int(cache_temporal_groups), 1) * spatial_blocks,
         key_blocks,
     )
-    indices = torch.arange(key_blocks - keep, key_blocks, device=k_windows.device)
-    indices = indices.view(1, 1, keep).expand(batch, heads, keep)
-    return StreamSparseAttentionLayout(block_mask, indices, block_tokens)
+    return StreamSparseAttentionLayout(block_mask, keep, block_tokens)

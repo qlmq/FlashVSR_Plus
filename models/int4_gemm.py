@@ -19,13 +19,11 @@ the padded input instead of an im2col copy (bit-identical to the copy).
 
 from __future__ import annotations
 
-import ctypes
-import glob
-import os
-import sys
 import threading
 
 import torch
+
+from .nvrtc import NvrtcKernel
 
 GROUP = 256
 
@@ -296,95 +294,22 @@ def _shared_bytes(bk: int, stages: int) -> int:
     return max(stages * (128 + 128) * bk, 128 * (128 // 2 + 4) * 4)
 
 
-def _library(patterns: list[str]):
-    for pattern in patterns:
-        for path in sorted(glob.glob(pattern), reverse=True):
-            try:
-                return ctypes.CDLL(path) if sys.platform != "win32" else ctypes.WinDLL(path)
-            except OSError:
-                continue
-    raise RuntimeError(f"--dit-quant w4a4: cannot load {patterns[0]}")
-
-
-class _Kernel:
+class _Kernel(NvrtcKernel):
     """The GEMM compiled for the current GPU with NVRTC (once per process)."""
 
     def __init__(self, mt: int = _CONFIG[0], bk: int = _CONFIG[1], stages: int = _CONFIG[2],
                  im2col: bool = False):
         self.threads = 128 // (mt * 16) * 4 * 32
-        self.mt, self.bk, self.stages, self.im2col = mt, bk, stages, im2col
-        self.shared = _shared_bytes(bk, stages)
-        torch.cuda.init()
-        torch.zeros(1, device="cuda")  # make the primary context current
-        lib = os.path.join(os.path.dirname(torch.__file__), "lib")
-        if sys.platform == "win32":
-            self.nvrtc = _library([os.path.join(lib, "nvrtc64_*.dll")])
-            self.cuda = ctypes.WinDLL("nvcuda.dll")
-        else:
-            self.nvrtc = _library([os.path.join(lib, "libnvrtc*.so*"), "libnvrtc.so*"])
-            self.cuda = ctypes.CDLL("libcuda.so.1")
-        major, minor = torch.cuda.get_device_capability()
-        if (major, minor) < (8, 0):
-            raise RuntimeError("--dit-quant w4a4 needs an Ampere (sm_80) or newer GPU")
-        cubin = self._compile(f"sm_{major}{minor}")
-        self._cubin = cubin
-        self.module = ctypes.c_void_p()
-        self._check(self.cuda.cuModuleLoadData(ctypes.byref(self.module), cubin), "cuModuleLoadData")
-        self.function = ctypes.c_void_p()
-        self._check(self.cuda.cuModuleGetFunction(ctypes.byref(self.function), self.module,
-                                                  b"w4a4_gemm"), "cuModuleGetFunction")
-        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
-        self._check(self.cuda.cuFuncSetAttribute(self.function, 8, self.shared),
-                    "cuFuncSetAttribute")
-
-    @staticmethod
-    def _check(code: int, what: str) -> None:
-        if code != 0:
-            raise RuntimeError(f"--dit-quant w4a4: CUDA driver error {code} in {what}")
-
-    def _compile(self, arch: str):
-        nvrtc = self.nvrtc
-        program = ctypes.c_void_p()
-
-        def check(code):
-            if code != 0:
-                size = ctypes.c_size_t()
-                nvrtc.nvrtcGetProgramLogSize(program, ctypes.byref(size))
-                log = ctypes.create_string_buffer(size.value)
-                nvrtc.nvrtcGetProgramLog(program, log)
-                raise RuntimeError(f"--dit-quant w4a4: NVRTC error {code}\n"
-                                   f"{log.value.decode(errors='replace')}")
-
-        check(nvrtc.nvrtcCreateProgram(ctypes.byref(program), _SOURCE.encode(), b"w4a4.cu",
-                                       0, None, None))
-        options = [f"-arch={arch}", "-std=c++17", "-default-device", f"-DMT={self.mt}",
-                   f"-DBK={self.bk}", f"-DSTAGES={self.stages}"]
-        if self.im2col:
+        options = [f"-DMT={mt}", f"-DBK={bk}", f"-DSTAGES={stages}"]
+        if im2col:
             options.append("-DIM2COL")
-        array = (ctypes.c_char_p * len(options))(*[o.encode() for o in options])
-        check(nvrtc.nvrtcCompileProgram(program, len(options), array))
-        size = ctypes.c_size_t()
-        check(nvrtc.nvrtcGetCUBINSize(program, ctypes.byref(size)))
-        cubin = ctypes.create_string_buffer(size.value)
-        check(nvrtc.nvrtcGetCUBIN(program, cubin))
-        nvrtc.nvrtcDestroyProgram(ctypes.byref(program))
-        return cubin
+        super().__init__(_SOURCE, "w4a4_gemm", options, _shared_bytes(bk, stages),
+                         "--dit-quant w4a4")
 
-    def launch(self, a, b, sa, sb, bias, out, m: int, n: int, kb: int,
-               geometry: tuple[int, int, int] = (0, 0, 0)) -> None:
-        values = [
-            ctypes.c_void_p(a.data_ptr()), ctypes.c_void_p(b.data_ptr()),
-            ctypes.c_void_p(sa.data_ptr()), ctypes.c_void_p(sb.data_ptr()),
-            ctypes.c_void_p(0 if bias is None else bias.data_ptr()), ctypes.c_void_p(out.data_ptr()),
-            ctypes.c_int(m), ctypes.c_int(n), ctypes.c_int(kb), ctypes.c_int(bias is not None),
-            *(ctypes.c_int(v) for v in geometry),
-        ]
-        params = (ctypes.c_void_p * len(values))(
-            *[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in values])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        self._check(self.cuda.cuLaunchKernel(self.function, n // 128, (m + 127) // 128, 1,
-                                             self.threads, 1, 1, self.shared, stream, params, None),
-                    "cuLaunchKernel")
+    def run(self, a, b, sa, sb, bias, out, m: int, n: int, kb: int,
+            geometry: tuple[int, int, int] = (0, 0, 0)) -> None:
+        self.launch((n // 128, (m + 127) // 128), self.threads,
+                    (a, b, sa, sb, bias, out, m, n, kb, bias is not None, *geometry))
 
 
 _KERNELS: dict[tuple, _Kernel] = {}
@@ -427,7 +352,7 @@ def w4a4_gemm(a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor, b_scale: 
     if m:
         if bias is not None and bias.dtype != torch.bfloat16:
             raise ValueError("w4a4_gemm: the bias must be BF16")
-        _kernel(kb * 2).launch(a, b, a_scale, b_scale, bias, out, m, n, kb)
+        _kernel(kb * 2).run(a, b, a_scale, b_scale, bias, out, m, n, kb)
     return out
 
 
@@ -458,7 +383,7 @@ def w4a4_conv_gemm(a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor,
         if bias is not None and bias.dtype != torch.bfloat16:
             raise ValueError("w4a4_conv_gemm: the bias must be BF16")
         skip = 2 * first_output * hp * wp  # pixels before this call's first frame
-        _kernel(kb * 2, im2col=True).launch(
+        _kernel(kb * 2, im2col=True).run(
             a.view(-1, cb)[skip:], b, a_scale.view(-1, cb // 128)[skip:], b_scale, bias, out,
             m, n, kb, geometry=(height, width, cb))
 

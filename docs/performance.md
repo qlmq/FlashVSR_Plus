@@ -9,10 +9,11 @@ variation is about ±5%).
 
 ## Pipeline and host memory
 
-The I/O is pipelined: the next input segment is decoded and resized on a
-background thread (kept as uint8), blending, temporal merge, color correction
-and quantization run on the GPU, and frames are piped to the encoder from
-another thread. RoPE (fused with the attention window partitioning), the
+The I/O is pipelined: the next input segment is decoded on a background thread
+(and enlarged on the GPU, see [Fewer passes over
+memory](#fewer-passes-over-memory-bit-identical)), blending, temporal merge,
+color correction and quantization run on the GPU, and frames are piped to the
+encoder from another thread. RoPE (fused with the attention window partitioning), the
 adaptive-norm modulation and the gated residuals use Triton kernels that
 reproduce PyTorch's rounding exactly, so outputs are bit-identical to the
 unfused code. `--tile` runs about 1.5 times as fast as the first tiled
@@ -243,13 +244,78 @@ Performance peaks at 9.07 instead of 10.09 GiB in use (12.5 instead of
 9.39 GiB, at the same speed (1.922 / 1.919 → 1.915 / 1.917 and 7.400 /
 7.367 → 7.379 / 7.397 fps, 181 frames) and with the same output.
 
-For the two allocator fixes above, `--benchmark` speed is unchanged (4K Balanced 1.526 / 1.526 → 1.528 / 1.517
+For the two allocator fixes of [Reserved VRAM on long
+runs](#reserved-vram-on-long-runs), `--benchmark` speed is unchanged (4K Balanced 1.526 / 1.526 → 1.528 / 1.517
 fps, Performance 2.041 / 2.056 → 2.050 / 2.047, FHD Performance 6.73 → 6.72,
 FHD Quality 3.238 / 3.237 → 3.233 / 3.246, two back-to-back runs, 90 / 61
 frames; Performance still with 4 resident decoder sub-tiles in both). Keeping the LQ projection's causal
 caches in place as well saved another 0.14 GiB on 4K Balanced but cost
 4K Performance 1 GiB (tiles restore them every chunk anyway), so it was left
 out.
+
+### Fewer passes over memory (bit-identical)
+
+Most of what is left beside the matrix multiplications is reading and writing
+large tensors. These changes do the same arithmetic in fewer passes, or move
+less data. The output is unchanged: the FFV1 MD5 of every built-in preset
+(61 frames, 16:9 and 4:3, 8 and 10 bit) matches the code before.
+
+- **The input is enlarged on the GPU.** PIL used to resize every frame to the
+  output size on the CPU; the result (25 MB per 4K frame, 50 MB with 10-bit
+  input) waited in RAM and was uploaded again for every tile, decoder
+  sub-tile and color reference, 1 to 2 GB per 16 frames. Now the decoded
+  frames are kept, and each use uploads only the source pixels of its region
+  and enlarges them in one kernel that repeats PIL's BICUBIC arithmetic
+  exactly (`inference/preprocessing/gpu_resize.py`). Inputs that must be
+  shrunk still go through PIL.
+- **One pass per Linear input of the DiT** (without `--fast-norm`: the Quality
+  and Balanced presets). A residual addition, LayerNorm, the modulation and,
+  with `--dit-quant int8`, comfy-kitchen's rotation and quantization were four
+  to five passes over the token tensor. One CUDA kernel now does all of it
+  with the same operations in the same order (`models/row_quant.py`): 5.4 →
+  2.2 ms for the FFN input of a full 4K frame. GELU + quantization of the
+  FFN's hidden layer takes 1.4 instead of 2.8 ms per 32768 tokens. The FFN's
+  gated residual is added by the next block while it reads its input (all
+  presets).
+- **KV cache**: with `--kv-prefetch` the host cache goes straight to its place
+  in front of the layer's new keys and values, and the next cache is copied to
+  the host from there, without the two copies inside the GPU. 0.75 GiB less
+  VRAM in use at 4K full frame.
+- The Q/K RMSNorm runs inside the RoPE kernel without `--fast-norm` too, and
+  the RoPE kernel reads small per-axis tables (0.4 MB) instead of per-token
+  ones (270 MB): 2.7 → 2.0 ms per call for both.
+- Decoded tiles are blended in one pass over their FP16 frames (5.6 → 2.3 ms
+  per four 4K frames with one tile in four sub-tiles, 8.6 → 3.6 ms with three
+  tiles), and the color correction's last stage writes the integer frames
+  (21.3 → 12.5 ms).
+- The INT8 LQ projection copies its im2col rows in 8-byte units (10 to 25%
+  off the projection), the block-sparse attention's output is reordered in one
+  copy, and without tiles the latents wait on the GPU.
+
+`--benchmark`, 90 frames (FHD: 150 frames of a 720p source), two back-to-back
+runs each:
+
+| Preset | Before (fps) | After (fps) | Change | VRAM in use (GiB) | RAM peak (GiB) |
+|---|---|---|---|---|---|
+| 4K: Quality | 1.018 / 1.018 | 1.053 / 1.053 | +3.4% | 7.87 → 7.03 | 27.2 → 26.1 |
+| 4K: Balanced | 1.753 / 1.753 | 1.892 / 1.892 | +7.9% | 9.49 → 8.49 | 24.7 → 23.6 |
+| 4K: Balanced, 540p 10-bit source | 1.690 / 1.703 | 1.886 / 1.890 | +11.3% | 9.49 → 8.49 | 26.2 → 23.4 |
+| 4K: Performance | 2.233 / 2.234 | 2.375 / 2.375 | +6.3% | 7.18 → 6.83 | 21.1 → 19.9 |
+| 4K: Fastest | 2.921 / 2.914 | 3.142 / 3.149 | +7.8% | 8.04 → 7.50 | 18.2 → 17.0 |
+| 4K: Balanced, 4:3 source | 2.104 / 2.100 | 2.254 / 2.253 | +7.2% | 9.22 → 8.46 | 20.2 → 19.3 |
+| 4K: Performance, 4:3 source | 2.939 / 2.952 | 3.143 / 3.137 | +6.6% | 5.87 → 5.60 | 16.5 → 15.6 |
+| FHD: Quality | 3.807 / 3.820 | 4.146 / 4.154 | +8.8% | 9.74 → 9.81 | 11.6 → 9.7 |
+| FHD: Balanced | 6.885 / 6.875 | 7.796 / 7.789 | +13.3% | 8.04 → 7.97 | 7.5 → 7.0 |
+| FHD: Performance | 8.462 / 8.489 | 9.240 / 9.309 | +9.4% | 7.79 → 7.73 | 6.5 → 6.2 |
+| FHD: Fastest | 10.501 / 10.520 | 11.844 / 11.792 | +12.4% | 5.36 → 5.36 | 6.5 → 6.2 |
+
+With AV1 NVENC, 361 frames of a 960x540 10-bit source: `4K: Balanced` 1.793 →
+1.940 fps, GPU memory 14.2 → 13.5 GiB, steady over the run.
+
+PyTorch's LayerNorm and comfy-kitchen's quantizer do not document their order
+of operations, and Pillow may change its resize. So each of these kernels
+compares itself with the original once per job and input kind; if an update
+changes the original, a warning is printed and the original code runs.
 
 ## Precision options
 
@@ -581,3 +647,10 @@ cuBLAS); NVIDIA flashdreams' Triton block-sparse attention instead of
 `block_sparse_attn` (about 1.9 times slower on an RTX 4070 Ti Super); and a
 rank-32 low-rank branch for W4A4 (about 1 dB better per layer, but an extra
 pass over every activation).
+
+And without benefit (2026-12): a hand-written CUDA version of the
+`sage_block_sparse` kernel (bit-identical, 305 to 315 ms per sparse 4K layer
+against Triton's 313; the Triton kernel reaches about 65% of the tensor cores'
+peak, the rest goes to the softmax between the multiplications); moving the
+decoder's temporal memories out and in at the same time (the PCIe copies of
+both directions share one engine: 59 ms together, 59 ms one after the other).

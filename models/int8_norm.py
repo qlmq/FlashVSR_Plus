@@ -462,6 +462,45 @@ def _probe(block, bits: int) -> str | None:
     return None
 
 
+@torch.no_grad()
+def enable_exact_int8_inputs(dit: torch.nn.Module) -> bool:
+    """Let the INT8 Linear layers of every DiT block take activations that
+    models.row_quant has quantized (with comfy-kitchen's exact bits), so that
+    residuals, LayerNorm, modulation and quantization run in one pass. Off
+    (False) when a layer does not qualify or the direct GEMM does not
+    reproduce ``int8_linear``."""
+    from .fast_paths import Int8Linear, QuantizedGeluFfn
+
+    blocks = list(getattr(dit, "blocks", ()))
+
+    def layers(block):
+        ffn = block.ffn
+        return (getattr(block.self_attn, "qkv_fused", None), block.cross_attn.q,
+                *((ffn.up, ffn.down) if isinstance(ffn, QuantizedGeluFfn) else (None,)))
+
+    if not blocks or not all(
+        isinstance(layer, Int8Linear) and layer.convrot and layer.out_dtype == torch.bfloat16
+        for block in blocks for layer in layers(block)
+    ):
+        return False
+    try:
+        from comfy_kitchen.backends import cuda as ckc
+
+        generator = torch.Generator(device=blocks[0].cross_attn.q.weight_int8.device).manual_seed(0)
+        for layer in layers(blocks[0]):
+            x = torch.randn(64, layer.in_features, device=generator.device, generator=generator)
+            x = x.to(layer.out_dtype)
+            activation = Int8Activation(*ckc.quantize_int8_rowwise_convrot64(x, GROUP), x.shape)
+            if not torch.equal(layer(activation), layer(x)):
+                return False
+    except Exception:  # private comfy-kitchen API: be defensive
+        return False
+    for block in blocks:
+        block.exact_int8_inputs = True
+        block.ffn.exact_gelu_quantize = True
+    return True
+
+
 def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
     """Fuse LayerNorm (+modulation) into the INT8 quantizer of every DiT block
     whose Linear layers are INT8. Returns None, or why it is not available."""
@@ -510,6 +549,7 @@ def enable_int8_layernorm_fusion(dit: torch.nn.Module) -> str | None:
 
 
 __all__ = [
-    "Int4Activation", "Int8Activation", "quantize_rows_int4", "enable_int8_layernorm_fusion", "int8_gemm", "quantize_gelu",
+    "Int4Activation", "Int8Activation", "quantize_rows_int4", "enable_exact_int8_inputs",
+    "enable_int8_layernorm_fusion", "int8_gemm", "quantize_gelu",
     "quantize_layernorm",
 ]

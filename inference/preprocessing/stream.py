@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import torch
 
+from .gpu_resize import SourceFrames
 from .padding import target_frame_count
 
 
@@ -61,7 +62,13 @@ class TemporalVideoStream:
             first = self.source_frames == 0
             self.source_frames += value.shape[2]
             self.last_frame = value[:, :, -1:].clone()
-            if self.repeat_factor == 1:
+            if isinstance(value, SourceFrames):
+                # The decoded frames themselves (references, no pixels).
+                if self.repeat_factor != 1 and first:
+                    self._append(value[:, :, :1])
+                    value = value[:, :, 1:]
+                expanded = value.repeat_interleave(self.repeat_factor, dim=2)
+            elif self.repeat_factor == 1:
                 # Keep the prefetch thread's (numpy-owned) array as the
                 # segment. Copying it here instead lowered the Windows process
                 # peak by about 0.4 GiB RSS / 0.7 GiB private at 4K but cost
@@ -98,22 +105,10 @@ class TemporalVideoStream:
         """Frames ``[start, stop)``. With ``copy`` False a window inside one
         buffered segment is returned as a view of it (read-only; it keeps the
         segment alive until dropped) instead of a copy."""
-        self.ensure(stop)
-        if start < self.offset or stop <= start:
-            raise ValueError("Requested frames have already been released or window is empty")
-        pieces = []
-        position = self.offset
-        for segment in self.segments:
-            length = segment.shape[2]
-            low, high = max(start, position), min(stop, position + length)
-            if low < high:
-                pieces.append(segment[:, :, low - position:high - position])
-            position += length
-            if position >= stop:
-                break
-        missing = stop - start - sum(piece.shape[2] for piece in pieces)
-        if missing:
-            pieces.append(self.last_frame.repeat(1, 1, missing, 1, 1))
+        window = self.lazy_window(start, stop)
+        pieces = window.pieces
+        if isinstance(pieces[0], SourceFrames):
+            return window.materialize()
         if len(pieces) == 1:
             return pieces[0].clone() if copy else pieces[0]
         return torch.cat(pieces, dim=2)
@@ -210,6 +205,33 @@ class LazyWindow:
             ranges[dim] = (low + start, low + max(start, stop))
         return LazyWindow(self.pieces, self.height, self.width, ranges[2], ranges[3], ranges[4])
 
+    def _selected(self) -> list:
+        """The pieces cut to the window's frame range."""
+        (f0, f1), selected, position = self.frames, [], 0
+        for piece in self.pieces:
+            length = piece.shape[2]
+            low, high = max(f0, position), min(f1, position + length)
+            if low < high:
+                selected.append(piece[:, :, low - position:high - position])
+            position += length
+            if position >= f1:
+                break
+        return selected
+
+    def to_device(self, device, dtype: torch.dtype) -> torch.Tensor | None:
+        """The window normalized to [-1, 1] on a CUDA ``device``, when its
+        frames are SourceFrames that the GPU can resize; else None."""
+        pieces = self._selected()
+        if (
+            torch.device(device).type != "cuda" or not pieces
+            or not all(isinstance(piece, SourceFrames) for piece in pieces)
+        ):
+            return None
+        if self.rows[0] >= self.height or self.cols[0] >= self.width:
+            raise ValueError("LazyWindow crop starts in the padding")
+        frames = [frame for piece in pieces for frame in piece.frames]
+        return pieces[0].resize.region(frames, self.rows, self.cols, device, dtype)
+
     def copy_into(self, out: torch.Tensor) -> torch.Tensor:
         if tuple(out.shape) != tuple(self.shape):
             raise ValueError(f"LazyWindow of {tuple(self.shape)} into {tuple(out.shape)}")
@@ -218,18 +240,15 @@ class LazyWindow:
             raise ValueError("LazyWindow crop starts in the padding")
         rows = min(r1, self.height) - r0
         cols = min(c1, self.width) - c0
-        written = position = 0
-        for piece in self.pieces:
-            length = piece.shape[2]
-            low, high = max(f0, position), min(f1, position + length)
-            if low < high:
-                out[:, :, written:written + high - low, :rows, :cols].copy_(
-                    piece[:, :, low - position:high - position, r0:r0 + rows, c0:c0 + cols]
-                )
-                written += high - low
-            position += length
-            if position >= f1:
-                break
+        written = 0
+        for piece in self._selected():
+            if isinstance(piece, SourceFrames):
+                piece = piece.materialize()
+            count = piece.shape[2]
+            out[:, :, written:written + count, :rows, :cols].copy_(
+                piece[..., r0:r0 + rows, c0:c0 + cols]
+            )
+            written += count
         if written != f1 - f0:
             raise RuntimeError("LazyWindow frames are not buffered")
         # Edge padding as torch.cat of the expanded last row, then column.

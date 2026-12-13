@@ -237,10 +237,14 @@ class Int8ConvNormAct:
         _quantize_pad_kernel[(triton.cdiv(n_padded, block),)](
             x, inverse, amax, padded, n_padded, height, width,
             C=channels, SMOOTH=smooth, BLOCK=block, enable_fp_fusion=False)
-        st = padded.stride()
+        # The im2col copy moves 8 channels as one INT64 element: a byte at a
+        # time it reaches half the memory bandwidth.
+        unit = torch.int64 if channels % 8 == 0 else torch.int8
+        wide = padded.view(unit)
+        st = wide.stride()
         # [output frame, row, column, time tap, kernel row, kernel column, channel]
-        patches = padded.as_strided(
-            (outputs, height, width, 4, 3, 3, channels),
+        patches = wide.as_strided(
+            (outputs, height, width, 4, 3, 3, wide.shape[-1]),
             (2 * st[0], st[1], st[2], st[0], st[1], st[2], st[3]),
         ).flatten(0, 1)
         out_channels = self.weight_t.shape[1]
@@ -252,8 +256,9 @@ class Int8ConvNormAct:
         for start in range(0, patches.shape[0], lines_per_gemm):
             lines = patches[start:start + lines_per_gemm]
             count = lines.shape[0] * width
-            columns = _scratch("im2col", lines.shape, torch.int8, x.device)
+            columns = _scratch("im2col", lines.shape, unit, x.device)
             columns.copy_(lines)
+            columns = columns.view(torch.int8)
             accum = _scratch("accum", (count, out_channels), torch.int32, x.device)
             torch._int_mm(columns.view(count, -1), self.weight_t, out=accum)
             _epilogue_kernel[(count,)](

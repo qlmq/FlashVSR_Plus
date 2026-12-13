@@ -61,6 +61,12 @@ def lq_to(value: torch.Tensor, *, device, dtype: torch.dtype) -> torch.Tensor:
     which rounds differently from the CPU loader; tensor division is IEEE
     exact, so the result is bit-identical to loading floats up front.
     """
+    to_device = getattr(value, "to_device", None)
+    if to_device is not None:
+        # A LazyWindow over source frames: resized and normalized on the GPU.
+        resized = to_device(device, dtype)
+        if resized is not None:
+            return resized
     value = _upload(value, device)
     if value.dtype == torch.uint8:
         value = value.to(device=device).float()
@@ -568,6 +574,7 @@ def iter_lq_video(
     request: InferenceRequest, *, chunk_frames: int, stream: bool = True,
     first_chunk_frames: int | None = None,
     as_uint8: bool = False,
+    resize_device=None,
 ):
     """Yield bounded ``[1,3,F,H,W]`` CPU windows from a video file.
 
@@ -579,6 +586,10 @@ def iter_lq_video(
     ``as_uint8`` yields decoded file frames compactly (4x less RAM than
     float32): uint8, or float16 in [-1, 1] with ``request.input_depth`` 16.
     Convert them with :func:`lq_to`. Tensor inputs are always yielded as float.
+    With a CUDA ``resize_device`` (and ``stream`` and ``as_uint8``), frames
+    that need no shrinking are yielded as decoded, in a
+    ``gpu_resize.SourceFrames`` standing for the same window, for
+    TemporalVideoStream: :func:`lq_to` then resizes them on the GPU.
     """
     request.validate()
     if chunk_frames <= 0:
@@ -612,26 +623,68 @@ def iter_lq_video(
     frames = iter_rgb_frames(path, probe, request.max_frames, request.input_depth)
     count = 0
     batch = []
+    to_gpu = None
+
+    def window(batch):
+        if to_gpu is not None:
+            return to_gpu(batch)
+        return _frames_to_tensor(
+            batch, request, stream=stream, as_uint8=as_uint8, pixel_aspect=aspect
+        )
+
     try:
         for frame in frames:
+            if not count and resize_device is not None and stream and as_uint8:
+                to_gpu = _source_windows(frame, request, aspect, torch.device(resize_device))
             count += 1
             batch.append(frame)
             if len(batch) == window_size:
-                value = _frames_to_tensor(
-                    batch, request, stream=stream, as_uint8=as_uint8, pixel_aspect=aspect
-                )
+                value = window(batch)
                 batch.clear()
                 yield value
                 del value
                 window_size = chunk_frames
         if batch:
-            yield _frames_to_tensor(
-                batch, request, stream=stream, as_uint8=as_uint8, pixel_aspect=aspect
-            )
+            yield window(batch)
         if not count:
             raise ValueError(f"No frames decoded from: {request.input_path}")
     finally:
         frames.close()
+
+
+def _source_windows(frame, request, pixel_aspect: float, device: torch.device):
+    """A function turning decoded frames like ``frame`` into SourceFrames, or
+    None when they must be resized on the CPU (no output size, shrinking)."""
+    if device.type != "cuda" or request.height is None or request.width is None:
+        return None
+    if torch.cuda.get_device_capability(device) < (8, 0):
+        return None
+    height, width = frame.shape[:2]
+    target = (request.height, request.width)
+    box = None
+    if request.crop_size is not None or (height, width) != target:
+        crop_height, crop_width = request.crop_size or target
+        box = _crop_box(width, height, crop_width, crop_height, pixel_aspect)
+    left, top, right, bottom = box or (0, 0, width, height)
+    source = (bottom - top, right - left)
+    if source[0] > target[0] or source[1] > target[1]:
+        return None
+    from .gpu_resize import FrameResize, SourceFrames
+
+    def on_cpu(frames) -> torch.Tensor:
+        # The crop is done; crop_size = the source size makes these keep it all.
+        if frames[0].dtype != np.uint8:
+            planes = high_depth_to_planes(frames, *target, crop_size=source)
+            return torch.from_numpy(planes).unsqueeze(0)
+        array = pil_center_crop_resize(
+            np.stack(frames), *target, resample=Image.Resampling.BICUBIC, crop_size=source,
+        )
+        return torch.from_numpy(np.ascontiguousarray(array.transpose(3, 0, 1, 2))).unsqueeze(0)
+
+    resize = FrameResize(source, target, frame.dtype != np.uint8, on_cpu)
+    return lambda frames: SourceFrames(
+        [value[top:bottom, left:right] for value in frames], resize
+    )
 
 
 def _frames_to_tensor(frames, request, *, stream, as_uint8=False, pixel_aspect=1.0):

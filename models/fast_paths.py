@@ -20,6 +20,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from . import fused_ops
 from .strict import fell_back
 
 try:
@@ -56,13 +57,15 @@ if triton is not None:
 
 
 def rms_row_scale(norm, x: torch.Tensor) -> torch.Tensor | None:
-    """The per-row ``rsqrt(mean(x^2) + eps)`` of the --fast-norm RMSNorm, for
-    kernels that apply the norm while reading ``x`` (same values as
-    ``norm(x)``). None unless --fast-norm is on and ``x`` is supported."""
+    """The per-row ``rsqrt(mean(x^2) + eps)`` of ``norm`` (an RMSNorm, fast or
+    not), for kernels that apply the norm while reading ``x`` (same values as
+    ``norm(x)``). None when ``x`` is not supported."""
     from .attention import RMSNorm
 
+    if RMSNorm.forward is not _fast_rmsnorm_forward:
+        return fused_ops.rms_row_scale(x, norm.weight, norm.eps)
     if (
-        triton is None or RMSNorm.forward is not _fast_rmsnorm_forward or not x.is_cuda
+        triton is None or not x.is_cuda
         or x.dtype not in (torch.bfloat16, torch.float16) or norm.weight.dtype != x.dtype
         or x.ndim != 3 or x.stride(-1) != 1 or x.shape[-1] > 16384
     ):
@@ -347,6 +350,9 @@ class QuantizedGeluFfn(nn.Module):
     # Set by int8_norm.enable_int8_layernorm_fusion (--fast-norm): GELU,
     # rotation and quantization in one Triton kernel (int8_norm.quantize_gelu).
     fused_gelu_quantize = False
+    # Set by int8_norm.enable_exact_int8_inputs: the same bits as
+    # comfy-kitchen's own GELU + quantization, in half the time.
+    exact_gelu_quantize = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hidden = self.up(x)
@@ -354,6 +360,13 @@ class QuantizedGeluFfn(nn.Module):
             from .int8_norm import quantize_gelu
 
             activation = quantize_gelu(hidden)
+            if activation is not None:
+                del hidden
+                return self.down(activation)
+        elif self.exact_gelu_quantize:
+            from .row_quant import quantize_rows
+
+            activation = quantize_rows(hidden, "gelu_tanh")
             if activation is not None:
                 del hidden
                 return self.down(activation)
@@ -403,6 +416,9 @@ def convert_dit_linears_to_int8(dit: nn.Module) -> int:
             # Q, K and V read the same input: one rotation + quantization and
             # one GEMM instead of three (bit-identical).
             attention.qkv_fused = fuse_int8_linears(projections)
+    from .int8_norm import enable_exact_int8_inputs
+
+    enable_exact_int8_inputs(dit)
     return converted
 
 

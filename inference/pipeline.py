@@ -98,6 +98,7 @@ class FlashVSRInferencePipeline:
                 iter_lq_video(
                     request, chunk_frames=chunk_frames,
                     first_chunk_frames=chunk_frames + 1, as_uint8=True,
+                    resize_device=self.config.device,
                 ),
                 self.config.temporal_compression,
                 TEMPORAL_DOWNSAMPLE,
@@ -416,7 +417,7 @@ def open_tiled_input(config: InferenceConfig, request: InferenceRequest) -> Pref
     return PrefetchIterator(
         iter_lq_video(
             request, chunk_frames=chunk_frames,
-            first_chunk_frames=chunk_frames + 1, as_uint8=True,
+            first_chunk_frames=chunk_frames + 1, as_uint8=True, resize_device=config.device,
         ),
         depth=1,
     )

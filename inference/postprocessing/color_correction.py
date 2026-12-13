@@ -77,9 +77,11 @@ if triton is not None:
         frames, H, W,
         in_s0, in_s1, in_s2, in_s3, sty_s0, sty_s1, sty_s2, sty_s3,
         org_s0, org_s1, org_s2, org_s3, res_s0, res_s1, res_s2, res_s3,
-        R, FINAL: tl.constexpr, BH: tl.constexpr, BW: tl.constexpr,
+        R, FINAL: tl.constexpr, BH: tl.constexpr, BW: tl.constexpr, LEVELS: tl.constexpr,
     ):
         """One blur level of content and style planes; FINAL also combines.
+        With LEVELS (255 or 65535) FINAL writes integer ``[F,H,W,3]`` frames,
+        rounded like inference.output.quantize_frames.
 
         Planes are indexed like ``[B,3,F,H,W]`` (only H and W need to be
         contiguous): the inputs of the first level are the caller's tensors,
@@ -100,8 +102,15 @@ if triton is not None:
             value = tl.load(org + rows * org_s3 + cols, mask=mask).to(tl.float32)
             value = (value - low_c) + low_s
             value = tl.clamp(value, -1.0, 1.0, propagate_nan=tl.PropagateNan.ALL)
-            res = result + b.to(tl.int64) * res_s0 + c * res_s1 + f * res_s2
-            tl.store(res + rows * res_s3 + cols, value.to(result.dtype.element_ty), mask=mask)
+            if LEVELS:
+                value = tl.clamp((value + 1.0) * 0.5, 0.0, 1.0)
+                value = tl.extra.cuda.libdevice.rint(value * LEVELS)
+                pixel = (f.to(tl.int64) * H + rows) * W + cols
+                tl.store(result + pixel * 3 + c, value.to(tl.int32).to(result.dtype.element_ty),
+                         mask=mask)
+            else:
+                res = result + b.to(tl.int64) * res_s0 + c * res_s1 + f * res_s2
+                tl.store(res + rows * res_s3 + cols, value.to(result.dtype.element_ty), mask=mask)
         else:
             tl.store(content_out + own, low_c, mask=mask)
             tl.store(style_out + own, low_s, mask=mask)
@@ -112,13 +121,15 @@ def _planes_ok(value: torch.Tensor) -> bool:
 
 
 def _wavelet_correct_triton(
-    content: torch.Tensor, style: torch.Tensor, levels: int, out: torch.Tensor
+    content: torch.Tensor, style: torch.Tensor, levels: int, out: torch.Tensor,
+    quantize_levels: int = 0,
 ) -> None:
     """``out = clamp(content - low(content) + low(style), -1, 1)`` per plane.
 
     ``content`` / ``style``: ``[B,3,F,H,W]`` with contiguous planes (any
     float dtype; computed in float32 like the eager path). ``out``: same
-    shape, contiguous planes.
+    shape, contiguous planes; or integer frames ``[F,H,W,3]`` (batch 1) with
+    ``quantize_levels`` 255 / 65535.
     """
     batch, channels, frames, height, width = content.shape
     BH, BW = 8, 128
@@ -144,8 +155,9 @@ def _wavelet_correct_triton(
             content_in.stride(0), content_in.stride(1), content_in.stride(2), content_in.stride(3),
             style_in.stride(0), style_in.stride(1), style_in.stride(2), style_in.stride(3),
             content.stride(0), content.stride(1), content.stride(2), content.stride(3),
-            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-            R=2**level, FINAL=final, BH=BH, BW=BW, num_warps=4, enable_fp_fusion=False,
+            *(out.stride(dim) for dim in range(4)),
+            R=2**level, FINAL=final, BH=BH, BW=BW, LEVELS=quantize_levels if final else 0,
+            num_warps=4, enable_fp_fusion=False,
         )
         content_in, style_in = content_out, style_out
 
@@ -161,6 +173,42 @@ class WaveletColorCorrector:
         self.levels = levels
         self.chunk_size = chunk_size
 
+    @staticmethod
+    def _fused_inputs(generated: torch.Tensor, reference: torch.Tensor) -> bool:
+        return (
+            triton is not None and _planes_ok(generated) and _planes_ok(reference)
+            and reference.device == generated.device
+            and generated.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and reference.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        )
+
+    @torch.no_grad()
+    def to_frames(
+        self, generated: torch.Tensor, reference: torch.Tensor, depth: int
+    ) -> torch.Tensor | None:
+        """``quantize_frames(self(generated, reference), depth=depth)`` for a
+        float32 ``[1,3,F,H,W]`` video without the corrected float video in
+        between (bit-identical); None when the fused kernel cannot run."""
+        if (
+            generated.shape != reference.shape or generated.shape[:2] != (1, 3)
+            or generated.dtype != torch.float32 or depth not in (8, 16)
+            or not self._fused_inputs(generated, reference)
+        ):
+            fell_back("wavelet color correction + quantization", generated)
+            return None
+        _, _, count, height, width = generated.shape
+        frames = torch.empty(
+            (count, height, width, 3), device=generated.device,
+            dtype=torch.uint8 if depth == 8 else torch.uint16,
+        )
+        for start in range(0, count, self.chunk_size):
+            stop = min(start + self.chunk_size, count)
+            _wavelet_correct_triton(
+                generated[:, :, start:stop], reference[:, :, start:stop], self.levels,
+                frames[start:stop], quantize_levels=255 if depth == 8 else 65535,
+            )
+        return frames
+
     @torch.no_grad()
     def __call__(self, generated: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
         if generated.ndim != 5 or reference.ndim != 5:
@@ -175,12 +223,7 @@ class WaveletColorCorrector:
 
         output_dtype = generated.dtype
         corrected_video = torch.empty_like(generated, memory_format=torch.contiguous_format)
-        if (
-            triton is not None and _planes_ok(generated) and _planes_ok(reference)
-            and reference.device == generated.device and _planes_ok(corrected_video)
-            and generated.dtype in (torch.float32, torch.float16, torch.bfloat16)
-            and reference.dtype in (torch.float32, torch.float16, torch.bfloat16)
-        ):
+        if self._fused_inputs(generated, reference) and _planes_ok(corrected_video):
             # Bit-identical to the loop below, about 3x faster (memory bound).
             for start in range(0, generated.shape[2], self.chunk_size):
                 stop = min(start + self.chunk_size, generated.shape[2])

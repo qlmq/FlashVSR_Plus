@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): fused modulation / gated residual, FFN token
-#   slabs written in place, LayerNorm fused into the INT8 activation quantizer.
+#   slabs, residuals + LayerNorm + modulation (+ INT8 quantization) of each Linear input in one pass.
 from __future__ import annotations
 
 import torch
@@ -7,12 +7,40 @@ import torch.nn as nn
 
 from .attention import AttentionRuntime, CrossAttention, build_self_attention
 from .config import AttentionConfig
-from . import fused_ops
+from . import fused_ops, row_quant
 from .int8_norm import quantize_layernorm
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return x * (1 + scale) + shift
+
+
+class PendingResidual:
+    """``x + gate * y`` left to whoever reads it, as consecutive token slabs
+    of ``x`` and ``y``. :meth:`take` hands the tensors over, so that holding
+    this object does not keep them alive."""
+
+    def __init__(self, bases: list, gate: torch.Tensor, values: list):
+        self.bases, self.gate, self.values = bases, gate, values
+
+    def take(self) -> tuple[list, torch.Tensor, list]:
+        taken = self.bases, self.gate, self.values
+        self.bases = self.values = None
+        return taken
+
+    def resolve(self) -> torch.Tensor:
+        bases, gate, values = self.take()
+        if len(bases) == 1:
+            return fused_ops.gated_residual(bases[0], gate, values[0])
+        tokens = sum(base.shape[1] for base in bases)
+        out = torch.empty((bases[0].shape[0], tokens, bases[0].shape[2]),
+                          dtype=bases[0].dtype, device=bases[0].device)
+        start = 0
+        for base, value in zip(bases, values):
+            stop = start + base.shape[1]
+            fused_ops.gated_residual(base, gate, value, out=out[:, start:stop])
+            start = stop
+        return out
 
 
 class DiTBlock(nn.Module):
@@ -54,17 +82,83 @@ class DiTBlock(nn.Module):
         ffn_output = self.ffn(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x + gate_mlp * ffn_output
 
+    # Set by the quantization setup: every Linear fed by _linear_input takes
+    # an int8_norm.Int8Activation (--dit-quant int8, see
+    # int8_norm.enable_exact_int8_inputs).
+    exact_int8_inputs = False
+
+    def _linear_input(self, x, norm, shift=None, scale=None, *, residual=None, gate=None):
+        """``(total, norm(total) * (1 + scale) + shift)`` for the next Linear,
+        where ``total`` is ``x``, ``x + residual`` or ``x + gate * residual``.
+
+        The second value is already quantized when the Linear layers are INT8
+        / INT4. One pass where possible: with --fast-norm in the quantizers of
+        models.int8_norm, else in models.row_quant with the exact bits of the
+        separate steps below. ``x`` and ``residual`` may be lists of
+        consecutive token slabs.
+        """
+        slabs = isinstance(x, (list, tuple))
+        if slabs and len(x) == 1:
+            x, residual, slabs = x[0], residual[0], False
+        first = x[0] if slabs else x
+        tokens = sum(part.shape[1] for part in x) if slabs else x.shape[1]
+        total = None if residual is None else torch.empty(
+            (first.shape[0], tokens, first.shape[2]), dtype=first.dtype, device=first.device)
+        if getattr(self, "int8_layernorm_fusion", False):
+            result = None if slabs else quantize_layernorm(
+                x, norm, shift, scale, residual=residual, gate=gate, out=total,
+                bits=getattr(self, "quant_bits", 8),  # 4 with --dit-quant w4a4
+            )
+        else:
+            result = row_quant.layernorm(
+                x, norm, shift, scale, residual=residual, gate=gate, out=total,
+                quantize=self.exact_int8_inputs,
+            )
+        if result is not None:
+            return (x if total is None else total), result
+        if residual is None:
+            total = x
+        elif slabs:
+            start = 0
+            for part, addend in zip(x, residual):
+                slab = total[:, start:start + part.shape[1]]
+                if gate is None:
+                    torch.add(part, addend, out=slab)
+                else:
+                    fused_ops.gated_residual(part, gate, addend, out=slab)
+                start += part.shape[1]
+        else:
+            del total
+            total = x + residual if gate is None else fused_ops.gated_residual(x, gate, residual)
+        if residual is not None and getattr(self, "int8_layernorm_fusion", False):
+            # The fused quantizer took the sum apart only.
+            result = quantize_layernorm(total, norm, shift, scale, bits=getattr(self, "quant_bits", 8))
+            if result is not None:
+                return total, result
+        value = norm(total)
+        if shift is not None:
+            value = fused_ops.modulate(value, shift, scale)
+        return total, value
+
     def forward_stream(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | PendingResidual,
         context: torch.Tensor,
         time_modulation: torch.Tensor,
         runtime: AttentionRuntime,
         context_mask: torch.Tensor | None = None,
+        *,
+        defer_residual: bool = False,
     ) -> tuple[
-        torch.Tensor,
+        torch.Tensor | PendingResidual,
         tuple[torch.Tensor, torch.Tensor] | None,
     ]:
+        """One block of the streaming DiT: ``(x, next KV cache)``.
+
+        With ``defer_residual`` the final ``x + gate * ffn`` is returned as a
+        PendingResidual, which the next block adds while normalizing its input
+        (the same roundings, one pass less).
+        """
         # The DiT passes the same time_modulation object for the whole job
         # (see FlashVSRDiT.forward_stream): add the block's modulation once.
         cached_mod = getattr(self, "_modulation_cache", None)
@@ -77,13 +171,14 @@ class DiTBlock(nn.Module):
             ).chunk(6, dim=1)
             self._modulation_cache = (time_modulation, chunks)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = chunks
-        # --fast-norm with --dit-quant int8: LayerNorm + modulation run inside the INT8
-        # quantizer of the following Linear (models.int8_norm).
-        fuse = getattr(self, "int8_layernorm_fusion", False)
-        bits = getattr(self, "quant_bits", 8)  # 4 with --dit-quant w4a4
-        attention_input = (
-            fuse and quantize_layernorm(x, self.norm1, shift_msa, scale_msa, bits=bits)
-        ) or fused_ops.modulate(self.norm1(x), shift_msa, scale_msa)
+        if isinstance(x, PendingResidual):
+            bases, gate, values = x.take()
+            x, attention_input = self._linear_input(
+                bases, self.norm1, shift_msa, scale_msa, residual=values, gate=gate
+            )
+            del bases, values
+        else:
+            x, attention_input = self._linear_input(x, self.norm1, shift_msa, scale_msa)
         if hasattr(self.self_attn, "forward_stream"):
             attention_output, next_cache = self.self_attn.forward_stream(
                 attention_input, runtime
@@ -91,83 +186,43 @@ class DiTBlock(nn.Module):
         else:
             attention_output = self.self_attn(attention_input, runtime)
             next_cache = None
-        cross_input = None
-        if fuse:
-            # The gated self-attention residual is added inside the
-            # cross-attention input's LayerNorm + INT8 quantizer (same bits
-            # as fused_ops.gated_residual).
-            summed = torch.empty_like(x)
-            cross_input = quantize_layernorm(
-                x, self.norm3, residual=attention_output, gate=gate_msa, out=summed, bits=bits
-            )
-            if cross_input is not None:
-                x = summed
-            del summed
-        if cross_input is None:
-            x = fused_ops.gated_residual(x, gate_msa, attention_output)
-            cross_input = (fuse and quantize_layernorm(x, self.norm3, bits=bits)) or self.norm3(x)
+        del attention_input
+        x, cross_input = self._linear_input(
+            x, self.norm3, residual=attention_output, gate=gate_msa
+        )
         del attention_output
         cross = self.cross_attn(cross_input, context, context_mask)
         del cross_input
+        # The FFN expansion (8960 channels in Wan/FlashVSR+) is the largest
+        # transient in long-sequence stream inference: with
+        # stream_ffn_chunk_tokens, token slabs run one after another, which
+        # bounds it to [chunk_tokens, ffn_dim]. Numerically the same.
+        tokens = x.shape[1]
         chunk_tokens = runtime.stream_ffn_chunk_tokens
-        chunked = chunk_tokens is not None and x.shape[1] > chunk_tokens
-        if fuse and not chunked:
-            # The cross-attention residual is added inside the FFN input's
-            # LayerNorm + INT8 quantizer (same bits as ``x + cross``).
-            summed = torch.empty_like(x)
-            activation = quantize_layernorm(
-                x, self.norm2, shift_mlp, scale_mlp, residual=cross, out=summed, bits=bits
+        if chunk_tokens is None or tokens <= chunk_tokens:
+            chunk_tokens = tokens
+        output = None if defer_residual or chunk_tokens == tokens else torch.empty_like(x)
+        bases, values = [], []
+        for start in range(0, tokens, chunk_tokens):
+            stop = min(start + chunk_tokens, tokens)
+            base, ffn_input = self._linear_input(
+                x[:, start:stop], self.norm2, shift_mlp, scale_mlp, residual=cross[:, start:stop]
             )
-            if activation is not None:
-                del cross
-                return fused_ops.gated_residual(summed, gate_mlp, self.ffn(activation)), next_cache
-        if fuse and chunked:
-            summed = torch.empty_like(x)
-            output = torch.empty_like(x)
-            for start in range(0, x.shape[1], chunk_tokens):
-                stop = min(start + chunk_tokens, x.shape[1])
-                slab = summed[:, start:stop]
-                activation = quantize_layernorm(
-                    x[:, start:stop], self.norm2, shift_mlp, scale_mlp,
-                    residual=cross[:, start:stop], out=slab, bits=bits,
-                )
-                if activation is None:
-                    break
-                part = self.ffn(activation)
-                fused_ops.gated_residual(slab, gate_mlp, part, out=output[:, start:stop])
-                del part
+            value = self.ffn(ffn_input)
+            del ffn_input
+            if output is not None:
+                # Written straight into the output, never concatenated.
+                fused_ops.gated_residual(base, gate_mlp, value, out=output[:, start:stop])
             else:
-                del cross
-                return output, next_cache
-            del summed, output
-        x = x + cross
-        del cross
-        if chunked:
-            # The FFN expansion (8960 channels in Wan/FlashVSR+) is the
-            # largest transient in long-sequence stream inference. Process
-            # token slabs independently and concatenate only the final
-            # model-width result. This is numerically the same inference
-            # operation, with a bounded [chunk_tokens, ffn_dim] workspace.
-            # Each slab's gated residual is written straight into the output,
-            # so the FFN results are never concatenated (same values).
-            output = torch.empty_like(x)
-            for start in range(0, x.shape[1], chunk_tokens):
-                stop = min(start + chunk_tokens, x.shape[1])
-                slab = x[:, start:stop]
-                part = self.ffn(
-                    (fuse and quantize_layernorm(slab, self.norm2, shift_mlp, scale_mlp, bits=bits))
-                    or fused_ops.modulate(self.norm2(slab), shift_mlp, scale_mlp)
-                )
-                fused_ops.gated_residual(
-                    x[:, start:stop], gate_mlp, part, out=output[:, start:stop]
-                )
-                del part
+                bases.append(base)
+                values.append(value)
+            del base, value
+        del x, cross
+        if output is not None:
             return output, next_cache
-        ffn_output = self.ffn(
-            (fuse and quantize_layernorm(x, self.norm2, shift_mlp, scale_mlp, bits=bits))
-            or fused_ops.modulate(self.norm2(x), shift_mlp, scale_mlp)
-        )
-        return fused_ops.gated_residual(x, gate_mlp, ffn_output), next_cache
+        pending = PendingResidual(bases, gate_mlp, values)
+        del bases, values
+        return (pending if defer_residual else pending.resolve()), next_cache
 
 
 class OutputHead(nn.Module):

@@ -38,6 +38,7 @@ from inference.streaming.parking import ParkedWeights
 from models.lq_int8 import release_scratch
 
 from .base import RunnerOutput
+from .blending import Blend
 from .stream import StreamRunner, _merge_segment_groups
 
 
@@ -135,46 +136,6 @@ class _TileState:
 PARK_DIT_BYTES = 2 << 30
 
 
-class _Blend:
-    """The decoded tiles of one chunk, blended a few frames at a time.
-
-    ``parts`` are (region, source, weight): the decoded frames
-    ``[1,3,F,h,w]`` of a region, or another _Blend (a tile decoded in
-    sub-tiles). :meth:`frames` does the same float32 sums in the same order as
-    blending the whole chunk at once (bit-identical), without the chunk's
-    float32 frames (1.5 GiB at 4K) beside the decoder's working memory.
-    """
-
-    def __init__(self, parts, total, height: int, width: int):
-        self.parts, self.total = parts, total
-        self.height, self.width = height, width
-        counts = {
-            source.count if isinstance(source, _Blend) else source.shape[2]
-            for _, source, _ in parts
-        }
-        if len(counts) != 1:
-            raise RuntimeError("tiles decoded different frame counts")
-        self.count = counts.pop()
-
-    def frames(self, start: int, stop: int) -> torch.Tensor:
-        """Frames ``start:stop`` as float32 ``[1,3,n,height,width]``."""
-        blended = None
-        for region, source, weight in self.parts:
-            part = (
-                source.frames(start, stop) if isinstance(source, _Blend)
-                else source[:, :, start:stop]
-            )
-            if weight is None:  # one tile covers everything
-                return part.float()
-            if blended is None:
-                blended = torch.zeros(
-                    1, 3, part.shape[2], self.height, self.width,
-                    dtype=torch.float32, device=part.device,
-                )
-            region.crop(blended).addcmul_(part, weight)
-        return blended.div_(self.total)
-
-
 _PROJECTION_STATE = ("_stream_cache1", "_stream_cache2", "_stream_clip_index")
 
 
@@ -231,7 +192,7 @@ class TiledStreamRunner(StreamRunner):
         weights, total = tile_weights(regions, height, width)
         return regions, weights, total
 
-    def _decode(self, tile: _TileState, latents: torch.Tensor, lq: torch.Tensor, first: bool) -> _Blend:
+    def _decode(self, tile: _TileState, latents: torch.Tensor, lq: torch.Tensor, first: bool) -> Blend:
         """Decode one DiT tile's chunk, in decoder sub-tiles if it is large."""
         decoder = self.bundle.decoder
         if tile.decoder_plan is None:
@@ -266,12 +227,12 @@ class TiledStreamRunner(StreamRunner):
             tile.decoder_mems[sub.index] = decoder.module.mem  # host buffers or GPU
             decoder.reset()
             parts.append((sub, decoded, weight))
-        return _Blend(parts, total, tile.region.height, tile.region.width)
+        return Blend(parts, total, tile.region.height, tile.region.width)
 
     def _finish_frames(self, corrector, video, reference, shape, device, depth=8, download=None):
         """Color correct (optional) and quantize to ``[F,H,W,3]`` integers.
 
-        ``video``: a tensor or a _Blend, of which ``shape`` (frames, height,
+        ``video``: a tensor or a Blend, of which ``shape`` (frames, height,
         width) is used. Runs on ``device`` in frame batches; only uint8 (depth 8) or uint16
         (depth 16) frames reach the host, written straight into one array for
         the whole chunk (no per-batch arrays to concatenate). With
@@ -290,19 +251,25 @@ class TiledStreamRunner(StreamRunner):
         for start in range(0, count, batch):
             stop = min(start + batch, count)
             generated = (
-                video.frames(start, stop)[..., :height, :width] if isinstance(video, _Blend)
+                video.frames(start, stop, height, width) if isinstance(video, Blend)
                 else video[:, :, start:stop].to(device)
             )
+            integers = None
             if corrector is not None:
                 # Through pinned staging on its own stream (_PinnedStaging).
                 style = lq_to(reference[:, :, start:stop], device=device, dtype=torch.float32)
-                generated = corrector(generated, style)
+                if download is not None:
+                    integers = corrector.to_frames(generated, style, depth)
+                if integers is None:
+                    generated = corrector(generated, style)
                 del style
-            if download is not None:
-                download.copy(start, quantize_frames(generated, depth=depth))
-            else:
+            if download is None:
                 video_to_frames(generated, depth=depth, out=frames[start:stop])
-            del generated
+            else:
+                if integers is None:
+                    integers = quantize_frames(generated, depth=depth)
+                download.copy(start, integers)
+            del generated, integers
         if download is not None:
             download.submit()
         return frames
@@ -434,14 +401,6 @@ class TiledStreamRunner(StreamRunner):
             )
             for region, weight in zip(regions, weights)
         ]
-        # Tiles run one after another, so they can share the GPU buffers of
-        # the KV prefetch: the next tile's first prefetch waits for the main
-        # stream, where the previous tile's layers are queued. Two sets in
-        # all instead of two per tile (4K, three 768x3840 tiles: about
-        # 0.5 GiB less). Same values.
-        shared_prefetch = {}
-        for tile in tiles:
-            tile.stream.attention_cache_prefetch_buffers = shared_prefetch
         # --decoder-mem-resident: the first N decoder sub-tiles, tile by tile,
         # keep their temporal memory on the GPU (each saves a device-to-host
         # and a host-to-device copy per chunk on the compute stream).
@@ -585,7 +544,7 @@ class TiledStreamRunner(StreamRunner):
                         del denoised
                 del noise, decoder_lq_model
                 # Blended per frame batch in _finish_frames.
-                video = _Blend(parts, weight_total, model_height, model_width)
+                video = Blend(parts, weight_total, model_height, model_width)
                 frame_count = video.count
                 del parts
                 # uint8 (or float16 with 16-bit input) on the host; color

@@ -10,10 +10,100 @@ import torch
 import torch.nn as nn
 
 from .attention import AttentionRuntime
-from .blocks import DiTBlock, OutputHead
+from .blocks import DiTBlock, OutputHead, PendingResidual
 from .conditioning import LQProjection
 from .config import FlashVSRModelConfig
 from .embeddings import sinusoidal_embedding_1d
+
+
+def _offload_cache(state, block_index: int, previous, next_cache, device):
+    """Copy a layer's next K/V cache to host memory.
+
+    ``next_cache``: GPU tensors, or views of the trailing blocks of the
+    layer's window tensors; ``previous``: the layer's old host cache. Returns
+    the host tensors and the event after which the next chunk may read them
+    (None for synchronous copies). Keeps dtype and layout, so the cache is
+    copied verbatim.
+    """
+    # Page-locked destinations make CUDA D2H copies asynchronous and avoid
+    # the very slow pageable staging path. Copies are enqueued on the transfer
+    # stream after the layer's attention; the next chunk waits on the
+    # returned event before H2D.
+    transfer_stream = getattr(state, "attention_cache_transfer_stream", None)
+    current_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+    retire_after = None
+    if transfer_stream is not None and current_stream is not None:
+        transfer_stream.wait_stream(current_stream)
+        # Every read of this layer's old host cache (the H2D before its
+        # attention) precedes this point on the transfer stream.
+        retire_after = transfer_stream.record_event()
+    host_cache = []
+    for cache_index, value in enumerate(next_cache):
+        value = value.detach()
+        host_value = None
+        if getattr(state, "attention_cache_pin_memory", True):
+            last = None if previous is None else previous[cache_index]
+            host_buffers = getattr(state, "host_buffers", None)
+            if host_buffers is not None:
+                # The old contents of this buffer were this layer's previous
+                # cache. Its last read (the H2D before this layer's attention,
+                # on the compute, prefetch or cache copy stream; the compute
+                # stream waited for it) is ordered before the transfer
+                # stream's wait above, so the D2H below cannot overwrite it
+                # early, and a replaced buffer is unregistered only after
+                # ``retire_after``. (The pool itself falls back to pageable
+                # memory with a message if pinning fails.)
+                host_value = host_buffers.get(
+                    (block_index, cache_index), value, retire_after=retire_after,
+                )
+            elif (
+                getattr(state, "reuse_host_cache", False)
+                and last is not None
+                and last.device.type == "cpu"
+                and last.is_pinned()
+                and last.shape == value.shape
+                and last.dtype == value.dtype
+            ):
+                # H2D consumption precedes the attention on the compute
+                # stream. The transfer stream wait above prevents overwriting
+                # a still-read source.
+                host_value = last
+            else:
+                try:
+                    host_value = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+                except RuntimeError:
+                    # Gracefully fall back on systems with an insufficient
+                    # pinned-memory limit. Correctness is unchanged; only
+                    # transfer throughput degrades. A failed pin allocation
+                    # cannot be queued on the transfer stream; copy
+                    # synchronously from here on.
+                    if transfer_stream is not None:
+                        transfer_stream.synchronize()
+                        transfer_stream = None
+        if host_value is None:
+            host_value = value.to(device="cpu")
+        elif transfer_stream is not None:
+            value.record_stream(transfer_stream)
+            with torch.cuda.stream(transfer_stream):
+                _copy_to_host(host_value, value)
+        else:
+            _copy_to_host(host_value, value)
+        host_cache.append(host_value)
+    ready_event = None
+    if transfer_stream is not None:
+        ready_event = transfer_stream.record_event()
+    return tuple(host_cache), ready_event
+
+
+def _copy_to_host(host: torch.Tensor, value: torch.Tensor) -> None:
+    """``host.copy_(value, non_blocking=True)`` for a ``[B, H, blocks, ...]``
+    value whose (batch, head) slabs are contiguous but apart: each slab is
+    copied on its own (a strided copy would first gather them on the GPU)."""
+    if value.is_contiguous():
+        host.copy_(value, non_blocking=True)
+        return
+    for target, source in zip(host.flatten(0, 1), value.flatten(0, 1)):
+        target.copy_(source, non_blocking=True)
 
 
 class FlashVSRDiT(nn.Module):
@@ -219,59 +309,44 @@ class FlashVSRDiT(nn.Module):
             raise ValueError(
                 f"stream cache offload layer index exceeds DiT depth {len(self.blocks)}"
             )
-        transfer_stream = getattr(state, "attention_cache_transfer_stream", None)
         prefetch_stream = getattr(state, "attention_cache_prefetch_stream", None)
-        if prefetch_stream is None or not x.is_cuda or not old_caches:
+        # x may be a PendingResidual between blocks.
+        device, hidden_shape = x.device, x.shape
+        if prefetch_stream is None or device.type != "cuda" or not old_caches:
             prefetch_stream = None
         prefetched: dict[int, tuple] = {}
-        prefetch_buffers = getattr(state, "attention_cache_prefetch_buffers", None)
-        if prefetch_buffers is None:
-            prefetch_buffers = {}
-            if prefetch_stream is not None:
-                state.attention_cache_prefetch_buffers = prefetch_buffers
 
         def prefetch(index: int) -> None:
             # Copy layer ``index``'s host cache to the GPU on the prefetch
-            # stream so the transfer overlaps the current layer's compute.
-            # Values are copied verbatim; only residency/timing changes.
+            # stream so the transfer overlaps the current layer's compute. It
+            # goes straight in front of the space for the layer's new K/V
+            # (BlockSparseSelfAttention.prefixed_cache), allocated here on the
+            # compute stream. Values are copied verbatim.
             if index >= len(old_caches) or old_caches[index] is None:
                 return
             entry = old_caches[index]
-            if not all(
+            prefixed_cache = getattr(self.blocks[index].self_attn, "prefixed_cache", None)
+            if prefixed_cache is None or not all(
                 isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.is_pinned()
                 for t in entry
             ):
                 return
-            main = torch.cuda.current_stream(x.device)
-            # Two reusable GPU buffer sets (ping-pong), so prefetching adds no
-            # allocator churn. Set ``index % 2`` was last read by layer
-            # index - 2, which is queued on the main stream before this wait.
-            slot = index % 2
-            buffers = prefetch_buffers.get(slot)
-            if buffers is None or any(
-                b.shape != t.shape or b.dtype != t.dtype for b, t in zip(buffers, entry)
-            ):
-                buffers = tuple(torch.empty_like(t, device=x.device) for t in entry)
-                prefetch_buffers[slot] = buffers
-            device_entry = buffers
-            prefetch_stream.wait_stream(main)
             ready = old_ready_events[index] if old_ready_events else None
             if ready is not None:
                 # The previous chunk's D2H into this host buffer must land first.
                 prefetch_stream.wait_event(ready)
                 old_ready_events[index] = None
-            with torch.cuda.stream(prefetch_stream):
-                for target, source in zip(device_entry, entry):
-                    target.copy_(source, non_blocking=True)
-                done = prefetch_stream.record_event()
-            prefetched[index] = (device_entry, done)
+            prefixed = prefixed_cache(entry, hidden_shape, device, prefetch_stream)
+            prefetched[index] = (prefixed, prefetch_stream.record_event())
 
         if prefetch_stream is not None:
             prefetch(0)
         run_ahead = []
         for block_index, block in enumerate(self.blocks):
             if block_index < len(layer_conditions):
-                condition = layer_conditions[block_index].to(device=x.device, dtype=x.dtype)
+                if isinstance(x, PendingResidual):
+                    x = x.resolve()
+                condition = layer_conditions[block_index].to(device=device, dtype=x.dtype)
                 if condition.shape != x.shape:
                     raise ValueError(
                         f"stream LQ condition {block_index} has {condition.shape}, expected {x.shape}"
@@ -280,6 +355,7 @@ class FlashVSRDiT(nn.Module):
                 del condition
                 if isinstance(layer_conditions, list):
                     layer_conditions[block_index] = None  # used once: free it
+            prefixed = None
             cache = (
                 None
                 if not old_caches
@@ -295,24 +371,36 @@ class FlashVSRDiT(nn.Module):
             else:
                 ready_event = None
             if block_index in prefetched:
-                # The host buffer stays referenced by nothing else; the D2H of
-                # this layer's new cache (after this block, on the transfer
-                # stream) is ordered after this wait, so it cannot overwrite
-                # the buffer before the prefetch has read it.
-                cache, done = prefetched.pop(block_index)
-                torch.cuda.current_stream(x.device).wait_event(done)
+                # The D2H of this layer's new cache (after its attention, on
+                # the transfer stream) is ordered after this wait, so it
+                # cannot overwrite the host buffer before the prefetch has
+                # read it.
+                prefixed, done = prefetched.pop(block_index)
+                torch.cuda.current_stream(device).wait_event(done)
                 ready_event = None
+                del done
             if prefetch_stream is not None:
                 prefetch(block_index + 1)
-            if ready_event is not None and x.is_cuda:
+            if ready_event is not None and device.type == "cuda":
                 # The previous chunk's D2H copy may still be in flight on
                 # the transfer stream. This wait orders the host source before
                 # the H2D copy performed by attention on the main stream.
-                torch.cuda.current_stream(x.device).wait_event(ready_event)
+                torch.cuda.current_stream(device).wait_event(ready_event)
+            stored = []
+            store_cache = None
+            if block_index in offload_layers:
+                def store_cache(next_cache, index=block_index, previous=cache, stored=stored):
+                    host_cache, event = _offload_cache(
+                        state, index, previous, next_cache, device
+                    )
+                    stored.append(event)
+                    return host_cache
             runtime = AttentionRuntime(
                 token_shape=token_shape,
                 temporal_offset=4 * state.chunk_index,
-                stream_cache=cache,
+                stream_cache=None if prefixed is not None else cache,
+                stream_prefixed=prefixed,
+                stream_store_cache=store_cache,
                 stream_topk=state.attention_topk,
                 stream_cache_blocks=state.attention_cache_blocks,
                 stream_block_size=state.attention_block_size,
@@ -321,8 +409,9 @@ class FlashVSRDiT(nn.Module):
                 stream_write_cache=getattr(state, "write_cache", True),
                 stream_release_workspaces=getattr(state, "release_attention_workspaces", False),
             )
+            del prefixed  # the attention layer frees it once its KV is stored
             trace = state.memory_trace
-            if trace is not None and x.is_cuda:
+            if trace is not None and device.type == "cuda":
                 def cache_stats(value):
                     if value is None:
                         return {"tokens": 0, "bytes": 0, "device": None}
@@ -339,136 +428,60 @@ class FlashVSRDiT(nn.Module):
                     "layer": int(block_index),
                     "stage": "before",
                     "attention": type(block.self_attn).__name__,
-                    "alloc_mib": torch.cuda.memory_allocated(x.device) / 1024**2,
-                    "reserved_mib": torch.cuda.memory_reserved(x.device) / 1024**2,
-                    "peak_alloc_mib": torch.cuda.max_memory_allocated(x.device) / 1024**2,
-                    "x_tokens": int(x.shape[1]),
-                    "x_bytes": int(x.numel() * x.element_size()),
+                    "alloc_mib": torch.cuda.memory_allocated(device) / 1024**2,
+                    "reserved_mib": torch.cuda.memory_reserved(device) / 1024**2,
+                    "peak_alloc_mib": torch.cuda.max_memory_allocated(device) / 1024**2,
+                    "x_tokens": int(hidden_shape[1]),
                     "old_cache_tokens": before_cache["tokens"],
                     "old_cache_bytes": before_cache["bytes"],
                     "old_cache_device": before_cache["device"],
                 })
             try:
+                # The next block adds this one's FFN residual while it reads
+                # it, unless an LQ condition or the head comes in between.
                 x, next_cache = block.forward_stream(
-                    x, context, time_modulation, runtime, context_mask
+                    x, context, time_modulation, runtime, context_mask,
+                    defer_residual=(block_index + 1 < len(self.blocks)
+                                    and block_index + 1 >= len(layer_conditions)),
                 )
             except Exception as error:
-                if trace is not None and x.is_cuda:
+                if trace is not None and device.type == "cuda":
                     trace.append({
                         "chunk": int(state.chunk_index),
                         "layer": int(block_index),
                         "stage": "error",
                         "error_type": type(error).__name__,
                         "error": str(error).splitlines()[0],
-                        "alloc_mib": torch.cuda.memory_allocated(x.device) / 1024**2,
-                        "reserved_mib": torch.cuda.memory_reserved(x.device) / 1024**2,
-                        "peak_alloc_mib": torch.cuda.max_memory_allocated(x.device) / 1024**2,
+                        "alloc_mib": torch.cuda.memory_allocated(device) / 1024**2,
+                        "reserved_mib": torch.cuda.memory_reserved(device) / 1024**2,
+                        "peak_alloc_mib": torch.cuda.max_memory_allocated(device) / 1024**2,
                     })
                 raise
             # A cache is consumed only by the same layer on the next stream
             # chunk. Moving selected caches to host memory changes residency,
-            # not mask construction or arithmetic. Keep BF16/layout intact;
-            # this opt-in path preserves deterministic cache ordering.
-            if block_index in offload_layers and next_cache is not None:
-                # Page-locked destinations make CUDA D2H copies asynchronous
-                # and avoid the very slow pageable staging path. Copies are
-                # enqueued on the transfer stream after block computation;
-                # the next chunk waits on its completion event before H2D.
-                host_cache = []
-                transfer_stream = getattr(
-                    state, "attention_cache_transfer_stream", None
-                )
-                current_stream = (
-                    torch.cuda.current_stream(x.device) if x.is_cuda else None
-                )
-                retire_after = None
-                if transfer_stream is not None and current_stream is not None:
-                    transfer_stream.wait_stream(current_stream)
-                    # Every read of this layer's old host cache (the H2D before
-                    # its attention) precedes this point on the transfer stream.
-                    retire_after = transfer_stream.record_event()
-                for cache_index, value in enumerate(next_cache):
-                    value = value.detach()
-                    host_value = None
-                    if getattr(state, "attention_cache_pin_memory", True):
-                        previous = None if cache is None else cache[cache_index]
-                        host_buffers = getattr(state, "host_buffers", None)
-                        if host_buffers is not None:
-                            # The old contents of this buffer were this
-                            # layer's previous cache. Its last read (the H2D
-                            # before this layer's attention, on the compute,
-                            # prefetch or cache copy stream; the compute
-                            # stream waited for it) is ordered before the
-                            # transfer stream's wait above, so the D2H below
-                            # cannot overwrite it early, and a replaced buffer
-                            # is unregistered only after ``retire_after``.
-                            # (The pool itself falls back to pageable memory
-                            # with a message if pinning fails.)
-                            host_value = host_buffers.get(
-                                (block_index, cache_index), value,
-                                retire_after=retire_after,
-                            )
-                        elif (
-                            getattr(state, "reuse_host_cache", False)
-                            and previous is not None
-                            and previous.device.type == "cpu"
-                            and previous.is_pinned()
-                            and previous.shape == value.shape
-                            and previous.dtype == value.dtype
-                        ):
-                            # H2D consumption precedes block completion on
-                            # the compute stream. The transfer stream wait
-                            # above prevents overwriting a still-read source.
-                            host_value = previous
-                        else:
-                            try:
-                                host_value = torch.empty_like(
-                                    value, device="cpu", pin_memory=True
-                                )
-                            except RuntimeError:
-                                # Gracefully fall back on systems with an
-                                # insufficient pinned-memory limit. Correctness
-                                # is unchanged; only transfer throughput
-                                # degrades. A failed pin allocation cannot be
-                                # queued on the transfer stream; copy
-                                # synchronously from here on.
-                                if transfer_stream is not None:
-                                    transfer_stream.synchronize()
-                                    transfer_stream = None
-                    if host_value is None:
-                        host_value = value.to(device="cpu")
-                    elif transfer_stream is not None:
-                        value.record_stream(transfer_stream)
-                        with torch.cuda.stream(transfer_stream):
-                            host_value.copy_(value, non_blocking=True)
-                    else:
-                        host_value.copy_(value, non_blocking=True)
-                    host_cache.append(host_value)
-                next_cache = tuple(host_cache)
-                ready_event = None
-                if transfer_stream is not None:
-                    with torch.cuda.stream(transfer_stream):
-                        ready_event = transfer_stream.record_event()
-                next_ready_events.append(ready_event)
-            else:
-                next_ready_events.append(None)
-            if trace is not None and x.is_cuda:
+            # not mask construction or arithmetic. The attention layer stores
+            # its cache itself (store_cache) as soon as it has run; this is
+            # for layers that only return it.
+            if block_index in offload_layers and next_cache is not None and not stored:
+                next_cache = store_cache(next_cache)
+            next_ready_events.append(stored[0] if stored else None)
+            if trace is not None and device.type == "cuda":
                 next_stats = cache_stats(next_cache)
                 trace.append({
                     "chunk": int(state.chunk_index),
                     "layer": int(block_index),
                     "stage": "after",
                     "attention": type(block.self_attn).__name__,
-                    "alloc_mib": torch.cuda.memory_allocated(x.device) / 1024**2,
-                    "reserved_mib": torch.cuda.memory_reserved(x.device) / 1024**2,
-                    "peak_alloc_mib": torch.cuda.max_memory_allocated(x.device) / 1024**2,
+                    "alloc_mib": torch.cuda.memory_allocated(device) / 1024**2,
+                    "reserved_mib": torch.cuda.memory_reserved(device) / 1024**2,
+                    "peak_alloc_mib": torch.cuda.max_memory_allocated(device) / 1024**2,
                     "next_cache_tokens": next_stats["tokens"],
                     "next_cache_bytes": next_stats["bytes"],
                     "next_cache_device": next_stats["device"],
                 })
             next_caches.append(next_cache)
-            del runtime, cache
-            if x.is_cuda:
+            del runtime, cache, store_cache
+            if device.type == "cuda":
                 # Keep the CPU at most one layer ahead of the GPU. The KV of a
                 # layer is record_stream()ed to the transfer stream; freed by
                 # the CPU before the GPU has run that layer, its block cannot
@@ -476,7 +489,7 @@ class FlashVSRDiT(nn.Module):
                 # takes new memory (4K Balanced reserved 13.6 vs 12.2 GiB with
                 # no limit). Waiting for the layer before this one does not
                 # empty the queue: this one is queued already.
-                run_ahead.append(torch.cuda.current_stream(x.device).record_event())
+                run_ahead.append(torch.cuda.current_stream(device).record_event())
                 if len(run_ahead) > 1:
                     run_ahead.pop(0).synchronize()
         state.attention_cache = next_caches

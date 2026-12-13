@@ -212,6 +212,8 @@ class StreamRunner(BaseRunner):
             video = _merge_segment_groups(
                 video, factor, first=first, mode=self.config.temporal_merge,
                 sigma=self.config.temporal_gaussian_sigma)
+            if not isinstance(reference, torch.Tensor):  # a LazyWindow
+                reference = reference.materialize()
             reference = _merge_segment_groups(
                 reference, factor, first=first, mode="first",
                 sigma=self.config.temporal_gaussian_sigma)
@@ -349,7 +351,8 @@ class StreamRunner(BaseRunner):
         projection.clear_cache()
         self.bundle.decoder.reset()
         chunks = (
-            input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE)
+            # LazyWindows: gathered, or resized on the GPU, only when uploaded.
+            input_stream.projection_chunks(chunk_latents, TEMPORAL_DOWNSAMPLE, lazy=True)
             if input_stream is not None else (
                 (index, projection_video, 0, index + 1 == process_count)
                 for index in range(process_count)
@@ -398,7 +401,9 @@ class StreamRunner(BaseRunner):
                 denoised_chunk = self.bundle.scheduler.step(
                     prediction, timestep, current
                 )
-                pending_latents.append(denoised_chunk.detach().to("cpu"))
+                # Kept on the GPU (about 5 MB a chunk at 1080p): a copy to the
+                # host would wait for the whole chunk's GPU work.
+                pending_latents.append(denoised_chunk.detach())
                 pending_count += denoised_chunk.shape[2]
                 del conditions, current, prediction, denoised_chunk
                 if decode_limit is not None and pending_count >= decode_limit and not last_chunk:
@@ -406,7 +411,7 @@ class StreamRunner(BaseRunner):
                     start = max(0, 4 * decoded_latent_offset - 3)
                     stop = 4 * (decoded_latent_offset + segment.shape[2]) - 3
                     decoder_lq = (
-                        input_stream.window(start, stop) if input_stream is not None
+                        input_stream.lazy_window(start, stop) if input_stream is not None
                         else decoder_video[:, :, start:stop]
                     )
                     _offload_dit(self.bundle, state, device)
@@ -486,7 +491,7 @@ class StreamRunner(BaseRunner):
                 start = max(0, 4 * decoded_latent_offset - 3)
                 stop = 4 * (decoded_latent_offset + segment.shape[2]) - 3
                 decoder_lq = (
-                    input_stream.window(start, stop) if input_stream is not None
+                    input_stream.lazy_window(start, stop) if input_stream is not None
                     else decoder_video[:, :, start:stop]
                 )
                 if decode_limit is None:

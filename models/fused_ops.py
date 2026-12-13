@@ -82,22 +82,17 @@ if triton is not None:
 
 
     @triton.jit
-    def _rms_norm_onepass_kernel(
-        x_ptr, w_ptr, out_ptr, rows, x_row_stride, eps, factor,
-        COLS: tl.constexpr, BM: tl.constexpr,
-    ):
-        # Eager RMSNorm in one pass. The sum of squares follows torch.mean's
-        # CUDA reduction order for contiguous float32 rows (ATen Reduce.cuh,
-        # found and verified bitwise on torch 2.15): one warp per row, lane l
-        # adds float4 number l + 32k into one accumulator per vector slot,
-        # the four are added in order, then shuffle-down with offsets 16, 8,
-        # 4, 2, 1 (tl.sum cannot fix the tree, so the lanes are split and
-        # added explicitly); the mean is the sum times
-        # float(rows) / float(rows * cols). rsqrt is libdevice's, as torch's.
-        # The output repeats _rms_scale_kernel's two roundings (the second
-        # read of x hits the cache).
-        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
-        rmask = row < rows
+    def _torch_mean_rstd(x_ptr, row, rmask, x_row_stride, eps, factor,
+                         COLS: tl.constexpr, BM: tl.constexpr):
+        # rsqrt(mean(x^2) + eps) per row, as eager PyTorch computes it. The sum
+        # of squares follows torch.mean's CUDA reduction order for contiguous
+        # float32 rows (ATen Reduce.cuh, found and verified bitwise on torch
+        # 2.15): one warp per row, lane l adds float4 number l + 32k into one
+        # accumulator per vector slot, the four are added in order, then
+        # shuffle-down with offsets 16, 8, 4, 2, 1 (tl.sum cannot fix the
+        # tree, so the lanes are split and added explicitly); the mean is the
+        # sum times float(rows) / float(rows * cols). rsqrt is libdevice's, as
+        # torch's.
         lane = tl.arange(0, 32)
         slot = tl.arange(0, 4)
         base = x_ptr + row[:, None, None] * x_row_stride + lane[None, :, None] * 4 + slot[None, None, :]
@@ -124,7 +119,18 @@ if triton is not None:
         v = tl.permute(tl.reshape(v, (BM, 2, 1)), (0, 2, 1))
         lo, hi = tl.split(v)
         v = lo + hi
-        rstd = libdevice.rsqrt(tl.reshape(v, (BM,)) * factor + eps)
+        return libdevice.rsqrt(tl.reshape(v, (BM,)) * factor + eps)
+
+    @triton.jit
+    def _rms_norm_onepass_kernel(
+        x_ptr, w_ptr, out_ptr, rows, x_row_stride, eps, factor,
+        COLS: tl.constexpr, BM: tl.constexpr,
+    ):
+        # Eager RMSNorm in one pass. The output repeats _rms_scale_kernel's
+        # two roundings (the second read of x hits the cache).
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        rstd = _torch_mean_rstd(x_ptr, row, rmask, x_row_stride, eps, factor, COLS, BM)
         col = tl.arange(0, 128)
         dtype = out_ptr.dtype.element_ty
         for k in tl.static_range(COLS // 128):
@@ -134,6 +140,16 @@ if triton is not None:
             w = tl.load(w_ptr + k * 128 + col).to(tl.float32)
             tl.store(out_ptr + row[:, None] * COLS + k * 128 + col[None, :],
                      (normalized.to(tl.float32) * w[None, :]).to(dtype), mask=rmask[:, None])
+
+    @triton.jit
+    def _rms_rstd_kernel(
+        x_ptr, out_ptr, rows, x_row_stride, eps, factor,
+        COLS: tl.constexpr, BM: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+        rmask = row < rows
+        rstd = _torch_mean_rstd(x_ptr, row, rmask, x_row_stride, eps, factor, COLS, BM)
+        tl.store(out_ptr + row, rstd, mask=rmask)
 
 
 @lru_cache(maxsize=None)
@@ -243,6 +259,30 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor 
     if cols % 128 == 0 and _onepass_ok(x, weight, eps, rows, cols, stride):
         return _rms_norm_onepass(x, weight, eps, rows, cols, stride)
     return _rms_norm_threepass(x, weight, eps, rows, cols, stride)
+
+
+def rms_row_scale(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """The per-row ``rsqrt(mean(x^2) + eps)`` of eager RMSNorm (float32
+    ``[rows]``) for kernels that apply the norm while reading ``x``, with the
+    roundings of :func:`rms_norm` (bit-identical to it). None when the one-pass
+    RMSNorm does not take ``x`` (``[1, rows, cols]``)."""
+    if (
+        triton is None or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16)
+        or weight.dtype != x.dtype or x.ndim != 3 or x.shape[0] != 1 or x.stride(-1) != 1
+        or x.shape[-1] % 128 or x.shape[-1] > 16384 or x.shape[1] < 2
+    ):
+        return None
+    rows, cols = x.shape[1:]
+    stride = x.stride(1)
+    if not _onepass_ok(x, weight, eps, rows, cols, stride):
+        return None
+    out = torch.empty(rows, dtype=torch.float32, device=x.device)
+    block_rows = 1 if rows < 65536 else 4
+    _rms_rstd_kernel[(triton.cdiv(rows, block_rows),)](
+        x, out, rows, stride, float(eps), _mean_factor(rows, cols),
+        COLS=cols, BM=block_rows, num_warps=8, enable_fp_fusion=False,
+    )
+    return out
 
 
 def _rows_ok(value: torch.Tensor) -> bool:

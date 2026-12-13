@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -19,8 +19,9 @@ from .attention_backends import (
     build_temporal_local_sparse_layout,
     run_attention,
 )
-from .attention_backends.sparse import partition_heads, reverse_heads
-from .attention_backends.sparse import build_stream_sparse_layout
+from .attention_backends.sparse import (
+    build_stream_sparse_layout, partition_heads, reverse_heads, windows_to_tokens,
+)
 from .attention_backends.sol import stream_sol_attention
 
 try:
@@ -42,6 +43,13 @@ class AttentionRuntime:
     stream_block_m: int = 128
     stream_write_cache: bool = True
     stream_release_workspaces: bool = False
+    # Instead of stream_cache: the tensors of BlockSparseSelfAttention.prefixed_cache
+    # (the cache already uploaded in front of the current blocks' space). Taken
+    # (set to None) by the attention layer.
+    stream_prefixed: Optional[tuple] = None
+    # Stores the layer's next cache (called with views of K and V, right after
+    # the attention) and returns what to keep; without it the views are cloned.
+    stream_store_cache: Optional[Callable] = None
 
 
 class RMSNorm(nn.Module):
@@ -213,6 +221,24 @@ class BlockSparseSelfAttention(DenseSelfAttention):
     def _stream_local_range(self) -> int | None:
         return self.config.sparse.local_range
 
+    def prefixed_cache(self, cache, x_shape, device, copy_stream=None) -> tuple:
+        """``(k_full, k_tail, v_full, v_tail)`` for ``AttentionRuntime.stream_prefixed``:
+        the cached K/V with space for the current chunk's blocks behind them
+        (see _cache_prefixed). ``x_shape`` is the token tensor's shape."""
+        window = self.config.sparse.window_size
+        block_tokens = window[0] * window[1] * window[2]
+        current = (
+            x_shape[0], self.num_heads, x_shape[1] // block_tokens, block_tokens, self.head_dim,
+        )
+        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
+        # x is not projected yet: the K/V dtype is the model's (checked in
+        # _forward_stream_impl).
+        dtype = self.norm_k.weight.dtype
+        return (
+            *_cache_prefixed(cache[0], current, dtype, device, copy_stream=copy_stream),
+            *_cache_prefixed(cache[1], current, v_dtype or dtype, device, copy_stream=copy_stream),
+        )
+
     def forward(self, x: torch.Tensor, runtime: AttentionRuntime) -> torch.Tensor:
         q = apply_rope_3d(self._heads(self.norm_q(self.q(x))), runtime.token_shape)
         k = apply_rope_3d(self._heads(self.norm_k(self.k(x))), runtime.token_shape)
@@ -274,39 +300,29 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         k_full = v_full = k_tail = v_tail = None
         # x may be an Int8Activation / Int4Activation (fused LayerNorm quantizer).
         x_device = x.device if isinstance(x, torch.Tensor) else x.qdata.device
-        act_dtype = self.norm_k.weight.dtype
         cache_ready = None
-        block_tokens = window[0] * window[1] * window[2]
-        if use_cache and runtime.stream_cache is not None:
-            # The current K/V blocks are written straight behind the cached
-            # ones (RoPE / window partition output) instead of being copied
-            # again to concatenate them. Bit-identical. A host cache (no KV
-            # prefetch: full-frame) is uploaded on a side stream started
-            # before the Q/K/V projection, so the copy overlaps that work
-            # instead of stalling the CPU and the GPU queue every layer.
-            # x is not projected yet: its shape is the token shape and the
-            # K/V dtype is the model's (checked below).
-            cache_k, cache_v = runtime.stream_cache
-            current = (
-                x.shape[0], self.num_heads, x.shape[1] // block_tokens,
-                block_tokens, self.head_dim,
-            )
-            if x_device.type == "cuda" and cache_k.device.type == "cpu":
+        # The current K/V blocks are written straight behind the cached ones
+        # (RoPE / window partition output) instead of being copied again to
+        # concatenate them. Bit-identical. With --kv-prefetch the DiT has
+        # uploaded the cache in front of them already (stream_prefixed). Else
+        # a host cache is uploaded on a side stream started before the Q/K/V
+        # projection, so the copy overlaps that work instead of stalling the
+        # CPU and the GPU queue every layer.
+        if use_cache and runtime.stream_prefixed is not None:
+            k_full, k_tail, v_full, v_tail = runtime.stream_prefixed
+            runtime.stream_prefixed = None  # freed below, not with the runtime
+        elif use_cache and runtime.stream_cache is not None:
+            copy_stream = None
+            if x_device.type == "cuda" and runtime.stream_cache[0].device.type == "cpu":
                 copy_stream = _cache_copy_stream(x_device)
-                k_full, k_tail = _cache_prefixed(
-                    cache_k, current, act_dtype, x_device, copy_stream=copy_stream
-                )
-                v_full, v_tail = _cache_prefixed(
-                    cache_v, current, v_dtype or act_dtype, x_device,
-                    copy_stream=copy_stream,
-                )
+            k_full, k_tail, v_full, v_tail = self.prefixed_cache(
+                runtime.stream_cache, x.shape, x_device, copy_stream
+            )
+            if copy_stream is not None:
                 cache_ready = copy_stream.record_event()
-            else:
-                k_full, k_tail = _cache_prefixed(cache_k, current, act_dtype, x_device)
-                v_full, v_tail = _cache_prefixed(cache_v, current, v_dtype or act_dtype, x_device)
         q_proj, k_proj, v_proj = self._project_qkv(x)
-        # With --fast-norm the Q/K RMSNorm is applied inside the RoPE kernel
-        # (only the per-token rstd is computed first; same values).
+        # The Q/K RMSNorm is applied inside the RoPE kernel (only the
+        # per-token rstd is computed first; same values).
         q_scale = rms_row_scale(self.norm_q, q_proj)
         k_scale = rms_row_scale(self.norm_k, k_proj) if q_scale is not None else None
         q_windows = apply_rope_3d_windows(
@@ -343,7 +359,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         # (and cache it that way) instead of converting the whole cached +
         # current V every layer. The single bf16 -> fp16 rounding is the same,
         # so the output is bit-identical.
-        v_windows, padded_shape, grid_shape = partition_heads(
+        v_windows, _, grid_shape = partition_heads(
             v, runtime.token_shape, window, dtype=v_dtype, out=v_tail,
         )
         if runtime.stream_release_workspaces:
@@ -419,24 +435,30 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             )
         token_ordered = self.config.kernel == "sage_block_sparse"
         if not token_ordered:
-            output = output.reshape(batch, heads, query_blocks, block_tokens, head_dim)
-            output = reverse_heads(output, runtime.token_shape, window, padded_shape)
+            # The token shape is divisible by the window (checked above).
+            output = windows_to_tokens(
+                output.reshape(batch, heads, query_blocks * block_tokens, head_dim),
+                runtime.token_shape, window,
+            )
         next_cache = None
         if use_cache and runtime.stream_write_cache:
-            gather = layout.cache_indices[..., None, None].expand(
-                -1, -1, -1, block_tokens, head_dim
-            )
-            # The window tensors (K and V with their cached history, 0.9 GiB
-            # each at 4K full frame) go as soon as their tail is copied out.
+            # The trailing blocks (complete temporal windows) are the next
+            # cache. Offloaded caches go straight from these views to host
+            # memory (stream_store_cache); a cache staying on the GPU is
+            # copied so that it does not keep the whole window tensors
+            # (0.9 GiB each at 4K full frame) alive.
             del q_windows
-            next_k = torch.gather(k_windows, 2, gather).detach()
-            del k_windows, k_full
-            next_v = torch.gather(v_windows, 2, gather).detach()
-            del v_windows, v_full
-            next_cache = (next_k, next_v)
-            del next_k, next_v
-        if not token_ordered:
-            output = output.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.dim)
+            start = key_blocks - layout.cache_blocks
+            next_cache = (
+                k_windows[:, :, start:].detach(), v_windows[:, :, start:].detach()
+            )
+            del k_windows, k_full, v_windows, v_full
+            if runtime.stream_store_cache is not None:
+                next_cache = runtime.stream_store_cache(next_cache)
+            else:
+                next_cache = tuple(
+                    value.clone(memory_format=torch.contiguous_format) for value in next_cache
+                )
         return self.o(output), next_cache
 
 
