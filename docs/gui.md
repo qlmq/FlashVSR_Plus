@@ -20,7 +20,7 @@ venv. Uncaught GUI errors are written to `gui/state/gui-error.log`.
 
 - On Windows the toolbar sits in the title bar, with a Preferences button (gear) next to the minimize button (resizing, moving, Aero Snap, the Windows 11 snap layouts on the maximize button and the window shadow still come from Windows); set `FLASHVSR_GUI_NATIVE_FRAME=1` (e.g. in `.env`) for the normal title bar instead (Preferences is then the last toolbar button).
 - Preferences: the GUI language, the accent color (selection and progress bars; the system's by default) and the processing / encoding presets that newly added videos start with.
-- The window and taskbar icon is `gui/assets/icon.svg` (a lightning bolt on a tile); `python -m gui.assets.make_icon` renders it to `icon.png` / `icon.ico`.
+- The window and taskbar icon is `gui/assets/icon.svg` (a lightning bolt and a plus on a tile); `python -m gui.assets.make_icon` renders it to `icon.png` / `icon.ico`.
 - Left: the job list (drag & drop files or folders). Right: settings, the selected job's log (every run of the job in full, each under a separator with its start time) and input info. Bottom: the overall log.
 - Every job keeps its own settings, covering every CLI option. With several jobs selected, a field shows `(mixed)` when they differ; changing a field writes only that option to all selected jobs, and a preset can be applied to all of them at once. Labels marked ● differ from the job's preset.
 - The settings tab has two sub-tabs, Processing and Encoding, each with its own preset row above its options (choosing a preset applies it to the selected jobs at once, after a confirmation if that would discard edited values); a sub-tab title shows ● when one of its options differs from the preset.
