@@ -533,7 +533,7 @@ def _probe_input(path: str, input_depth: str):
     return depth, probe, None
 
 
-def _report_input(console: Console, path: str, depth: int, probe, error) -> None:
+def _report_input(console: Console, path: str, depth: int, probe, error, counter) -> None:
     """Show the input and how it will be decoded, warn about interlaced
     sources."""
     console.row("Input", console.bold(str(Path(path).expanduser())))
@@ -545,7 +545,7 @@ def _report_input(console: Console, path: str, depth: int, probe, error) -> None
     parts = [f"{probe.width}×{probe.height}"]
     if probe.fps:
         parts.append(f"{probe.fps:g} fps")
-    frames = _input_frame_count(path, probe)
+    frames = _input_frame_count(counter, probe)
     if frames is not None:
         parts.append(f"{frames[0]} frames" if frames[1] else f"≈{frames[0]} frames")
     parts.append(f"{matrix} {probe.color_range}{source}")
@@ -565,24 +565,14 @@ def _report_input(console: Console, path: str, depth: int, probe, error) -> None
         )
 
 
-def _input_frame_count(path: str, probe) -> tuple[int, bool] | None:
-    """(frame count, exact?) of the input: counted when possible, else
-    estimated from duration x fps. Cached so the progress bar reuses it."""
-    from inference.preprocessing.input import count_video_frames
-
-    key = str(Path(path).expanduser())
-    if key not in _FRAME_COUNTS:
-        count, _ = count_video_frames(key)
-        if count is not None:
-            _FRAME_COUNTS[key] = (count, True)
-        elif probe is not None and probe.estimated_frames:
-            _FRAME_COUNTS[key] = (probe.estimated_frames, False)
-        else:
-            _FRAME_COUNTS[key] = None
-    return _FRAME_COUNTS[key]
-
-
-_FRAME_COUNTS: dict[str, tuple[int, bool] | None] = {}
+def _input_frame_count(counter, probe) -> tuple[int, bool] | None:
+    """(frame count, exact?) of the input: the FrameCounter's once it has
+    finished, until then (or when it fails) estimated from duration x fps."""
+    if counter.count is not None:
+        return counter.count, True
+    if probe is not None and probe.estimated_frames:
+        return probe.estimated_frames, False
+    return None
 
 
 def _total_ram_gib() -> float | None:
@@ -703,6 +693,9 @@ def main() -> None:
         output.parent.mkdir(parents=True, exist_ok=True)
     given = (args.height, args.width)
     args.height, args.width = resolve_output_size(args)
+    from inference.preprocessing.input import FrameCounter
+
+    counter = FrameCounter(args.input)
     # Untiled runs need multiples of 128: run at the nearest larger size and
     # downscale the result (tiling pads to its grid instead).
     process_size = (args.height, args.width)
@@ -900,7 +893,7 @@ def main() -> None:
 
         # Job --------------------------------------------------------------------
         console.section("Job")
-        _report_input(console, args.input, input_depth, probe, probe_error)
+        _report_input(console, args.input, input_depth, probe, probe_error, counter)
         console.row("Output", console.bold(str(output)))
         size = console.bold(f"{args.width}×{args.height}")
         if None in given:
@@ -918,30 +911,39 @@ def main() -> None:
 
         # Inference --------------------------------------------------------------
         console.section("Inference")
-        counted = _input_frame_count(args.input, probe)
-        total_frames = counted[0] if counted else None
-        if args.max_frames:
-            total_frames = min(total_frames or args.max_frames, args.max_frames)
+
+        def frame_total() -> tuple[int | None, bool]:
+            """(frames to expect, exact?); exact once the input is counted,
+            which can be after the first chunks."""
+            total, exact = _input_frame_count(counter, probe) or (None, False)
+            if args.max_frames:
+                total = min(total or args.max_frames, args.max_frames)
+            return total, exact
+
+        total_frames, exact = frame_total()
         bar = console.progress(total_frames)
         emit = args.progress_json
         _emit(emit, "start", input=str(Path(args.input).expanduser()),
               output=None if args.benchmark else str(output),
-              width=args.width, height=args.height, total_frames=total_frames)
+              width=args.width, height=args.height, total_frames=total_frames,
+              total_exact=exact)
 
         def on_progress(event) -> None:
             if isinstance(event, TemporaryFile):
                 # For the GUI, which removes it if it has to kill the run.
                 _emit(emit, "temporary", path=event.path)
             elif isinstance(event, ChunkProgress):
+                total_frames, exact = frame_total()
                 if total_frames and event.produced > total_frames:
                     # The untiled runner counts DiT chunks, whose last one is padded.
                     event = dataclasses.replace(
                         event, produced=total_frames,
                         frames=max(0, event.frames - (event.produced - total_frames)))
+                bar.total = total_frames
                 bar.update(event)
                 _emit(emit, "chunk", index=event.index, frames=event.frames,
                       produced=event.produced, seconds=round(event.seconds, 3),
-                      total_frames=total_frames)
+                      total_frames=total_frames, total_exact=exact)
             elif str(event) != "Video saved":  # the Done section reports the file
                 console.info(str(event))
     except BaseException:

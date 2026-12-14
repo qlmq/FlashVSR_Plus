@@ -110,7 +110,9 @@ twice the RAM of uint8). It is about 7% slower than the default 8-bit path
 for sources above 8 bits; the default is 8 (the original behavior). The startup report shows the source pixel format and chosen depth.
 
 The total frame count is read exactly (the container's frame count, or a
-packet count without decoding) so the progress bar and ETA are correct.
+packet count without decoding) so the progress bar and ETA are correct. The
+packet count (mkv) reads the whole file, so it runs in the background: until it
+is done, duration × fps is used and the startup report shows `≈`.
 
 ## Output path and size
 

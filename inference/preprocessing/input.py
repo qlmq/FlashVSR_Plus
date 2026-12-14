@@ -2,8 +2,10 @@
 #   handling, 16-bit input, prefetching, frame count, pinned staging for LQ uploads.
 from __future__ import annotations
 
+import atexit
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -275,43 +277,76 @@ def probe_video(path) -> VideoProbe:
     )
 
 
-def count_video_frames(path) -> tuple[int | None, str]:
-    """Exact frame count of the first video stream without decoding.
+class FrameCounter:
+    """Counts the frames of the first video stream on a background thread.
 
-    Returns (count, method). Tries ffprobe's container frame count (instant
-    for mp4/mov, when ffprobe is on PATH), then counts packets with a stream
-    copy to a null muxer (reads the file but decodes nothing; about 0.15s
-    for 90 MB). (None, "") when neither works.
+    ``count`` is None until the exact number is known (it stays None when
+    counting fails). ffprobe's container count comes first: instant for mp4 /
+    mov, when ffprobe is on PATH. mkv has none, so its packets are counted with
+    a stream copy to a null muxer. That decodes nothing but reads the whole
+    file, about a minute for 10 GB on a hard disk, so nothing waits for it.
     """
-    import shutil
 
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe:
-        try:
-            completed = subprocess.run(
-                [ffprobe, "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(path)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=30,
-            )
-            value = completed.stdout.strip().split(",")[0]
-            if value.isdigit() and int(value) > 0:
-                return int(value), "container"
-        except (OSError, subprocess.SubprocessError):
-            pass
-    try:
-        completed = subprocess.run(
-            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", str(path),
-             "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, errors="replace",
+    def __init__(self, path):
+        self.path = str(Path(path).expanduser())
+        self.count: int | None = None
+        self._process: subprocess.Popen | None = None
+        self._closed = False
+        self._lock = threading.Lock()
+        # The run may end first (an error, a cancel, --max-frames); ffmpeg
+        # would go on reading the file after this process.
+        atexit.register(self.close)
+        threading.Thread(target=self._run, name="frame-count", daemon=True).start()
+
+    def close(self) -> None:
+        """Stop counting."""
+        with self._lock:
+            self._closed = True
+            if self._process is not None:
+                self._process.kill()
+
+    def _run(self) -> None:
+        self.count = self._container_count() or self._packet_count()
+
+    def _container_count(self) -> int | None:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            return None
+        out, _ = self._output(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=nb_frames", "-of", "csv=p=0", self.path],
+            timeout=30,
         )
-    except OSError:
-        return None, ""
-    counts = re.findall(r"frame=\s*(\d+)", completed.stderr)
-    if completed.returncode == 0 and counts and int(counts[-1]) > 0:
-        return int(counts[-1]), "packets"
-    return None, ""
+        value = out.strip().split(",")[0]
+        return int(value) if value.isdigit() else None
+
+    def _packet_count(self) -> int | None:
+        _, err = self._output(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", self.path,
+             "-map", "0:v:0", "-c", "copy", "-f", "null", "-"],
+        )
+        counts = re.findall(r"frame=\s*(\d+)", err)
+        return int(counts[-1]) or None if counts else None
+
+    def _output(self, command: list[str], timeout: float | None = None) -> tuple[str, str]:
+        """(stdout, stderr) of a command; empty when it fails or is stopped."""
+        with self._lock:
+            if self._closed:
+                return "", ""
+            try:
+                process = self._process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, errors="replace",
+                )
+            except OSError:
+                return "", ""
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            return "", ""
+        return (out, err) if process.returncode == 0 else ("", "")
 
 
 _ZSCALE_MATRICES = {

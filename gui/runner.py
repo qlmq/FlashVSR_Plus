@@ -183,8 +183,11 @@ class QueueRunner(QObject):
                 self._temporaries.append(data.get("path") or "")
                 return
             if kind in ("start", "chunk"):
-                if data.get("total_frames"):
-                    job.total = data["total_frames"]
+                total = data.get("total_frames")
+                # An estimate (the job is still counting) does not replace
+                # the count made when the job was added.
+                if total and (data.get("total_exact") or not job.total):
+                    job.total = total
                 job.produced = data.get("produced", job.produced)
                 if kind == "chunk":
                     job.chunk_seconds += data.get("seconds") or 0.0
