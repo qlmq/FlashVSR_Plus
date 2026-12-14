@@ -162,7 +162,8 @@ Option spellings differ between ffmpeg builds (e.g. `-spatial_aq` vs
 `ffmpeg -h encoder=hevc_nvenc`; any the bundled ffmpeg lacks are skipped with a
 warning. A one-second test encode runs before the model is loaded, so encoder
 problems are reported immediately. The input's audio stream is copied as
-before.
+before, up to the end of the video; every video frame is kept (the original
+dropped the last ones when the audio ended first or together with the video).
 
 `--video-codec libx265` switches to CPU encoding (`--video-preset slow
 --video-quality 16` plus

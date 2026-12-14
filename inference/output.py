@@ -1170,9 +1170,10 @@ def mux_source_audio(
     announce=None,
     ready=None,
 ) -> None:
-    """Add the source's first audio stream to the encoded video, copied, or
-    converted per ``audio_fallback`` when the container cannot take it as it
-    is (check_source_audio tells before the run); no audio: video only.
+    """Add the source's first audio stream to the encoded video (``frames``
+    at ``fps``, all kept), copied, or converted per ``audio_fallback`` when
+    the container cannot take it as it is (check_source_audio tells before
+    the run); no audio: video only.
 
     ffmpeg writes a temporary name next to ``destination`` (``announce(path)``
     is told it) that replaces ``destination`` only once complete, so a failed
@@ -1195,12 +1196,15 @@ def mux_source_audio(
         command = [
             "-y",
             "-i", str(video_path),
+            # Audio up to the end of the video (--max-frames). Not -shortest:
+            # it also cuts the video when the audio ends first, and drops the
+            # last 1 (AV1) to 4 (HEVC) frames when both end together.
+            "-t", f"{frames / fps:.6f}",
             "-i", str(source_path),
             "-map", "0:v:0",
             "-map", "1:a:0?",
             "-c:v", "copy",
             *audio_args,
-            "-shortest",
         ]
         if destination.suffix.lower() in HVC1_CONTAINERS:
             if CODECS[codec].hevc:
