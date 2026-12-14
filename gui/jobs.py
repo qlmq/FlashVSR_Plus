@@ -205,24 +205,19 @@ _TILES_4K = {"height": 2160, "split": "tile", "tile_auto": True,
 _FHD = {"height": 1080, "decode_every": "60"}
 _FULL_FRAME_FHD = {"height": 1080, "split": "full_frame"}
 _TILES_FHD = {"height": 1080, "split": "tile"}
-# The decoder's temporal memory stays on the GPU between chunks (same output)
-# where it fits: FHD (one 1152x1920 region, 0.7 GiB) and 4K Fastest (six
-# 768x2048 sub-tiles; with the AV1 NVENC encoder, itself 2.2 GiB at 4K, the
-# GPU still peaks at 14.4 GiB). Not 4K Performance: 4 of its 6 sub-tiles were
-# only 1.5% faster, and with AV1 NVENC the GPU ran out of memory (Windows then
-# moves memory to shared GPU memory: 0.48 instead of 1.9 fps). 4K full frame
-# would need about 3 GiB more and does not fit.
-_ALL_DECODER_MEM = {"decoder_mem_resident": "all"}
+# No preset sets --decoder-mem-resident: its default (auto) keeps as much of the
+# decoder's temporal memory on the GPU as the encoder chosen separately leaves
+# room for (AV1 NVENC takes 2.2 GiB at 4K, a CPU encoder nothing).
 
 BUILTIN_PRESETS = {
     "4K: Quality": {**_FULL_FRAME_4K, **_LOSSLESS},
     "4K: Balanced": {**_FULL_FRAME_4K, **_LOSSLESS, **_BALANCED, "kv_prefetch": True},
     "4K: Performance": {**_TILES_4K, **_LOSSLESS, **_PERFORMANCE},
-    "4K: Fastest": {**_TILES_4K, **_LOSSLESS, **_FASTEST, **_ALL_DECODER_MEM},
+    "4K: Fastest": {**_TILES_4K, **_LOSSLESS, **_FASTEST},
     "FHD: Quality": {**_FHD, **_LOSSLESS},
-    "FHD: Balanced": {**_FULL_FRAME_FHD, **_LOSSLESS, **_BALANCED, **_ALL_DECODER_MEM},
-    "FHD: Performance": {**_TILES_FHD, **_LOSSLESS, **_PERFORMANCE, **_ALL_DECODER_MEM},
-    "FHD: Fastest": {**_TILES_FHD, **_LOSSLESS, **_FASTEST, **_ALL_DECODER_MEM},
+    "FHD: Balanced": {**_FULL_FRAME_FHD, **_LOSSLESS, **_BALANCED},
+    "FHD: Performance": {**_TILES_FHD, **_LOSSLESS, **_PERFORMANCE},
+    "FHD: Fastest": {**_TILES_FHD, **_LOSSLESS, **_FASTEST},
 }
 
 

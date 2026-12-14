@@ -135,34 +135,59 @@ With `--tile` / `--full-frame`, each decoder sub-tile parks its temporal
 memory in page-locked host memory between chunks: a device-to-host and a
 host-to-device copy per sub-tile and chunk, on the compute stream.
 `--decoder-mem-resident N|all` keeps the memory of the first N sub-tiles (or
-all) on the GPU instead. The output is unchanged (FFV1 MD5 of the presets
-below, 61 frames, 16:9 and 4:3; the PyTorch decoder too); each sub-tile costs
-0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of VRAM, and the allocator
-reserves more than that (the memory stays where the decoder left it, between
-blocks that the DiT reuses). The built-in presets use `all` for 4K Fastest
-and the FHD Balanced / Performance / Fastest presets. 4K Performance used 4
-of its 6 sub-tiles at first (all 6 ran out of VRAM at 380 frames), but with
-the AV1 NVENC encoder, which itself takes 2.2 GiB at 4K, the GPU ran out of
-memory: Windows then moves memory to shared GPU memory and the run crawls
-(0.48 instead of 1.90 fps, 960x540 10-bit source). 4K full frame does not
-fit. FHD Quality runs without tiles and moves the memory only once per
-`--decode-every` segment, so the option does not apply.
+all) on the GPU instead, for 0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of
+VRAM each. The output is unchanged (FFV1 MD5 of every preset, also with the
+number forced up and down at every chunk).
 
-`--benchmark`, 90 frames (FHD: 150 frames of a 720p source), mean of two
-back-to-back runs each (4:3: one run):
+How many fit depends on the preset, on the encoder (AV1 NVENC itself takes
+2.2 GiB at 4K, a CPU encoder nothing) and on whatever else uses the GPU, so
+the default, `auto`, measures it while the job runs:
 
-| Preset | Off (fps) | Preset value (fps) | Change | Decoder (s) | Peak / reserved VRAM (GiB) |
-|---|---|---|---|---|---|
-| 4K: Performance (4) | 2.201 | 2.234 | +1.5% | 13.5 → 12.7 | 10.09 / 10.92 → 12.06 / 13.03 |
-| 4K: Performance, 4:3 source (4) | 2.902 | 2.962 | +2.1% | 9.8 → 9.2 | 8.08 / 8.69 → 9.55 / 10.29 |
-| 4K: Fastest (all) | 2.742 | 2.852 | +4.0% | 9.2 → 7.8 | 6.75 / 8.17 → 9.21 / 11.96 |
-| FHD: Balanced (all) | 6.633 | 6.774 | +2.1% | 5.5 → 5.0 | 8.86 / 9.35 → 8.86 / 11.72 |
-| FHD: Performance (all) | 8.001 | 8.239 | +3.0% | 5.4 → 4.9 | 9.39 / 9.88 → 9.39 / 10.02 |
-| FHD: Fastest (all) | 9.813 | 10.199 | +3.9% | 3.7 → 3.1 | 5.57 / 6.52 → 5.57 / 6.45 |
+- After about 5 chunks, once PyTorch's cache has stopped growing, it keeps as
+  many as fit with the whole GPU below 87% of its memory. NVML tells the use
+  of all programs; on Windows PyTorch only sees its own, not NVENC's.
+- If the GPU passes 90% later, it moves as many back to host memory as needed.
+  With another program taking 2.5 GiB in the middle of a job, two chunks were
+  slow (15 instead of 7.8 s), then the job was back at 8.0 s a chunk.
+- It leaves 3 GiB of what Windows can still promise (RAM plus page file, see
+  below), and keeps fewer if there is less.
 
-At 380 frames, 4K Fastest went from 3.006 to 3.162 fps (+5.2%) and its
-reserved VRAM stayed at 11.98 GiB. With AV1 NVENC (241 frames of a 960x540
-10-bit source) its GPU memory peaks at 14.4 GiB, chunk times steady.
+The memories stay in buffers of their own (one PyTorch memory pool per
+sub-tile). Left where the decoder put them, they split the free space of
+PyTorch's cache, and one more sub-tile could cost 1.8 instead of 0.74 GiB.
+
+With the encoder, 960x540 10-bit source (FHD: 720p), 361 frames (FHD 192,
+`4K: Quality` 241), back-to-back runs. GPU memory includes 0.7 GiB of desktop:
+
+| Preset, encoder | `0` (fps) | `auto` (fps) | Kept on the GPU | GPU memory (GiB) |
+|---|---|---|---|---|
+| 4K: Balanced, AV1 SVT | 1.833 / 1.760 | 1.836 / 1.825 | 3 of 4 | 11.3 → 13.7 |
+| 4K: Performance, AV1 NVENC | 2.457 / 2.452 | 2.506 / 2.504 | 6 of 6 | 10.5 → 13.6 |
+| FHD: Balanced, AV1 NVENC | 7.171 / 7.198 | 7.282 / 7.323 | 1 of 1 | 10.0 → 10.7 |
+| 4K: Quality, AV1 NVENC | | 1.040 | 1 of 4 | 13.3 |
+| 4K: Balanced, AV1 NVENC | | 1.936 | 0 of 4 | 13.4 |
+| 4K: Fastest, AV1 NVENC | | 3.180 | 6 of 6 | 12.5 |
+
+Over 719 frames `4K: Balanced` with AV1 SVT stays at 13.7 GiB (1.900 fps,
+7.7 to 7.8 s a chunk). FHD Quality runs without tiles and moves the memory
+only once per `--decode-every` segment, so the option does not apply.
+
+### RAM and page file (Windows)
+
+Windows counts every reservation, used or not, against RAM plus page file
+(Task Manager: "Committed"), and GPU memory too. Allocations fail at that
+limit even with RAM free: `4K: Quality` with AV1 SVT stopped after a few
+chunks on a PC with 80 GiB of RAM and an 8 GiB page file, 26 GiB of RAM still
+free. Two changes, both without effect on the output:
+
+- The page-locked buffers no longer come from PyTorch's CPU allocator, which
+  held on to what it had freed: 38.2 → 34.8 GiB for `4K: Balanced`.
+- SVT-AV1 runs with `lp=5`: 20 → 12 GiB (see `--video-codec libsvtav1` in
+  [usage.md](usage.md)).
+
+The system's total with AV1 SVT, 29 GiB of it in use before the job, went
+from 87.6 to 75 GiB for `4K: Balanced`, and `4K: Quality` now peaks at 77 GiB.
+A larger page file raises the limit; hardly anything is written to it.
 
 ### Reserved VRAM on long runs
 
@@ -197,7 +222,7 @@ so without the encoder): 4K Quality 12.36 → 11.62 GiB, 4K Fastest 11.86 →
 11.20, 4:3 Balanced 11.58 → 11.00, 4:3 Performance 8.63 → 8.26, FHD Quality
 11.80 → 11.70, FHD Balanced 11.72 → 9.16, FHD Performance 10.02 → 9.82, FHD
 Fastest 6.45 → 6.28. `4K: Performance` drops from 13.03 to 10.39 GiB, mostly
-by no longer keeping decoder memory on the GPU (see above); with AV1 NVENC
+by no longer keeping 4 decoder sub-tiles' memory on the GPU; with AV1 NVENC
 its GPU memory peaks at 13.3 GiB.
 
 ### Less VRAM for 4K

@@ -184,8 +184,10 @@ bitrate unrestricted (PSNR-Y 48.6 against 48.7 dB) in a 14% smaller file.
 
 `--video-codec libsvtav1` encodes AV1 on the CPU with SVT-AV1 (Main profile,
 10-bit 4:2:0 by default) using `-preset 2 -crf 16` and
-`-svtav1-params tune=0:enable-variance-boost=1` (visual-quality tune, more bits
-for low-contrast areas); `--svtav1-params` appends to or overrides them, and
+`-svtav1-params tune=0:enable-variance-boost=1:lp=5` (visual-quality tune, more
+bits for low-contrast areas, and one level less parallelism than SVT-AV1 picks
+on 32 threads: the same output with 12 instead of 20 GiB of memory reserved at
+4K, 6 to 13% slower on its own); `--svtav1-params` appends to or overrides them, and
 `--video-tune` picks `vq`, `psnr`, `ssim`, `ms-ssim` or `vmaf`. The ffmpeg
 bundled with imageio-ffmpeg has no libsvtav1: point `IMAGEIO_FFMPEG_EXE` (in
 `.env`, see below) to an ffmpeg built with it, such as a gyan.dev "full"
@@ -324,7 +326,7 @@ Options that have no effect with the others given (`--decoder-int8` without `--d
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
 | `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
-| `--decoder-mem-resident N\|all` | `0` | With `--tile` / `--full-frame`: keep the Tiny Decoder's temporal memory of the first N decoder sub-tiles (tile by tile), or of all, on the GPU between chunks instead of host memory. Same output; saves a device-to-host and a host-to-device copy per sub-tile and chunk for 0.5 GiB (768x2048 sub-tile) to 0.74 GiB (1152x2048) of VRAM each. The built-in presets use `all` for 4K Fastest and the FHD tile / full-frame presets; 4K full frame does not fit, and 4K Performance runs out of VRAM with the AV1 NVENC encoder (2.2 GiB at 4K) already with 4 of its 6 sub-tiles. |
+| `--decoder-mem-resident N\|all\|auto` | `auto` | With `--tile` / `--full-frame`: keep the Tiny Decoder's temporal memory of the first N decoder sub-tiles (tile by tile), or of all, on the GPU between chunks instead of host memory. Same output; saves a device-to-host and a host-to-device copy per sub-tile and chunk for 0.5 GiB (768x2048 sub-tile) to 0.74 GiB (1152x2048) of VRAM each. `auto` measures the whole GPU once the job's memory use has settled (after about 5 chunks; the encoder, the desktop and other programs count) and keeps as many as fit within 87% of its memory, and while Windows has RAM and page file left to promise; above 90% it moves some back. `0` keeps all of them in host memory. |
 | `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
 | `--cross-attn-dedup` | off | Attend to each distinct prompt token once (the 451 padding tokens as one, weighted by their count); about 1.5% faster, PSNR 52 dB. |
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |

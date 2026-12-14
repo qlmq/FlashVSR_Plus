@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable
 
 import numpy as np
@@ -28,6 +29,7 @@ from inference.output import quantize_frames, video_to_frames
 from inference.preprocessing import TemporalVideoStream
 from inference.preprocessing.input import lq_to
 from inference.streaming import StreamState
+from inference.streaming.gpu_memory import GpuMemory, ResidentBudget
 from inference.streaming.host_memory import HostBufferPool, ScopedHostBuffers
 from inference.tiling import (
     TileRegion, auto_tile_size, padded_extent, plan_tiles, tile_weights,
@@ -116,6 +118,34 @@ class _FrameDownload:
             self.executor.shutdown(wait=True)
 
 
+class _GpuBuffers:
+    """One decoder sub-tile's temporal memory on the GPU, in buffers that stay put.
+
+    In a memory pool of their own, which costs exactly their size. Kept where
+    the decoder left them instead, the memories changed places every chunk and
+    split the free space of PyTorch's cache: the decoder's workspace (3.9 GiB
+    in one piece at 4K) no longer fit, and one more 0.74 GiB sub-tile could
+    make the cache grow by 1.8 GiB.
+    """
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self.pool = torch.cuda.MemPool()
+        self.tensors: dict[int, torch.Tensor] = {}
+
+    def stash(self, index: int, value: torch.Tensor) -> torch.Tensor:
+        buffer = self.tensors.get(index)
+        if buffer is None:
+            with torch.cuda.use_mem_pool(self.pool):
+                buffer = torch.empty(value.shape, dtype=value.dtype, device=self.device)
+            self.tensors[index] = buffer
+        # The TensorRT decoder already leaves its result in the caller's
+        # buffers after an even number of steps.
+        if buffer.data_ptr() != value.data_ptr():
+            buffer.copy_(value, non_blocking=True)
+        return buffer
+
+
 @dataclass
 class _TileState:
     region: TileRegion
@@ -124,11 +154,89 @@ class _TileState:
     host: ScopedHostBuffers
     projection: dict[str, Any] = field(default_factory=dict)
     # Decoder sub-tile layout (regions, weights, weight sum) and the temporal
-    # memory of each sub-tile, kept on the host between chunks, or on the GPU
-    # for the sub-tiles in ``resident_mems`` (--decoder-mem-resident).
+    # memory of each sub-tile, kept between chunks on the host, or on the GPU
+    # for the sub-tiles in ``gpu_buffers`` (--decoder-mem-resident).
     decoder_plan: tuple | None = None
     decoder_mems: dict[int, list] = field(default_factory=dict)
-    resident_mems: frozenset = frozenset()
+    gpu_buffers: dict[int, _GpuBuffers] = field(default_factory=dict)
+
+    def stash_memory(self, sub: int, index: int, value: torch.Tensor) -> torch.Tensor:
+        """Put a sub-tile's memory where it waits for the next chunk."""
+        if sub in self.gpu_buffers:
+            return self.gpu_buffers[sub].stash(index, value)
+        return self.host.stash(("decoder", sub, index), value)
+
+
+class _DecoderMemories:
+    """Which decoder sub-tiles keep their temporal memory on the GPU.
+
+    --decoder-mem-resident: the first N, tile by tile; each saves a
+    device-to-host and a host-to-device copy per chunk on the compute stream.
+    """
+
+    def __init__(self, tiles: list[_TileState], subtiles: list[list[int]], requested, device,
+                 settle_chunks: int):
+        # In the order in which they are kept.
+        self.subtiles = [(tile, sub) for tile, indices in zip(tiles, subtiles) for sub in indices]
+        self.total = len(self.subtiles)
+        self.device = device
+        self.resident = 0
+        self.budget = None
+        if device.type != "cuda":
+            return
+        if requested == "auto":
+            self.budget = ResidentBudget(GpuMemory(device), self.total, settle_chunks)
+        else:
+            self._keep(self.total if requested == "all" else min(requested, self.total))
+
+    def describe(self) -> str:
+        auto = ""
+        if self.budget is not None:
+            limit = self.budget.note if self.resident < self.total else ""
+            auto = f" (auto, limited by {limit})" if limit else " (auto)"
+        return (f"Decoder: temporal memory of {self.resident} of {self.total} "
+                f"sub-tiles kept on the GPU{auto}")
+
+    def adjust(self) -> bool:
+        """auto: follow the free memory; True if the number changed.
+
+        Between chunks, with no GPU work queued.
+        """
+        if self.budget is None:
+            return False
+        largest = max((
+            sum(x.nbytes for x in tile.decoder_mems.get(sub, ()) if x is not None)
+            for tile, sub in self.subtiles
+        ), default=0)
+        count = self.budget.update(largest, torch.cuda.memory_reserved(self.device))
+        if count == self.resident:
+            return False
+        self._keep(count)
+        return True
+
+    def _keep(self, count: int) -> None:
+        """Keep the first ``count`` on the GPU, and move what is elsewhere."""
+        for tile, sub in self.subtiles[self.resident:count]:
+            tile.gpu_buffers[sub] = _GpuBuffers(self.device)
+            if sub in tile.decoder_mems:
+                self._move(tile, sub)
+                # Freed before the next one moves: Windows counts both copies
+                # against the same limit (commit_free).
+                for index in range(len(tile.decoder_mems[sub])):
+                    tile.host.drop(("decoder", sub, index))
+        for tile, sub in self.subtiles[count:self.resident]:
+            buffers = tile.gpu_buffers.pop(sub)
+            self._move(tile, sub)
+            del buffers  # with its pool, which empty_cache then returns
+            torch.cuda.empty_cache()
+        self.resident = count
+
+    def _move(self, tile: _TileState, sub: int) -> None:
+        tile.decoder_mems[sub] = [
+            None if x is None else tile.stash_memory(sub, index, x)
+            for index, x in enumerate(tile.decoder_mems[sub])
+        ]
+        torch.cuda.synchronize(self.device)
 
 
 # DiT weights of at least this many bytes leave the GPU while a large frame is
@@ -211,20 +319,14 @@ class TiledStreamRunner(StreamRunner):
             memory = tile.decoder_mems.get(sub.index)
             if memory is not None:
                 decoder.module.mem = memory
-            resident = sub.index in tile.resident_mems
             decoded = decoder.decode_stream_segment(
                 latents[..., sub.top // down:sub.bottom // down, sub.left // down:sub.right // down],
                 sub.crop(lq),
                 first=first,
                 keep_on_device=True,
-                memory_stash=None if resident else (
-                    lambda index, value, sub=sub.index: tile.host.stash(
-                        ("decoder", sub, index), value
-                    )
-                ),
-                keep_memory_on_device=resident,
+                memory_stash=partial(tile.stash_memory, sub.index),
             ).video
-            tile.decoder_mems[sub.index] = decoder.module.mem  # host buffers or GPU
+            tile.decoder_mems[sub.index] = decoder.module.mem  # host or GPU buffers
             decoder.reset()
             parts.append((sub, decoded, weight))
         return Blend(parts, total, tile.region.height, tile.region.width)
@@ -401,24 +503,18 @@ class TiledStreamRunner(StreamRunner):
             )
             for region, weight in zip(regions, weights)
         ]
-        # --decoder-mem-resident: the first N decoder sub-tiles, tile by tile,
-        # keep their temporal memory on the GPU (each saves a device-to-host
-        # and a host-to-device copy per chunk on the compute stream).
-        subtile_indices = [
-            [sub.index for sub in self._decoder_plan(tile.region.height, tile.region.width)[0]]
-            for tile in tiles
-        ]
-        subtiles = sum(len(indices) for indices in subtile_indices)
-        mem_resident = (
-            subtiles if tiling.decoder_mem_resident is None
-            else min(tiling.decoder_mem_resident, subtiles)
+        decoder_memories = _DecoderMemories(
+            tiles,
+            [[sub.index for sub in self._decoder_plan(tile.region.height, tile.region.width)[0]]
+             for tile in tiles],
+            tiling.decoder_mem_resident, device,
+            # The attention's KV history is complete, and with it the job's
+            # use of GPU memory; one more chunk for the encoder to start.
+            settle_chunks=int(self.config.sparse_kv_ratio) + 2,
         )
-        remaining = mem_resident
-        for tile, indices in zip(tiles, subtile_indices):
-            tile.resident_mems = frozenset(indices[:remaining])
-            remaining -= len(tile.resident_mems)
-        if progress is not None and mem_resident:
-            progress(f"Decoder: temporal memory of {mem_resident} of {subtiles} sub-tiles kept on the GPU")
+        subtiles = decoder_memories.total
+        if progress is not None and decoder_memories.resident:
+            progress(decoder_memories.describe())
         color_config = self.config.color_correction
         corrector = (
             WaveletColorCorrector(levels=color_config.levels, chunk_size=tiling.color_batch_frames)
@@ -479,6 +575,8 @@ class TiledStreamRunner(StreamRunner):
                     # two chunks' buffers raise reserved VRAM by about 1 GiB
                     # (4K full-frame). Costs nothing measurable.
                     chunk_done.synchronize()
+                    if decoder_memories.adjust() and progress is not None:
+                        progress(decoder_memories.describe())
                 with timer.stage("input"):
                     item = next(chunks, None)
                     if item is None:
@@ -629,6 +727,7 @@ class TiledStreamRunner(StreamRunner):
                 tile.stream.attention_cache_ready_events.clear()
                 tile.projection.clear()
                 tile.decoder_mems.clear()
+                tile.gpu_buffers.clear()
             projection.clear_cache()
             decoder.reset()
             pool.close()
@@ -654,6 +753,7 @@ class TiledStreamRunner(StreamRunner):
                 "input_buffer_peak_frames": input_stream.max_buffer_frames,
                 "attention_topk": topk,
                 "cache_offload_layers": sorted(offload_layers),
+                "decoder_memories": decoder_memories.describe(),
                 "tiny_decoder_execution_mode": getattr(decoder, "last_execution_mode", None),
                 "timings": timer.as_dict(),
             },

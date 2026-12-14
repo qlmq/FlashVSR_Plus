@@ -164,8 +164,12 @@ DEFAULT_X264_TUNING = (
 # SVT-AV1 tuning on top of the preset and tune (VQ by default):
 # - enable-variance-boost=1: more bits for low-contrast blocks (flat skin,
 #   sky), which VQ / PSNR tuning otherwise starves
+# - lp=5: level of parallelism, the same output. On 32 threads SVT picks 6 and
+#   reserves 20 GiB at 4K, most of it unused, which Windows counts against RAM
+#   plus page file; 5 reserves 12 GiB and encodes 6 to 13% slower on its own
 DEFAULT_SVTAV1_TUNING = (
     "enable-variance-boost=1",
+    "lp=5",
 )
 
 # FFV1 version 3: range coder with the large context model (smaller files),

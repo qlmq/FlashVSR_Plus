@@ -16,6 +16,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Hashable
 
+import numpy as np
 import torch
 
 _PAGE = 4096
@@ -31,8 +32,8 @@ def _cuda_ok(result) -> bool:
 class HostBufferPool:
     def __init__(self, pin: bool = True):
         self.pin = bool(pin) and torch.cuda.is_available()
-        # key -> (tensor view, backing tensor, registered pointer or None)
-        self._buffers: dict[Hashable, tuple[torch.Tensor, torch.Tensor, int | None]] = {}
+        # key -> (tensor view, its memory, registered pointer or None)
+        self._buffers: dict[Hashable, tuple[torch.Tensor, object, int | None]] = {}
         self._retired: list = []
         self.nbytes = 0
 
@@ -46,7 +47,7 @@ class HostBufferPool:
                     keep.append((entry, event))
             self._retired = keep
 
-    def _allocate(self, shape, dtype) -> tuple[torch.Tensor, torch.Tensor, int | None]:
+    def _allocate(self, shape, dtype) -> tuple[torch.Tensor, object, int | None]:
         itemsize = torch.empty((), dtype=dtype).element_size()
         nbytes = itemsize
         for size in shape:
@@ -57,9 +58,12 @@ class HostBufferPool:
         # Page-align the registered range so neighbouring buffers never share
         # a page (overlapping registrations are rejected by the driver).
         size = (nbytes + _PAGE - 1) // _PAGE * _PAGE
-        backing = torch.empty(size + _PAGE, dtype=torch.uint8)
-        offset = (-backing.data_ptr()) % _PAGE
-        region = backing[offset:offset + size]
+        # From numpy: PyTorch's CPU allocator holds on to what is freed here
+        # (3 GiB at 4K). The tensor's storage has to start with the pinned
+        # range: is_pinned() looks there, and copies are synchronous without.
+        backing = np.empty(size + _PAGE, dtype=np.uint8)
+        offset = (-backing.ctypes.data) % _PAGE
+        region = torch.from_numpy(backing[offset:offset + size])
         pointer = region.data_ptr()
         result = torch.cuda.cudart().cudaHostRegister(pointer, size, 0)
         if not _cuda_ok(result):
@@ -113,6 +117,12 @@ class HostBufferPool:
         host.copy_(value, non_blocking=True)
         return host
 
+    def drop(self, key: Hashable) -> None:
+        """Free this key's buffer; no queued copy may still use it."""
+        entry = self._buffers.pop(key, None)
+        if entry is not None:
+            self._release(entry)
+
     def scope(self, *prefix: Hashable) -> "ScopedHostBuffers":
         return ScopedHostBuffers(self, prefix)
 
@@ -140,6 +150,9 @@ class ScopedHostBuffers:
 
     def stash(self, key: Hashable, value: torch.Tensor) -> torch.Tensor:
         return self.pool.stash(self.prefix + (key,), value)
+
+    def drop(self, key: Hashable) -> None:
+        self.pool.drop(self.prefix + (key,))
 
 
 __all__ = ["HostBufferPool", "ScopedHostBuffers"]

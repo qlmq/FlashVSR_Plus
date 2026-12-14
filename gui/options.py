@@ -445,19 +445,18 @@ OPTIONS: tuple[Option, ...] = (
            quality=SAME, speed="Not faster (prefetch already hides the transfers)",
            vram="More per layer (4 layers ran out of VRAM on long videos)",
            ram="Less per layer"),
-    Option("decoder_mem_resident", "GPU-resident decoder memory", "Memory", "str", "0",
+    Option("decoder_mem_resident", "GPU-resident decoder memory", "Memory", "str", "auto",
            "--decoder-mem-resident", enabled=_tiled,
-           description="With a frame split, keep the decoder's temporal memory of the first N "
-                       "decoder sub-tiles (or all) on the GPU between chunks instead of host "
-                       "RAM.",
+           description="With a frame split, keep the decoder's temporal memory on the GPU "
+                       "between chunks instead of host RAM: of the first N decoder sub-tiles, "
+                       "of all, or (auto) of as many as fit while the whole GPU, with the "
+                       "encoder, the desktop and other programs, stays below 90% of its memory.",
            quality=SAME,
-           speed="4K Fastest, all: +4% (+5% at 380 frames); FHD, all: +2 to 4%; 4K "
-                 "Performance, 4 of 6: +1.5%",
-           vram="0.5 GiB per 4K tile sub-tile, 0.7 GiB at FHD; reserved 8.2 -> 12.0 GiB (4K "
-                "Fastest), 10.9 -> 13.0 GiB (4K Performance, 4), 9.4 -> 11.7 GiB (FHD "
-                "Balanced). 4K Performance with 4 and the AV1 NVENC encoder (2.2 GiB at 4K) "
-                "and 4K full frame run out of VRAM",
-           ram="Slightly less"),
+           speed="All sub-tiles: 4K +2 to 5%, FHD +3 to 4%",
+           vram="0.5 GiB per sub-tile with 4K tiles, 0.7 GiB at 4K full frame and FHD. auto "
+                "gives it back when the GPU fills up; all at 4K full frame runs out of VRAM "
+                "with the AV1 NVENC encoder (2.2 GiB)",
+           ram="Less by the same amount"),
     Option("ffn_chunk_tokens", "FFN token chunk", "Memory", "int", None, "--ffn-chunk-tokens",
            nullable=True, placeholder="Automatic (32768 for full frame, else 0 = whole)",
            description="Run the DiT's FFN in slabs of this many tokens to bound VRAM; 0 = "
@@ -540,7 +539,8 @@ OPTIONS: tuple[Option, ...] = (
            quality="Lossless with ffv1; otherwise per codec",
            speed="NVENC keeps up with inference; libsvtav1 preset 2 adds about 23 s at the "
                  "end of a 4K job",
-           vram="NVENC: small", ram="libx265 at 4K can take several GB"),
+           vram="NVENC: small", ram="libx265 at 4K can take several GB; libsvtav1 uses 5 to "
+                                    "8 GB and reserves 12 GB (of RAM and page file)"),
     Option("video_preset", "Preset", "Encoding", "choice", None, "--video-preset",
            nullable=True, placeholder=_codec_default("preset"),
            choices=lambda v: _spec(v)["presets"],

@@ -27,13 +27,13 @@ from inference.presets import INFERENCE_MODES, model_paths_for_mode, stream_conf
 
 
 def _resident_count(value: str) -> int | str:
-    """--decoder-mem-resident: a non-negative count or "all"."""
-    if value.strip().lower() == "all":
-        return "all"
+    """--decoder-mem-resident: a non-negative count, "all" or "auto"."""
+    if value.strip().lower() in ("auto", "all"):
+        return value.strip().lower()
     try:
         count = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"expected a number or all, got {value!r}") from None
+        raise argparse.ArgumentTypeError(f"expected a number, all or auto, got {value!r}") from None
     if count < 0:
         raise argparse.ArgumentTypeError("must not be negative")
     return count
@@ -265,12 +265,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--decoder-mem-resident",
         type=_resident_count,
-        default="0",
-        metavar="N|all",
+        default="auto",
+        metavar="N|all|auto",
         help="with --tile / --full-frame, keep the decoder's temporal memory of the first N "
              "decoder sub-tiles (or all) on the GPU between chunks instead of host memory: "
              "faster for 0.5 GiB (4K tiles) to 0.74 GiB (FHD, 4K full frame) of VRAM per "
-             "sub-tile (default: 0, numerically identical)",
+             "sub-tile; auto: as many as keep the whole GPU (encoder, desktop and other "
+             "programs included) below 90%% of its memory (default: auto, numerically identical)",
     )
     parser.add_argument(
         "--kv-prefetch",
@@ -754,9 +755,7 @@ def main() -> None:
             pin_memory=args.pin_host_memory,
             kv_prefetch=args.kv_prefetch,
             kv_resident_layers=args.kv_resident_layers,
-            decoder_mem_resident=(
-                None if args.decoder_mem_resident == "all" else args.decoder_mem_resident
-            ),
+            decoder_mem_resident=args.decoder_mem_resident,
             decoder_tile_height=args.decoder_tile_height,
             decoder_tile_width=args.decoder_tile_width,
             decoder_min_overlap=args.decoder_tile_overlap,
@@ -1001,6 +1000,8 @@ def main() -> None:
         f"peak {console.bold(f'{peak_allocated:.2f} GiB')} "
         + console.dim(f"· {peak_reserved:.2f} GiB reserved / {vram_total:.0f} GiB"),
     )
+    if args.decoder_mem_resident == "auto" and "decoder_memories" in result.metadata:
+        console.info(result.metadata["decoder_memories"])
     pinned = result.metadata.get("pinned_host_peak_mib")
     ram_peak = _peak_process_ram_gib()
     if ram_peak is not None or pinned is not None:

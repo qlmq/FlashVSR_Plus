@@ -150,11 +150,12 @@ class TilingConfig:
     decoder_tile_width: int = 2048
     decoder_min_overlap: int = 128
     # Keep the decoder's temporal memory of the first N sub-tiles (tile by
-    # tile, then sub-tile) on the GPU between chunks instead of parking it in
-    # host memory; None = all. Saves two copies per sub-tile and chunk on the
-    # compute stream for 0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of VRAM
-    # each. Numerically identical.
-    decoder_mem_resident: int | None = 0
+    # tile, then sub-tile), or of "all", on the GPU between chunks instead of
+    # parking it in host memory; "auto" = as many as fit in the GPU memory
+    # (streaming/gpu_memory.py). Saves two copies per sub-tile and chunk on
+    # the compute stream for 0.5 GiB (768x2048) to 0.74 GiB (1152x2048) of
+    # VRAM each. Numerically identical.
+    decoder_mem_resident: int | str = "auto"
 
     def validate(self) -> None:
         for name in ("tile_height", "tile_width"):
@@ -179,10 +180,12 @@ class TilingConfig:
                 )
         if (self.decoder_tile_height == 0) != (self.decoder_tile_width == 0):
             raise ValueError("decoder_tile_height and decoder_tile_width must both be 0 or both set")
-        if self.decoder_mem_resident is not None and (
+        if self.decoder_mem_resident not in ("auto", "all") and (
             type(self.decoder_mem_resident) is not int or self.decoder_mem_resident < 0
         ):
-            raise ValueError("tiling.decoder_mem_resident must be None (all) or a non-negative integer")
+            raise ValueError(
+                "tiling.decoder_mem_resident must be auto, all or a non-negative integer"
+            )
         if self.decoder_tile_height:
             overlap = self.decoder_min_overlap
             if type(overlap) is not int or overlap < 0 or overlap % 8:

@@ -12,15 +12,6 @@ from inference.preprocessing.input import lq_to
 from .base import DecodeResult
 
 
-def _own_storage(value: torch.Tensor) -> torch.Tensor:
-    """``value``, or a contiguous copy if it is a view into larger storage."""
-    if value.is_contiguous() and (
-        value.untyped_storage().nbytes() == value.numel() * value.element_size()
-    ):
-        return value
-    return value.clone(memory_format=torch.contiguous_format)
-
-
 class TinyDecoder:
     """Adapter around the internal temporal-consistent Tiny Decoder.
 
@@ -188,16 +179,15 @@ class TinyDecoder:
     @torch.inference_mode()
     def decode_stream_segment(
         self, latents, lq_video, *, first: bool = False, keep_on_device: bool = False,
-        memory_stash=None, keep_memory_on_device: bool = False,
+        memory_stash=None,
     ):
         """Decode one contiguous segment while retaining TinyDecoder memory.
 
         ``keep_on_device`` returns the decoded video on the decoder's device
         instead of copying it to the CPU. ``memory_stash(index, tensor)``, if
         given, parks each temporal-memory tensor in a caller-owned reusable
-        (page-locked) host buffer with a stream-ordered asynchronous copy,
-        instead of a fresh pageable copy. ``keep_memory_on_device`` leaves the
-        temporal memory on the device instead (no copies; same values).
+        buffer (page-locked host memory, or on the device) with a
+        stream-ordered asynchronous copy, instead of a fresh pageable copy.
         """
         if first:
             self.reset()
@@ -247,20 +237,10 @@ class TinyDecoder:
             # No decoder activations remain on GPU while DiT resumes.
             # A device->host copy already owns new storage; clone only CPU
             # tensors so the snapshot never aliases the live memory.
-            if keep_memory_on_device:
-                # Every step produces new memory tensors (the TensorRT runner
-                # allocates them; the PyTorch path slices activations), so
-                # keeping them cannot alias the next segment's work. A slice
-                # is copied to its own storage, or it would keep the whole
-                # activation alive; the copy is contiguous, as the host round
-                # trip made it.
-                self.module.mem = [
-                    _own_storage(x.detach()) if isinstance(x, torch.Tensor) else x
-                    for x in self.module.mem
-                ]
-            elif memory_stash is not None:
-                # The previous contents of each stash buffer were consumed by
-                # the host->device copies above (earlier on this stream).
+            if memory_stash is not None:
+                # The previous contents of each stash buffer were consumed
+                # earlier on this stream: by the host->device copies above,
+                # or by the decoder itself if it is on the device.
                 self.module.mem = [
                     x if not isinstance(x, torch.Tensor) else memory_stash(index, x.detach())
                     for index, x in enumerate(self.module.mem)
