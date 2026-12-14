@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import subprocess
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QDoubleValidator, QIntValidator
+from PySide6.QtCore import QEvent, QObject, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QDoubleValidator, QIcon, QIntValidator, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
@@ -52,6 +54,37 @@ def set_job_preset(job: Job, kind: str, name: str) -> None:
         job.preset = name
     else:
         job.encode_preset = name
+
+
+def _lock_icon(palette: QPalette) -> QIcon:
+    """A small padlock in the colors of the combo box's text."""
+    size = 64  # drawn large and scaled down by the view
+    icon = QIcon()
+    active, disabled = QPalette.ColorGroup.Active, QPalette.ColorGroup.Disabled
+    for modes, color in (
+            ((QIcon.Mode.Normal,), palette.color(active, QPalette.ColorRole.Text)),
+            # The row under the cursor in the open list.
+            ((QIcon.Mode.Active, QIcon.Mode.Selected),
+             palette.color(active, QPalette.ColorRole.HighlightedText)),
+            ((QIcon.Mode.Disabled,), palette.color(disabled, QPalette.ColorRole.Text))):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        shackle = QPainterPath()
+        shackle.moveTo(21, 32)
+        shackle.lineTo(21, 21)
+        shackle.arcTo(QRectF(21, 10, 22, 22), 180, -180)
+        shackle.lineTo(43, 32)
+        painter.setPen(QPen(color, 6))
+        painter.drawPath(shackle)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(12, 29, 40, 27), 5, 5)
+        painter.end()
+        for mode in modes:
+            icon.addPixmap(pixmap, mode)
+    return icon
 
 
 def _placeholder(option: Option, context: dict) -> str:
@@ -278,7 +311,8 @@ class SettingsPanel(QWidget):
             combo.setMinimumWidth(160)
             combo.setToolTip(by_kind(
                 kind, "Choosing a preset overwrites the selected jobs' processing settings",
-                "Choosing a preset overwrites the selected jobs' encoding settings"))
+                "Choosing a preset overwrites the selected jobs' encoding settings")
+                + "\n" + tr("Padlock: built-in preset, cannot be overwritten or deleted"))
             # activated: user choices only (also re-choosing the current one),
             # not the programmatic updates in refresh().
             combo.activated.connect(lambda _index, k=kind: self._apply_preset(k))
@@ -373,6 +407,23 @@ class SettingsPanel(QWidget):
             if current in names:
                 combo.setCurrentText(current)
             combo.blockSignals(False)
+        self._mark_builtin_presets()
+
+    def _mark_builtin_presets(self) -> None:
+        icon = _lock_icon(self.palette())
+        for kind, combo in self.preset_combos.items():
+            for index in range(combo.count()):
+                if combo.itemText(index) in self.stores[kind].builtin:
+                    combo.setItemIcon(index, icon)
+                    combo.setItemData(
+                        index, tr("Padlock: built-in preset, cannot be overwritten or deleted"),
+                        Qt.ItemDataRole.ToolTipRole)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        # Light / dark mode or the accent color changed: redraw in the new colors.
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "preset_combos"):
+            self._mark_builtin_presets()
 
     def set_jobs(self, jobs: list[Job]) -> None:
         if jobs != self.jobs:

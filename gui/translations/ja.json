@@ -245,6 +245,7 @@
   "PSNR 52.4 dB vs the FP16 decoder": "FP16 デコーダー比 PSNR 52.4dB",
   "PSNR 39.6 dB vs INT8 MemBlocks (32.5 dB vs FP32)": "MemBlock の INT8 比 PSNR 39.6dB（FP32 比 32.5dB）",
   "PSNR about 46 dB vs the exact RMSNorm (the INT8 quantization itself becomes more accurate)": "正確な RMSNorm 比 PSNR 約 46dB（INT8 の量子化自体はより正確になる）",
+  "Padlock: built-in preset, cannot be overwritten or deleted": "鍵マーク: 組み込みプリセット（上書き・削除はできません）",
   "Page-locked memory cannot be swapped out": "ページロックされたメモリはスワップされない",
   "Per tune": "tune による",
   "Pinned host memory": "ホストメモリの pin",
