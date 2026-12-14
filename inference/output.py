@@ -1149,14 +1149,26 @@ def check_source_audio(source: str | Path, destination: str | Path, fallback: st
     return f"the source audio ({audio}) cannot be copied into {suffix}; converting it to {name}"
 
 
+def _moov_reserve(frames: int, fps: float) -> int:
+    """Bytes to keep free at the start of an mp4 / mov for its index (moov).
+
+    The index grows with the video frames and audio packets: 0.6-1.6 KB per
+    second measured at 30 fps with AAC, AC-3, DTS, FLAC and Opus. What is left
+    over stays as an unused ``free`` box."""
+    return 65536 + 32 * frames + int(2000 * frames / fps)
+
+
 def mux_source_audio(
     video_path: str | Path,
     source_path: str | Path,
     destination: str | Path,
     *,
+    frames: int,
+    fps: float,
     codec: str = DEFAULT_VIDEO_CODEC,
     audio_fallback: str = "stop",
     announce=None,
+    ready=None,
 ) -> None:
     """Add the source's first audio stream to the encoded video, copied, or
     converted per ``audio_fallback`` when the container cannot take it as it
@@ -1165,7 +1177,8 @@ def mux_source_audio(
     ffmpeg writes a temporary name next to ``destination`` (``announce(path)``
     is told it) that replaces ``destination`` only once complete, so a failed
     or interrupted mux leaves no broken file under the output's name and does
-    not remove an earlier output.
+    not remove an earlier output. ``ready()`` is called before that: it may
+    wait for a check of the video and raise.
     """
     video_path = Path(video_path)
     source_path = Path(source_path)
@@ -1178,7 +1191,7 @@ def mux_source_audio(
     if announce is not None:
         announce(partial)
 
-    def mux(audio_args: list[str]) -> subprocess.CompletedProcess:
+    def mux(audio_args: list[str], *, reserve: bool = True) -> subprocess.CompletedProcess:
         command = [
             "-y",
             "-i", str(video_path),
@@ -1193,9 +1206,16 @@ def mux_source_audio(
             if CODECS[codec].hevc:
                 # Stream copy does not keep the codec tag; set hvc1 again here.
                 command += ["-tag:v", "hvc1"]
-            command += ["-movflags", "+faststart"]
+            # The index goes first, for players that read the file from the
+            # start: into space kept for it, as faststart writes the whole
+            # file a second time to make room.
+            command += (["-moov_size", str(_moov_reserve(frames, fps))] if reserve
+                        else ["-movflags", "+faststart"])
         command.append(str(partial))
-        return _run_ffmpeg(command)
+        completed = _run_ffmpeg(command)
+        if reserve and completed.returncode != 0 and "reserved_moov_size" in completed.stderr:
+            return mux(audio_args, reserve=False)  # it did not fit
+        return completed
 
     try:
         completed = mux(["-c:a", "copy"])
@@ -1207,6 +1227,8 @@ def mux_source_audio(
             raise RuntimeError(
                 "Could not add the source audio with ffmpeg:\n" + _stderr_tail(completed.stderr)
             )
+        if ready is not None:
+            ready()
     except BaseException:
         remove_file(partial)
         raise

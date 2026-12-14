@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -201,6 +202,7 @@ class FlashVSRInferencePipeline:
                 artifact = counter.verify()
             if destination is not None and audio_source is not None and encoded_path is not None:
                 mux_source_audio(encoded_path, audio_source, destination,
+                                 frames=artifact["frames"], fps=fps,
                                  codec=video_encoder.codec,
                                  audio_fallback=video_encoder.audio_fallback,
                                  announce=lambda path: _announce(progress, path))
@@ -340,23 +342,31 @@ class FlashVSRInferencePipeline:
             if writer is not None:
                 finalize_started = time.perf_counter()
                 writer.close()
-                artifact = writer.verify()
+                if audio_source is None:
+                    artifact = writer.verify()
                 if request.benchmark != "inference":
                     timings["encode_finalize"] = time.perf_counter() - finalize_started
-                if not discard and progress is not None:
-                    progress("Video saved")
             output_path = None
             if destination is not None:
                 if audio_source is not None:
                     mux_started = time.perf_counter()
-                    mux_source_audio(encoded_path, audio_source, destination,
-                                     codec=video_encoder.codec,
-                                     audio_fallback=video_encoder.audio_fallback,
-                                     announce=lambda path: _announce(progress, path))
+                    # Both only read the encoded video: check it (0.6 s at
+                    # 4K) while ffmpeg copies it.
+                    with ThreadPoolExecutor(1, thread_name_prefix="verify") as pool:
+                        verified = pool.submit(writer.verify)
+                        mux_source_audio(encoded_path, audio_source, destination,
+                                         frames=writer.frame_count, fps=fps,
+                                         codec=video_encoder.codec,
+                                         audio_fallback=video_encoder.audio_fallback,
+                                         announce=lambda path: _announce(progress, path),
+                                         ready=verified.result)
+                    artifact = verified.result()
                     remove_file(encoded_path)
                     timings["mux"] = time.perf_counter() - mux_started
                     artifact["path"] = str(destination)
                 output_path = str(destination)
+                if progress is not None:
+                    progress("Video saved")
         except BaseException:
             if writer is not None:
                 writer.close(raise_errors=False, abort=True)
