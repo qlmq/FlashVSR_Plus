@@ -32,15 +32,17 @@ the float32 path). At 1080p with the `FHD: Performance` options and
 `--decode-every 60`, a 1535-frame video ran 3.4 times as fast, with a RAM
 peak of 25 instead of 47 GiB.
 
-With tiles or `--full-frame`, the quantized frames of each chunk go to a
-page-locked buffer on a side CUDA stream, and a worker thread hands them to
-the encoder, so the device-to-host copy no longer blocks the next chunk. The
-input chunks read ahead are kept as they are rather than copied once more,
+With tiles or `--full-frame`, the quantized frames go, one color-correction
+batch at a time, to page-locked buffers on a side CUDA stream, and the
+encoder's writer thread pipes them to ffmpeg straight from those buffers once
+the copy is done, so the device-to-host copy no longer blocks the next chunk.
+The input chunks read ahead are kept as they are rather than copied once more,
 and the LQ projection reads its window as a view. Outputs are bit-identical.
 For 180 4K frames with the `4K: Performance` options, the main thread's input
 and color/quantize time went from 7.7 s to 4.4 s (about 1% faster overall,
-within the run-to-run spread), for about 1.6 GiB more RAM (two page-locked frame buffers
-and the uncopied input chunks).
+within the run-to-run spread), for about 1.6 GiB more RAM at the time (the
+uncopied input chunks and two chunks of frame buffers; the frame buffers were
+cut later, see [RAM and page file](#ram-and-page-file-windows)).
 
 The `--cf` wavelet color correction also runs as Triton kernels (CUDA): each
 level blurs the output and the reference in one memory-bound pass, and the
@@ -188,6 +190,22 @@ free. Two changes, both without effect on the output:
 The system's total with AV1 SVT, 29 GiB of it in use before the job, went
 from 87.6 to 75 GiB for `4K: Balanced`, and `4K: Quality` now peaks at 77 GiB.
 A larger page file raises the limit; hardly anything is written to it.
+
+Later, the finished frames went to the encoder straight from the page-locked
+buffers they are copied into (each chunk used to be copied once more into
+ordinary memory for the encoder's thread), and those buffers are added only
+while the encoder falls behind: one chunk (0.74 GiB at 4K) while it keeps up,
+three at most (before: always two, plus the copies). Same output and speed;
+180 frames from a 720p input, the same code before and after:
+
+| Preset, encoder | Speed (fps) | Peak RAM | Job's commit (python) | System commit during the job |
+|---|---|---|---|---|
+| `4K: Balanced`, AV1 NVENC | 1.827 / 1.837 → 1.842 / 1.843 | 24.1 → 22.7 GiB | — | +40.3 / +40.6 → +38.7 / +38.4 GiB |
+| `4K: Balanced`, AV1 SVT | 1.579 / 1.583 → 1.582 / 1.584 | 24.1 → 22.7 GiB | 36.6 / 36.1 → 34.1 / 34.3 GiB | +47.8 / +47.5 → +45.6 / +45.6 GiB |
+| `4K: Quality`, AV1 SVT | 0.950 → 0.954 | 26.6 → 25.1 GiB | 37.7 → 34.9 GiB | +48.9 → +46.0 GiB |
+
+Stopping a job while it waits for a slow encoder also ends sooner (1.3 s
+instead of 6.5 s in a test with a deliberately slow encoder).
 
 ### Reserved VRAM on long runs
 

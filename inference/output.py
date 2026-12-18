@@ -680,9 +680,9 @@ class ShrinkingWriter:
         return self.writer.to_frames(shrink_video(video, *self.size), out=out,
                                      value_range=value_range)
 
-    def append_frames(self, frames):
+    def append_frames(self, frames, **kwargs):
         """Frames from to_frames (already downscaled)."""
-        return self.writer.append_frames(frames)
+        return self.writer.append_frames(frames, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self.writer, name)
@@ -761,7 +761,8 @@ class IncrementalVideoWriter:
 
     Frames are piped to ffmpeg from a background thread, so encoding
     back-pressure overlaps inference. ``queue_chunks`` bounds how many
-    appended chunks may wait in RAM. With ``path`` None the encode goes to
+    appended chunks may wait in RAM (a caller that lends its buffers, see
+    append_frames, bounds them itself). With ``path`` None the encode goes to
     ffmpeg's null muxer (``--benchmark encode``): same encoder work, no file.
     """
 
@@ -783,7 +784,9 @@ class IncrementalVideoWriter:
         self._error: BaseException | None = None
         self._closed = False
         self._aborting = False
-        self._queue: queue.Queue = queue.Queue(maxsize=max(1, queue_chunks))
+        self._dtype = None
+        self._queue: queue.Queue = queue.Queue()
+        self._room = threading.Semaphore(max(1, queue_chunks))
         self._thread = threading.Thread(target=self._consume, name="video-writer", daemon=True)
         self._thread.start()
 
@@ -806,38 +809,58 @@ class IncrementalVideoWriter:
 
     def _consume(self) -> None:
         while True:
-            frames = self._queue.get()
-            if frames is self._CLOSE:
+            item = self._queue.get()
+            if item is self._CLOSE:
                 return
-            if self._error is not None or self._aborting:
-                continue  # drain without writing after a failure or an abort
+            frames, ready, release = item
+            if release is None:
+                self._room.release()
+            frame = None
             try:
-                if self.writer is None:
-                    self._open(frames[0])
-                for frame in frames:
-                    self.writer.write(frame)
+                # After a failure or an abort the queue is only drained.
+                if self._error is None and not self._aborting:
+                    if ready is not None:
+                        ready()
+                    if self.writer is None:
+                        self.first_frame = frames[0].copy()
+                        self._open(self.first_frame)
+                    for frame in frames:
+                        if self._aborting:
+                            break
+                        self.writer.write(frame)
             except BaseException as error:
                 self._error = error
+            # Not kept in memory until the next ones arrive.
+            del item, frames, frame
+            if release is not None:
+                release()
 
     def _check(self) -> None:
         if self._error is not None:
             raise RuntimeError(f"video encoder failed: {self._error}") from self._error
 
-    def append_frames(self, frames: np.ndarray) -> None:
-        """Queue ``[F,H,W,3]`` uint8 or uint16 frames; the array must not be reused."""
+    def append_frames(self, frames: np.ndarray, *, ready=None, release=None) -> None:
+        """Queue ``[F,H,W,3]`` uint8 or uint16 frames.
+
+        The array must not be reused, unless it is lent: ``release()`` then
+        tells, from the writer thread, that the frames have been written (or
+        dropped after a failure). ``ready()`` is called on that thread before
+        they are read, e.g. to wait for their copy from the GPU.
+        """
         if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype not in (np.uint8, np.uint16):
             raise ValueError("Expected [F,H,W,3] uint8 or uint16 frames")
-        if self.frame_count and (frames.dtype == np.uint16) != (self.first_frame.dtype == np.uint16):
+        if self.frame_count and frames.dtype != self._dtype:
             raise ValueError("frame bit depth changed within one video")
         if self._closed:
             raise RuntimeError("writer is closed")
         self._check()
         if not len(frames):
             return
-        if self.first_frame is None:
-            self.first_frame = frames[0].copy()
+        self._dtype = frames.dtype
         self.frame_count += len(frames)
-        self._queue.put(frames)
+        if release is None:
+            self._room.acquire()
+        self._queue.put((frames, ready, release))
 
     def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
         """The frames append would queue for ``video`` [1,C,F,H,W] (into ``out``)."""
@@ -956,13 +979,15 @@ class DiscardingVideoWriter:
         self.shape = None
         self.first_frame_dtype = None
 
-    def append_frames(self, frames: np.ndarray) -> None:
+    def append_frames(self, frames: np.ndarray, *, ready=None, release=None) -> None:
         if frames.ndim != 4 or frames.shape[-1] != 3 or frames.dtype not in (np.uint8, np.uint16):
             raise ValueError("Expected [F,H,W,3] uint8 or uint16 frames")
         if len(frames):
             self.shape = frames.shape[1:3]
             self.first_frame_dtype = self.first_frame_dtype or frames.dtype
             self.frame_count += len(frames)
+        if release is not None:
+            release()  # nothing reads them
 
     def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
         if video.shape[1] == 1:
