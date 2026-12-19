@@ -76,7 +76,7 @@
   "ALAC (lossless)": "ALAC（可逆）",
   "PCM (lossless)": "PCM（可逆）",
   "AAC 320 kb/s": "AAC 320 kb/s",
-  "When the source audio cannot be copied into the output container as it is (DVD LPCM into .mp4 / .mkv / .mov, TrueHD into .mp4 / .mov, FLAC / Opus into .mov): stop before the model loads, or convert it. Checked before the run; audio that can be copied is always copied.": "入力の音声をそのまま出力のコンテナにコピーできないとき（DVD の LPCM を .mp4 / .mkv / .mov へ、TrueHD を .mp4 / .mov へ、FLAC / Opus を .mov へ）に、モデルの読み込み前に止めるか、変換するか。開始前に確認する。コピーできる音声は常にそのままコピーする。",
+  "When the source audio cannot be copied into the output container as it is (DVD LPCM into .mp4 / .mkv / .mov, TrueHD into .mp4 / .mov, FLAC / Opus into .mov): stop before inference starts, or convert it. Checked while the model loads; audio that can be copied is always copied.": "入力の音声をそのまま出力のコンテナにコピーできないとき（DVD の LPCM を .mp4 / .mkv / .mov へ、TrueHD を .mp4 / .mov へ、FLAC / Opus を .mov へ）に、推論の開始前に止めるか、変換するか。モデルの読み込み中に確認する。コピーできる音声は常にそのままコピーする。",
   "Cannot parse the extra arguments: {error}": "追加引数を解釈できません: {error}",
   "Cannot read the file ({error})": "ファイルを読めません（{error}）",
   "Cannot read the settings files": "設定ファイルを読み込めません",

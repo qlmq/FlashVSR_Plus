@@ -1,6 +1,7 @@
 # Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
 #   (--dit-quant) and KV options, timing report, GUI progress events, sage_block_sparse kernel choice,
-#   input read-ahead started before model loading.
+#   input read-ahead started before model loading, start-up checks and large imports run while the
+#   model loads.
 from __future__ import annotations
 
 import argparse
@@ -9,6 +10,8 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from datetime import datetime
 from pathlib import Path
 
@@ -422,6 +425,51 @@ def _watch_cancel() -> None:
     threading.Thread(target=watch, name="cancel-watch", daemon=True).start()
 
 
+def _preload_modules(args: argparse.Namespace) -> None:
+    """Import the large packages the setup imports anyway on a thread, so
+    they load during the checks and the weight loading: comfy_kitchen (about
+    2 s, with torch._dynamo) and tensorrt. A failed import is ignored here;
+    the import where the package is used raises it again."""
+    names = []
+    if (args.dit_quant in ("int8", "w4a4") or args.lq_proj_dtype == "int4"
+            or args.attn_kernel == "sol_attn"):
+        names.append("comfy_kitchen")
+    if args.decoder_tensorrt:
+        names.append("tensorrt")
+    if not names:
+        return
+    if "comfy_kitchen" in names:
+        # The DiT is built on the meta device, where the first random
+        # initialization imports this module and sympy (about 490 modules,
+        # 0.5 s); comfy_kitchen imports them too. Two threads importing the
+        # same modules at once can see one partly initialized, so this thread
+        # imports them first (the build would anyway).
+        try:
+            import torch.fx.experimental.symbolic_shapes  # noqa: F401
+        except ImportError:
+            pass
+
+    def load() -> None:
+        import importlib
+
+        for name in names:
+            try:
+                importlib.import_module(name)
+            except Exception:
+                pass
+
+    threading.Thread(target=load, name="preload", daemon=True).start()
+
+
+def _check_result(future: Future):
+    """The result of a start-up check, raising its error. Waits in short
+    steps: on Windows a wait without a timeout cannot be interrupted (Ctrl+C,
+    the GUI's cancel)."""
+    while not future.done():
+        wait_futures([future], timeout=0.1)
+    return future.result()
+
+
 def _ignored_options(args: argparse.Namespace) -> list[str]:
     """Warnings for options that have no effect with the others given."""
     defaults = build_parser()
@@ -685,6 +733,7 @@ def main() -> None:
         # original's default) cannot work. A value set by the user (or
         # .env) wins.
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    _preload_modules(args)
     if args.progress_json:
         _watch_cancel()
     root = Path(__file__).resolve().parents[1]
@@ -756,16 +805,23 @@ def main() -> None:
     )
     paths = model_paths_for_mode(root, args.mode, args.ckpt_dir)
     warnings = _ignored_options(args)
+    video_encoder = video_encoder_from_args(args, preflight=False)
+    # The test encode (2.1 s for SVT-AV1) and the audio check run while the
+    # model loads; their errors are raised before the Job section, still
+    # before any inference.
+    checks = ThreadPoolExecutor(max_workers=2, thread_name_prefix="check")
     # --benchmark inference still quantizes to the codec's bit depth but never
     # encodes, so it skips the test encode.
-    video_encoder = video_encoder_from_args(args, preflight=args.benchmark != "inference")
+    preflight = None if args.benchmark == "inference" else checks.submit(video_encoder.preflight)
     # The source audio is muxed in at the very end; find out now whether the
     # output container takes it (or how it is converted, --audio-fallback).
-    audio_note = None
+    audio_check = None
     if not args.benchmark:
         from inference.output import check_source_audio
 
-        audio_note = check_source_audio(args.input, output, video_encoder.audio_fallback)
+        audio_check = checks.submit(
+            check_source_audio, args.input, output, video_encoder.audio_fallback)
+    checks.shutdown(wait=False)  # the submitted checks still run
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available; run this command with host GPU access")
@@ -890,6 +946,9 @@ def main() -> None:
         )
         console.row("Kernels", " · ".join(kernels))
         torch.cuda.reset_peak_memory_stats(device)
+        if preflight is not None:
+            _check_result(preflight)
+        audio_note = _check_result(audio_check) if audio_check is not None else None
 
         # Job --------------------------------------------------------------------
         console.section("Job")

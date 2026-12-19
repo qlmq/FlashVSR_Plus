@@ -1,8 +1,10 @@
 # Modified from the original FlashVSR+ (2026): ffmpeg decoding with color matrix / range / SAR
-#   handling, 16-bit input, prefetching, frame count, pinned staging for LQ uploads.
+#   handling, 16-bit input, prefetching, frame count, pinned staging for LQ uploads, one probe
+#   per path.
 from __future__ import annotations
 
 import atexit
+import functools
 import queue
 import re
 import shutil
@@ -220,11 +222,15 @@ class VideoProbe:
         return int(match.group(1)) if match else (16 if "64" in self.pixel_format or "48" in self.pixel_format else 8)
 
 
+@functools.lru_cache(maxsize=16)
 def probe_video(path) -> VideoProbe:
     """Read size, frame rate, YUV matrix/range and SAR of the first video stream.
 
     Untagged streams use the usual convention: BT.709 for HD (height >= 720),
     BT.601 for SD (DVD); limited range unless the pixel format is yuvj*.
+
+    Remembered per path for the process (a run probes its input for the output
+    size, the report and the reader, 0.15 s each); errors are not remembered.
     """
     completed = subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],

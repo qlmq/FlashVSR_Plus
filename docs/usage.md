@@ -160,8 +160,8 @@ showed no such cap and get no ceiling.
 Option spellings differ between ffmpeg builds (e.g. `-spatial_aq` vs
 `-spatial-aq`), so the built-in NVENC options are matched against
 `ffmpeg -h encoder=hevc_nvenc`; any the bundled ffmpeg lacks are skipped with a
-warning. A one-second test encode runs before the model is loaded, so encoder
-problems are reported immediately. The input's audio stream is copied as
+warning. A one-second test encode runs while the model loads, so encoder
+problems are reported before inference starts. The input's audio stream is copied as
 before, up to the end of the video; every video frame is kept (the original
 dropped the last ones when the audio ended first or together with the video).
 
@@ -353,7 +353,7 @@ Options that have no effect with the others given (`--decoder-int8` without `--d
 | `--x265-params STR` | empty | Extra `key=value:key=value` x265 parameters; they override the built-in tuning. |
 | `--x264-params STR` | empty | Extra `key=value:key=value` x264 parameters; they override the built-in tuning. |
 | `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
-| `--audio-fallback {stop,flac,alac,pcm,aac}` | `stop` | When the source audio cannot be copied into the output container as it is (DVD LPCM into `.mp4` / `.mkv` / `.mov`, TrueHD into `.mp4` / `.mov`, FLAC / Opus into `.mov`): `stop` before the model loads (checked by writing a second of it), or convert it to FLAC (lossless, not into `.mov`), ALAC (lossless), PCM (lossless, 16 or 24-bit as the source) or AAC 320 kb/s. Audio that can be copied is always copied. |
+| `--audio-fallback {stop,flac,alac,pcm,aac}` | `stop` | When the source audio cannot be copied into the output container as it is (DVD LPCM into `.mp4` / `.mkv` / `.mov`, TrueHD into `.mp4` / `.mov`, FLAC / Opus into `.mov`): `stop` before inference starts (checked by writing a second of it while the model loads), or convert it to FLAC (lossless, not into `.mov`), ALAC (lossless), PCM (lossless, 16 or 24-bit as the source) or AAC 320 kb/s. Audio that can be copied is always copied. |
 | `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options, `-tune` and the quality included. |
 | `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`, `temporary`) and stop like Ctrl+C on a `cancel` line on stdin. |
 

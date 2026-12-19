@@ -377,9 +377,9 @@ class TiledStreamRunner(StreamRunner):
             raise ValueError("cached stream inference supports exactly one denoising step")
         input_stream = lq_video
         tiling = self.config.tiling
-        first_frame = input_stream.window(0, 1)
-        height, width = first_frame.shape[-2:]
-        del first_frame
+        # The size only: a LazyWindow is not gathered (window() would enlarge
+        # the first frame on the CPU, 0.15 s at 4K, 0.37 s for 16-bit input).
+        height, width = input_stream.lazy_window(0, 1).shape[-2:]
         if tiling.full_frame:
             # One tile covering the whole frame, padded up to the model's
             # 128-pixel grid (e.g. 2160 -> 2176) and cropped after decoding.

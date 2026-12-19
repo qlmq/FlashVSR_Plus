@@ -77,6 +77,18 @@ and the FHD peak RAM from 12.3 to 9.9 GiB; the weights and the output are
 unchanged. If the checkpoints do not cover every parameter, the model is
 built the regular way.
 
+The test encode and the audio check run on threads while the model loads, and
+so does the import of the large packages the quantized presets use
+(comfy-kitchen, about 2 s with `torch._dynamo`, and TensorRT); a failed check
+stops the run after loading, still before inference. The meta-device build no
+longer divides the random modulation values (the checkpoint replaces them),
+which had imported `torch._dynamo` (1-2 s) also for the presets without
+comfy-kitchen. The input is probed once instead of up to three times, and the
+tiled runner reads the frame size without enlarging the first frame. From the
+start of `main()` to the start of inference, `4K: Balanced` from a 720p input,
+three runs each: 6.4 / 6.4 / 6.3 → 4.5 / 4.4 / 4.5 s with AV1 NVENC and
+7.6 / 7.6 / 7.5 → 4.5 / 4.5 / 4.5 s with AV1 SVT, same output.
+
 ### Fewer GPU stalls (bit-identical)
 
 A set of changes keeps the GPU queue from running empty between layers and

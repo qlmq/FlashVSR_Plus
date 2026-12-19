@@ -450,7 +450,8 @@ class VideoEncoderConfig:
         return False
 
     def preflight(self) -> None:
-        """Encode a short synthetic clip to fail fast before model loading."""
+        """Encode a short synthetic clip, so encoder problems stop the run
+        before inference (run_stream runs it while the model loads)."""
         if self.spec.family == "svtav1" and _encoder_help(self.codec) is None:
             raise RuntimeError(
                 f"{self.codec} is not in this ffmpeg ({imageio_ffmpeg.get_ffmpeg_exe()}). "
@@ -1338,7 +1339,7 @@ def add_video_encoder_args(parser) -> None:
         "--audio-fallback", choices=AUDIO_FALLBACKS, default=defaults.audio_fallback,
         help="when the source audio cannot be copied into the output container as it is "
              "(DVD LPCM into mp4 / mkv / mov, TrueHD into mp4 / mov, FLAC / Opus into mov; "
-             "checked before the model loads): stop, or convert it to flac (lossless, not "
+             "checked while the model loads): stop, or convert it to flac (lossless, not "
              "into mov), alac (lossless), pcm (lossless, 16 or 24-bit) or aac "
              f"({AAC_BITRATE}) (default: {defaults.audio_fallback})",
     )

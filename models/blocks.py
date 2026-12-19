@@ -1,5 +1,6 @@
 # Modified from the original FlashVSR+ (2026): fused modulation / gated residual, FFN token
-#   slabs, residuals + LayerNorm + modulation (+ INT8 quantization) of each Linear input in one pass.
+#   slabs, residuals + LayerNorm + modulation (+ INT8 quantization) of each Linear input in one pass,
+#   no division on the meta device at build time.
 from __future__ import annotations
 
 import torch
@@ -43,6 +44,17 @@ class PendingResidual:
         return out
 
 
+def _initial_modulation(rows: int, dim: int) -> torch.Tensor:
+    """The modulation parameter's random start, ``randn / sqrt(dim)``.
+
+    On the meta device (the DiT is built there and adopts the checkpoint's
+    tensors, see inference/loading/loader.py) the value is never used, and the
+    division would import torch._dynamo through the meta kernels (1 to 2 s per
+    job), so it is skipped."""
+    value = torch.randn(1, rows, dim)
+    return value if value.is_meta else value / dim**0.5
+
+
 class DiTBlock(nn.Module):
     def __init__(
         self,
@@ -63,7 +75,7 @@ class DiTBlock(nn.Module):
             nn.GELU(approximate="tanh"),
             nn.Linear(ffn_dim, dim),
         )
-        self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
+        self.modulation = nn.Parameter(_initial_modulation(6, dim))
 
     def forward(
         self,
@@ -231,7 +243,7 @@ class OutputHead(nn.Module):
         self.patch_size = patch_size
         self.norm = nn.LayerNorm(dim, eps=eps, elementwise_affine=False)
         self.proj = nn.Linear(dim, out_channels * patch_size[0] * patch_size[1] * patch_size[2])
-        self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
+        self.modulation = nn.Parameter(_initial_modulation(2, dim))
 
     def forward(self, x: torch.Tensor, timestep_embedding: torch.Tensor) -> torch.Tensor:
         # Same object for the whole job (see FlashVSRDiT.forward_stream).
