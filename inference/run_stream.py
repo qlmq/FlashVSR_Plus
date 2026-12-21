@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
-#   (--dit-quant) and KV options, timing report, GUI progress events, sage_block_sparse kernel choice,
+#   (--dit-quant) and KV options, timing report, progress events for front ends, sage_block_sparse kernel choice,
 #   input read-ahead started before model loading, start-up checks and large imports run while the
 #   model loads.
 from __future__ import annotations
@@ -379,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--progress-json",
         action="store_true",
         help="also print machine-readable progress lines ('@@progress {json}') for "
-             "front ends such as the GUI, and stop the run like Ctrl+C on a 'cancel' "
+             "front ends (such as Migaki), and stop the run like Ctrl+C on a 'cancel' "
              "line on stdin (default: false)",
     )
     add_video_encoder_args(parser)
@@ -393,14 +393,14 @@ def parse_args() -> argparse.Namespace:
 PROGRESS_PREFIX = "@@progress "
 
 
-# Exit status of a canceled run (Ctrl+C, or "cancel" from the GUI).
+# Exit status of a canceled run (Ctrl+C, or "cancel" from a front end).
 CANCELED_EXIT_CODE = 130
 
 
 def _watch_cancel() -> None:
-    """With --progress-json (started by the GUI): a "cancel" line on stdin
+    """With --progress-json (started by a front end): a "cancel" line on stdin
     stops the run like Ctrl+C, so the encoder is stopped and the temporary
-    files are removed. The GUI has no console to send Ctrl+C to, and killing
+    files are removed. A front end has no console to send Ctrl+C to, and killing
     the process would leave them behind. Raised in the main thread once it
     returns from what it is waiting for (a CUDA sync, a queue).
 
@@ -464,7 +464,7 @@ def _preload_modules(args: argparse.Namespace) -> None:
 def _check_result(future: Future):
     """The result of a start-up check, raising its error. Waits in short
     steps: on Windows a wait without a timeout cannot be interrupted (Ctrl+C,
-    the GUI's cancel)."""
+    a front end's cancel)."""
     while not future.done():
         wait_futures([future], timeout=0.1)
     return future.result()
@@ -538,7 +538,7 @@ def _emit(enabled: bool, event: str, **fields) -> None:
         import json
 
         # One write with the newline: the encoder's ffmpeg shares this pipe
-        # (merged with stderr by the GUI) and could land between two writes.
+        # (merged with stderr by a front end) and could land between two writes.
         sys.stdout.write(
             PROGRESS_PREFIX + json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n"
         )
@@ -989,7 +989,7 @@ def main() -> None:
 
         def on_progress(event) -> None:
             if isinstance(event, TemporaryFile):
-                # For the GUI, which removes it if it has to kill the run.
+                # For the front end, which removes it if it has to kill the run.
                 _emit(emit, "temporary", path=event.path)
             elif isinstance(event, ChunkProgress):
                 total_frames, exact = frame_total()

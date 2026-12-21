@@ -1,6 +1,6 @@
 # Installation
 
-[← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Batch GUI](gui.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
+[← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
 
 ## Requirements
 
@@ -26,15 +26,14 @@ attention backends, from the lock file `uv.lock`:
 uv sync
 ```
 
-This creates `.venv` in the repository root (the [Batch GUI](gui.md)
-shortcut uses it as before) and installs:
+This creates `.venv` in the repository root and installs:
 
 - PyTorch `+cu132` from the PyTorch package index.
 - The project itself (`flashvsr-plus`) and `operators/flashvsr_attn`, both
   editable.
 - Prebuilt Windows wheels of `flash-attn` and `block-sparse-attn` from a
   third-party Hugging Face repository.
-- Every dependency group in `pyproject.toml`: `runtime`, `gui`, `kernels`,
+- Every dependency group in `pyproject.toml`: `runtime`, `kernels`,
   `tensorrt` and `attn`.
 
 Leave out a group with `--no-group`, e.g. `uv sync --no-group tensorrt`. The
@@ -44,8 +43,8 @@ nothing, and `requirements.txt` stays available for pip.
 - `uv sync` removes packages from `.venv` that are not in the lock file.
 - After changing a group, run `uv lock`.
 - `uv lock --upgrade` moves everything to newer versions.
-- `uv run python -m gui` runs a command in the environment without activating
-  it.
+- `uv run python -m inference.run_stream ...` runs a command in the environment
+  without activating it.
 
 ## Install with pip
 
@@ -72,7 +71,6 @@ of them are optional for plain inference:
 | `triton-windows` (Windows only) | Fused Triton kernels (`--fast-norm`, RoPE / modulation / residual kernels, `triton_block_sparse`, `sage_block_sparse`). Linux PyTorch wheels already include Triton. |
 | `comfy-kitchen` | `--dit-quant int8`, the fused activation quantizer of `--dit-quant fp8`, and `--attn-kernel sol_attn`. |
 | `psutil` | Peak RAM and installed RAM in the run summary. |
-| `PySide6-Essentials` | The [Batch GUI](gui.md). |
 | `python-dotenv` | Reading the [`.env` file](usage.md#environment-file-env). |
 | `tensorrt-cu13` (or `-cu12`), `onnx`, `onnxscript` | `--decoder-tensorrt` only. Not listed as a requirement (large, and tied to the CUDA major version of your PyTorch build). |
 

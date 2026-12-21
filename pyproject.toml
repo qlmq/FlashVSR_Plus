@@ -33,7 +33,6 @@ runtime = [
   "python-dotenv>=1.0",
   "psutil>=5.9",
 ]
-gui = ["PySide6-Essentials>=6.8"]
 # Triton kernels and the INT8 / FP8 DiT layers.
 kernels = [
   "triton-windows",

@@ -4,12 +4,11 @@
 
 <p>An unofficial fork of
 <a href="https://github.com/OpenImagingLab/FlashVSR_Plus">FlashVSR+</a>
-for upscaling DVD to HD video to 4K on a consumer GPU, with a batch GUI.</p>
+for upscaling DVD to HD video to 4K on a consumer GPU, from the command line.</p>
 
 <p>
   <a href="docs/installation.md">Installation</a> ·
   <a href="docs/usage.md">Command line</a> ·
-  <a href="docs/gui.md">Batch GUI</a> ·
   <a href="docs/performance.md">Speed and memory</a> ·
   <a href="docs/README_ORIGINAL.md">Original README</a>
 </p>
@@ -32,11 +31,13 @@ fork runs it on a 16 GB GPU and adds:
 - **Correct input colors** (the stream's own YUV matrix, range and chroma
   siting; anamorphic DVDs keep their aspect) and 16-bit input for 10/12-bit
   sources.
-- **Encoding:** HEVC 10-bit with NVENC by default; AV1, H.264 and lossless
-  FFV1, with every encoder parameter available.
-- **Batch GUI:** a job queue with processing and encoding presets.
+- **Encoding:** H.264 (libx264) as in the original by default; HEVC, AV1
+  (NVENC and CPU) and lossless FFV1, with every encoder parameter available.
+- **Front-end friendly:** machine-readable progress (`--progress-json`),
+  cancel from stdin, and [presets](docs/usage.md#presets) that combine the
+  added options.
 - **Original behavior by default:** options that change the output are off
-  unless given; the GUI presets turn them on.
+  unless given; the presets turn them on.
 
 ## Requirements
 
@@ -59,39 +60,17 @@ See [Installation](docs/installation.md) for details.
    [Hugging Face](https://huggingface.co/ruchangyao/FlashVSR_plus/tree/main)
    into `ckpts/` (see [Model files](docs/installation.md#model-files)).
 
-3. Start the GUI: double-click `make-shortcut.bat` once to create a
-   `FlashVSR+` shortcut, or run
-
-   ```bash
-   uv run python -m gui
-   ```
-
-   Or use the command line, which writes `input-flashvsrp.mp4` next to the
-   input:
+3. Run it; this writes `input-flashvsrp.mp4` next to the input:
 
    ```bash
    uv run python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
    ```
 
-## Batch GUI
-
-Drop videos or folders onto the job list, pick a processing preset (`4K` /
-`FHD`, each in `Quality`, `Balanced`, `Performance` or `Fastest`) and an encoding preset,
-and start the queue. Every job runs in its own process and keeps its own
-settings; hovering over an option shows its CLI option and how it changes
-quality, speed, VRAM and RAM. The GUI is in English and can be translated
-(Japanese is included).
-
-![Batch GUI](docs/images/gui.png)
-
-See [Batch GUI](docs/gui.md) for details.
-
 ## Documentation
 
 - [Installation](docs/installation.md): uv / pip, optional packages, model files
 - [Command line](docs/usage.md): tiles and full frame, input decoding, output
-  size and encoding, `.env`, every added option
-- [Batch GUI](docs/gui.md): presets, settings, translation
+  size and encoding, presets, `.env`, every added option
 - [Speed and memory](docs/performance.md): how each speed-up works, with
   measurements and what did not help
 - [Original README](docs/README_ORIGINAL.md): the original FlashVSR+

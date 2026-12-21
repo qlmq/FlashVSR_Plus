@@ -29,7 +29,6 @@ X26X_PRESETS = (
     "ultrafast", "superfast", "veryfast", "faster", "fast",
     "medium", "slow", "slower", "veryslow", "placebo",
 )
-X265_PRESETS = X26X_PRESETS  # x264 uses the same names
 X265_TUNES = ("none", "grain", "psnr", "ssim", "fastdecode", "zerolatency", "animation")
 X264_TUNES = (
     "none", "film", "animation", "grain", "stillimage", "psnr", "ssim", "fastdecode",
@@ -38,7 +37,6 @@ X264_TUNES = (
 NVENC_PRESETS = ("p1", "p2", "p3", "p4", "p5", "p6", "p7")
 NVENC_TUNES = ("none", "hq", "uhq", "ll", "ull", "lossless")
 H264_NVENC_TUNES = ("none", "hq", "ll", "ull", "lossless")  # uhq is HEVC / AV1 only
-AV1_CQ_DEFAULT = 20.0
 # SVT-AV1 (libsvtav1, CPU): presets 0 (slowest) to 13; the research presets
 # -2 / -1 are left out. Tunes are SVT's own (passed as svtav1-params tune=N);
 # IQ (3) supports only all-intra / low-delay and is not offered.
@@ -76,7 +74,7 @@ class CodecSpec:
     tune: str | None
     extension: str                   # default output container
     hevc: bool = False               # needs the "hvc1" tag in MP4/MOV
-    threads: int | None = None       # x265 pool / x264, FFV1 threads; 0 = ffmpeg's auto
+    threads: int | None = None       # FFV1 threads (0 = ffmpeg's auto); None: not passed
     max_quality: int = 51            # upper bound of CQ / CRF
     nvenc_extra: tuple[str, ...] = ()  # codec-specific NVENC options (before --nvenc-options)
 
@@ -102,64 +100,39 @@ _X264_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
 _SVTAV1_FORMATS = {"yuv420p10le": "yuv420p10le", "p010le": "yuv420p10le", "yuv420p": "yuv420p"}
 _FFV1_FORMATS = {**_X26X_FORMATS, "yuv444p": "yuv444p"}
 
-# Per-codec defaults, aimed at maximum practical quality for live action.
-# H.264 defaults to 8-bit 4:2:0, the format every player decodes.
+# Per-codec defaults. libx264 is the original FlashVSR+ output (imageio's
+# writer: -preset veryfast, quality 5 = -crf 25, yuv420p, no tune, no
+# parameters, threads left to x264). The other codecs, which the original does
+# not have, default to roughly the same quality (estimated, not measured),
+# HEVC / AV1 in 10 bits. A front end that wants more passes its own preset,
+# quality, tune and parameters.
 CODECS: dict[str, CodecSpec] = {
     "hevc_nvenc": CodecSpec("nvenc", NVENC_PRESETS, NVENC_TUNES, _NVENC_HEVC_FORMATS,
-                            "yuv420p10le", "p7", 16.0, "uhq", ".mp4", hevc=True,
+                            "yuv420p10le", "p4", 28.0, "hq", ".mp4", hevc=True,
                             nvenc_extra=HEVC_NVENC_RATE_LIMIT),
     "libx265": CodecSpec("x265", X26X_PRESETS, X265_TUNES, _X26X_FORMATS,
-                         "yuv420p10le", "slow", 16.0, "none", ".mp4", hevc=True, threads=32),
+                         "yuv420p10le", "fast", 27.0, "none", ".mp4", hevc=True),
     "h264_nvenc": CodecSpec("nvenc", NVENC_PRESETS, H264_NVENC_TUNES, _NVENC_H264_FORMATS,
-                            "yuv420p", "p7", 16.0, "hq", ".mp4"),
-    # AV1 CQ runs 0-63; AV1_CQ_DEFAULT matches hevc_nvenc CQ 16 (see below).
+                            "yuv420p", "p4", 26.0, "hq", ".mp4"),
+    # AV1 CQ runs 0-63.
     "av1_nvenc": CodecSpec("nvenc", NVENC_PRESETS, NVENC_TUNES, _NVENC_AV1_FORMATS,
-                           "yuv420p10le", "p7", AV1_CQ_DEFAULT, "uhq", ".mp4", max_quality=63),
+                           "yuv420p10le", "p4", 33.0, "hq", ".mp4", max_quality=63),
     "libx264": CodecSpec("x264", X26X_PRESETS, X264_TUNES, _X264_FORMATS,
-                         "yuv420p", "slow", 16.0, "film", ".mp4", threads=32),
+                         "yuv420p", "veryfast", 25.0, "none", ".mp4"),
     # SVT-AV1 on the CPU (needs an ffmpeg built with libsvtav1, e.g. a "full"
     # build via IMAGEIO_FFMPEG_EXE). CRF 0-63; VQ tune with variance boost.
     "libsvtav1": CodecSpec("svtav1", SVTAV1_PRESETS, SVTAV1_TUNES, _SVTAV1_FORMATS,
-                           "yuv420p10le", "2", 16.0, "vq", ".mp4",
+                           "yuv420p10le", "8", 32.0, "vq", ".mp4",
                            max_quality=63),
     # Lossless intra-only archive / editing format; MP4 players rarely know it.
     "ffv1": CodecSpec("ffv1", (), (), _FFV1_FORMATS,
                       "yuv420p10le", None, None, None, ".mkv", threads=0),
 }
 VIDEO_CODECS = tuple(CODECS)
-DEFAULT_VIDEO_CODEC = "hevc_nvenc"
+DEFAULT_VIDEO_CODEC = "libx264"
 # Containers that understand the "hvc1" sample entry (needed by Apple players).
 HVC1_CONTAINERS = (".mp4", ".mov", ".m4v")
 PIXEL_FORMATS = tuple(dict.fromkeys(f for spec in CODECS.values() for f in spec.pixel_formats))
-CODEC_DEFAULTS = {
-    codec: {"preset": spec.preset, "quality": spec.quality, "tune": spec.tune,
-            "pixel_format": spec.pixel_format, "extension": spec.extension,
-            "threads": spec.threads}
-    for codec, spec in CODECS.items()
-}
-
-# Live-action oriented x265 tuning applied on top of the preset:
-# - aq-mode=3: auto-variance AQ with dark-scene bias (less banding in shadows)
-# - psy-rd / psy-rdoq: keep grain and fine texture instead of smoothing it away
-# - sao=0: SAO tends to blur high-frequency detail produced by super-resolution
-# - deblock=-1,-1: slightly weaker deblocking to retain detail
-# - rc-lookahead / bframes: better rate allocation for camera footage
-DEFAULT_X265_TUNING = (
-    "aq-mode=3",
-    "aq-strength=0.8",
-    "psy-rd=2.0",
-    "psy-rdoq=1.0",
-    "sao=0",
-    "deblock=-1,-1",
-    "bframes=8",
-)
-
-# x264 counterpart (on top of the preset and the default "film" tune, which
-# already lowers deblocking and keeps psy-rd for grain).
-DEFAULT_X264_TUNING = (
-    "aq-mode=3",
-    "bframes=8",
-)
 
 # SVT-AV1 tuning on top of the preset and tune (VQ by default):
 # - enable-variance-boost=1: more bits for low-contrast blocks (flat skin,
@@ -189,6 +162,7 @@ FFV1_OPTIONS = (
 # - b_ref_mode middle: half of the B-frames (AV1: every other one) serve as
 #   references, which helps slow camera motion
 # - bf 4: B-frames (supported for H.264 and, on Turing and newer, HEVC)
+# The AQ options are left out with the lossless tune, which refuses them.
 # Each entry lists the accepted spellings of a private hevc_nvenc option; they
 # differ between ffmpeg builds, so the one this ffmpeg knows is picked at run
 # time and unsupported options are skipped with a warning.
@@ -201,6 +175,8 @@ DEFAULT_NVENC_OPTIONS = (
     (("rc-lookahead", "rc_lookahead"), "20"),
     (("b_ref_mode", "b-ref-mode"), "middle"),
 )
+# NVENC refuses adaptive quantization with the lossless tune.
+NVENC_LOSSY_OPTIONS = ("spatial-aq", "temporal-aq", "aq-strength")
 # Generic AVCodecContext options, valid for every encoder.
 GENERIC_NVENC_OPTIONS = ("-b:v", "0", "-bf", "4")
 
@@ -291,11 +267,12 @@ class VideoEncoderConfig:
     ``preset``, ``quality``, ``tune`` and ``pixel_format`` default per codec
     (see CODECS) when left as None. ``quality`` is CQ for the NVENC encoders
     and CRF for x264 / x265; FFV1 is lossless and takes none of the three.
-    ``x265_params`` / ``x264_params`` are appended after the built-in tuning,
-    ``nvenc_options`` (raw ffmpeg options, e.g. "-bf 3") after the built-in
-    NVENC options; in every case the later value wins. ``threads`` sizes the
-    x265 pool and the x264 / FFV1 threads (None: the codec's default, 32 for
-    x264 / x265 on a 16C/32T CPU and 0 = ffmpeg's automatic count for FFV1).
+    ``x265_params`` / ``x264_params`` are passed as they are (x264 and x265
+    have no built-in tuning), ``svtav1_params`` after the built-in tune and
+    tuning, ``nvenc_options`` (raw ffmpeg options, e.g. "-bf 3") after the
+    built-in NVENC options; in every case the later value wins. ``threads``
+    sizes the x265 pool and the x264 / FFV1 threads (None: x264 / x265 choose
+    themselves, FFV1 gets 0 = ffmpeg's automatic count).
     ``audio_fallback`` (one of AUDIO_FALLBACKS) applies when the source audio
     cannot be copied into the output container.
     """
@@ -393,12 +370,16 @@ class VideoEncoderConfig:
                              f"got {self.resolved_threads}")
 
     def x265_param_string(self) -> str:
-        params = [f"pools={self.resolved_threads}", *DEFAULT_X265_TUNING]
+        """--x265-params, after pools= when --video-threads is given."""
+        threads = self.resolved_threads
+        params = [] if threads is None else [f"pools={threads}"]
         params += [p.strip() for p in self.x265_params.split(":") if p.strip()]
         return ":".join(params)
 
     def x264_param_string(self) -> str:
-        params = [f"threads={self.resolved_threads}", *DEFAULT_X264_TUNING]
+        """--x264-params, after threads= when --video-threads is given."""
+        threads = self.resolved_threads
+        params = [] if threads is None else [f"threads={threads}"]
         params += [p.strip() for p in self.x264_params.split(":") if p.strip()]
         return ":".join(params)
 
@@ -408,14 +389,17 @@ class VideoEncoderConfig:
         return ":".join(params)
 
     def _nvenc_default_args(self) -> list[str]:
+        options = DEFAULT_NVENC_OPTIONS
+        if self.resolved_tune == "lossless":
+            options = tuple(o for o in options if o[0][0] not in NVENC_LOSSY_OPTIONS)
         help_text = _encoder_help(self.codec)
         if help_text is None:
             # Cannot inspect this ffmpeg; use the primary spellings as-is.
-            args = [a for names, value in DEFAULT_NVENC_OPTIONS for a in (f"-{names[0]}", value)]
+            args = [a for names, value in options for a in (f"-{names[0]}", value)]
             return args + list(GENERIC_NVENC_OPTIONS) + list(self.spec.nvenc_extra)
         available = _encoder_option_names(help_text)
         args: list[str] = []
-        for names, value in DEFAULT_NVENC_OPTIONS:
+        for names, value in options:
             name = next((n for n in names if n in available), None)
             if name is None:
                 if not self._warned(f"{self.codec}:{names[0]}"):
@@ -493,10 +477,11 @@ class VideoEncoderConfig:
                 *self._nvenc_default_args(),
             ]
         elif family == "x265":
+            x265_params = self.x265_param_string()
             params += [
                 "-preset", self.resolved_preset,
                 "-crf", f"{self.resolved_quality:g}",
-                "-x265-params", self.x265_param_string(),
+                *(["-x265-params", x265_params] if x265_params else []),
             ]
         elif family == "svtav1":
             params += [
@@ -505,10 +490,11 @@ class VideoEncoderConfig:
                 "-svtav1-params", self.svtav1_param_string(),
             ]
         else:
+            x264_params = self.x264_param_string()
             params += [
                 "-preset", self.resolved_preset,
                 "-crf", f"{self.resolved_quality:g}",
-                "-x264-params", self.x264_param_string(),
+                *(["-x264-params", x264_params] if x264_params else []),
             ]
         tune = self.resolved_tune
         # SVT-AV1's tune is part of -svtav1-params.
@@ -543,7 +529,7 @@ class VideoEncoderConfig:
         return info
 
     def summary(self) -> str:
-        """One line for the console, e.g. 'hevc_nvenc · p7 · uhq · cq 16 · p010le'."""
+        """One line for the console, e.g. 'libx264 · veryfast · crf 25 · yuv420p'."""
         if self.spec.lossless:
             return f"{self.codec} · lossless · {self.resolved_pixel_format}"
         preset = self.resolved_preset
@@ -1283,9 +1269,9 @@ def add_video_encoder_args(parser) -> None:
     group = parser.add_argument_group("output video encoding")
     group.add_argument(
         "--video-codec", choices=VIDEO_CODECS, default=defaults.codec,
-        help="encoder: GPU hevc_nvenc / h264_nvenc / av1_nvenc (RTX 40 series and newer), "
-             "CPU libx265 / libx264, or lossless "
-             f"ffv1 (written as .mkv by default) (default: {defaults.codec})",
+        help="encoder: CPU libx264 / libx265 / libsvtav1, GPU h264_nvenc / hevc_nvenc / "
+             "av1_nvenc (RTX 40 series and newer), or lossless ffv1 (written as .mkv by "
+             f"default) (default: {defaults.codec}, as in the original FlashVSR+)",
     )
     group.add_argument(
         "--video-preset", choices=NVENC_PRESETS + X26X_PRESETS + SVTAV1_PRESETS, default=None,
@@ -1315,19 +1301,19 @@ def add_video_encoder_args(parser) -> None:
     )
     group.add_argument(
         "--video-threads", type=int, default=None,
-        help="libx265 thread pool size, libx264 / ffv1 threads; 0 = automatic "
-             "(not for libx265); libsvtav1 takes --svtav1-params lp=N instead "
-             f"(default: {per_codec('threads')})",
+        help="libx265 thread pool size (pools=), libx264 threads (threads=), ffv1 threads; "
+             "0 = automatic (not for libx265); libsvtav1 takes --svtav1-params lp=N instead "
+             "(default: chosen by x264 / x265, ffv1 0)",
     )
     group.add_argument(
         "--x265-params", default=defaults.x265_params,
-        help="extra libx265 parameters 'key=value:key=value', overriding the built-in "
-             f"tuning ({':'.join(DEFAULT_X265_TUNING)})",
+        help="libx265 parameters 'key=value:key=value' (none built in; pools= from "
+             "--video-threads comes first)",
     )
     group.add_argument(
         "--x264-params", default=defaults.x264_params,
-        help="extra libx264 parameters 'key=value:key=value', overriding the built-in "
-             f"tuning ({':'.join(DEFAULT_X264_TUNING)})",
+        help="libx264 parameters 'key=value:key=value' (none built in; threads= from "
+             "--video-threads comes first)",
     )
     group.add_argument(
         "--svtav1-params", default=defaults.svtav1_params,
@@ -1347,7 +1333,8 @@ def add_video_encoder_args(parser) -> None:
         "--nvenc-options", default=defaults.nvenc_options,
         help="extra raw ffmpeg options for the NVENC encoders, e.g. "
              "\"-bf 3 -rc-lookahead 48\", overriding the built-in options "
-             f"({_default_nvenc_summary()}; hevc_nvenc also {' '.join(HEVC_NVENC_RATE_LIMIT)})",
+             f"({_default_nvenc_summary()}; hevc_nvenc also {' '.join(HEVC_NVENC_RATE_LIMIT)}; "
+             "the AQ options are left out with --video-tune lossless)",
     )
 
 

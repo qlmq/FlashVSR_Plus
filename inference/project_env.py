@@ -6,9 +6,6 @@ file override the environment (TEMP and TMP are always set on Windows, so
 anything else would make the file useless for them). Values may reference
 ``${VAR}`` (python-dotenv) or ``%VAR%`` (Windows style), expanded in file
 order. Without python-dotenv nothing happens.
-
-The GUI keeps its own copy in ``gui/__main__.py`` so it does not import this
-package (and PyTorch).
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 # Speed and memory
 
-[← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Batch GUI](gui.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
+[← README](../README.md) · [Installation](installation.md) · [Usage](usage.md) · [Speed and memory](performance.md) · [Original README](README_ORIGINAL.md)
 
 Measurements below are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM, 16-core
 CPU, upscaling 1080p sources to 3840x2160 unless noted. Speed-ups are given
@@ -601,8 +601,8 @@ previous version); all outputs are bit-identical.
 
 ## Speed-first options (Fastest presets)
 
-These trade visible quality for speed. All are off by default; the GUI's
-`4K: Fastest` and `FHD: Fastest` presets turn them on together with the
+These trade visible quality for speed. All are off by default; the
+`4K: Fastest` and `FHD: Fastest` [presets](usage.md#presets) turn them on together with the
 `Performance` options.
 
 `--dit-quant w4a4` (experimental) runs the DiT's 240 large Linear layers with
