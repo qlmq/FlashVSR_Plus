@@ -26,6 +26,9 @@ class InferenceRequest:
     fps: float | None = None
     # 8: decode file inputs as 8-bit RGB; 16: as 16-bit RGB (for 10/12-bit sources).
     input_depth: int = 8
+    # False: the video only, written straight to output_path (the source's
+    # audio is not muxed in; a front end adds it itself).
+    keep_audio: bool = True
     # Benchmarking, nothing is saved. "inference": run everything up to the
     # encoder (color correction, quantization, host copy) and drop the
     # frames. "encode": also encode them, into ffmpeg's null muxer.

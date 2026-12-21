@@ -376,6 +376,11 @@ def build_parser() -> argparse.ArgumentParser:
              "PSNR about 38 dB) (default: none)",
     )
     parser.add_argument(
+        "--no-audio", dest="audio", action="store_false",
+        help="write the video only, straight to the output: the input's audio and "
+             "chapters are not muxed in (default: they are)",
+    )
+    parser.add_argument(
         "--progress-json",
         action="store_true",
         help="also print machine-readable progress lines ('@@progress {json}') for "
@@ -527,6 +532,8 @@ def _ignored_options(args: argparse.Namespace) -> list[str]:
                         ("svtav1_params", "svtav1"), ("nvenc_options", "nvenc")):
         if family != owner:
             rules.append((given(name), f"with {args.video_codec}"))
+    if not args.audio:
+        rules.append((given("audio_fallback"), "with --no-audio"))
     return [
         f"{flags} {'are' if ' / ' in flags else 'is'} ignored {why}" for flags, why in rules if flags
     ]
@@ -816,7 +823,7 @@ def main() -> None:
     # The source audio is muxed in at the very end; find out now whether the
     # output container takes it (or how it is converted, --audio-fallback).
     audio_check = None
-    if not args.benchmark:
+    if not args.benchmark and args.audio:
         from inference.output import check_source_audio
 
         audio_check = checks.submit(
@@ -843,6 +850,7 @@ def main() -> None:
         max_frames=args.max_frames,
         input_depth=input_depth,
         benchmark=args.benchmark,
+        keep_audio=args.audio,
     )
     early_input = None
 
@@ -980,7 +988,8 @@ def main() -> None:
             return total, exact
 
         total_frames, exact = frame_total()
-        bar = console.progress(total_frames)
+        # With --progress-json the front end has each chunk: no line per chunk.
+        bar = console.progress(total_frames, lines=not args.progress_json)
         emit = args.progress_json
         _emit(emit, "start", input=str(Path(args.input).expanduser()),
               output=None if args.benchmark else str(output),
@@ -993,8 +1002,9 @@ def main() -> None:
                 _emit(emit, "temporary", path=event.path)
             elif isinstance(event, ChunkProgress):
                 total_frames, exact = frame_total()
-                if total_frames and event.produced > total_frames:
+                if exact and event.produced > total_frames:
                     # The untiled runner counts DiT chunks, whose last one is padded.
+                    # (Not past an estimate: the count may still go beyond it.)
                     event = dataclasses.replace(
                         event, produced=total_frames,
                         frames=max(0, event.frames - (event.produced - total_frames)))
@@ -1093,3 +1103,13 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nCanceled", file=sys.stderr, flush=True)
         raise SystemExit(CANCELED_EXIT_CODE)
+    except Exception as error:
+        # The traceback as usual, then the reason on one line ("ValueError: ..."):
+        # a front end shows stderr's last line, and a message may span several.
+        import traceback
+
+        traceback.print_exc()
+        first = next((line.strip() for line in str(error).splitlines() if line.strip()), "")
+        print(f"{type(error).__name__}: {first}" if first else type(error).__name__,
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)

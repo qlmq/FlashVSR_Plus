@@ -120,6 +120,7 @@ class FlashVSRInferencePipeline:
         audio_source = (
             Path(request.input_path)
             if destination is not None and request.input_path is not None
+            and request.keep_audio
             else None
         )
         encoded_path = destination
@@ -316,6 +317,7 @@ class FlashVSRInferencePipeline:
         audio_source = (
             Path(request.input_path)
             if destination is not None and request.input_path is not None
+            and request.keep_audio
             else None
         )
         encoded_path = destination

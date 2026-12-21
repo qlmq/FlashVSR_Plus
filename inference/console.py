@@ -303,8 +303,8 @@ class Console:
         else:
             self.write(f"  {self.dim('·')} {self.dim(message)}")
 
-    def progress(self, total: int | None) -> "ProgressBar":
-        return ProgressBar(self, total)
+    def progress(self, total: int | None, *, lines: bool = True) -> "ProgressBar":
+        return ProgressBar(self, total, lines=lines)
 
     def stage_chart(self, timings: dict[str, float], *, min_share: float = 0.01) -> None:
         total = sum(timings.values())
@@ -337,11 +337,12 @@ class ProgressBar:
 
     WIDTH = 28
 
-    def __init__(self, console: Console, total: int | None):
+    def __init__(self, console: Console, total: int | None, *, lines: bool = True):
         import threading
         import time
 
         self.console = console
+        self.lines = lines    # off a terminal: a line per chunk
         self.total = total
         self.started = time.perf_counter()
         self.produced = 0
@@ -402,7 +403,7 @@ class ProgressBar:
         self.last_seconds = event.seconds
         if self.console.tty:
             self._draw()
-        else:
+        elif self.lines:
             c = self.console
             total = f"/{self.total}" if self.total else ""
             self.console.write(
