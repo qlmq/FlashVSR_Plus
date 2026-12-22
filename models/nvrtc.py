@@ -1,4 +1,4 @@
-"""CUDA C kernels compiled at run time with NVRTC (shipped with PyTorch) and
+"""CUDA C kernels compiled at run time with NVRTC (installed with PyTorch) and
 launched through the CUDA driver API on PyTorch's current stream; no compiler
 or build step is needed."""
 
@@ -33,13 +33,21 @@ class NvrtcKernel:
         self.label, self.shared = label, shared
         torch.cuda.init()
         torch.zeros(1, device="cuda")  # make the primary context current
+        # In torch/lib up to PyTorch 2.15, in the nvidia-cuda-nvrtc package from 2.16.
         lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        major = (torch.version.cuda or "").split(".")[0]
+        nvidia = os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), "nvidia",
+                              f"cu{major}")
         try:
             if sys.platform == "win32":
-                self.nvrtc = _library([os.path.join(lib, "nvrtc64_*.dll")])
+                self.nvrtc = _library([
+                    os.path.join(lib, "nvrtc64_*.dll"),
+                    os.path.join(nvidia, "bin", "x86_64", "nvrtc64_*.dll")])
                 self.cuda = ctypes.WinDLL("nvcuda.dll")
             else:
-                self.nvrtc = _library([os.path.join(lib, "libnvrtc*.so*"), "libnvrtc.so*"])
+                self.nvrtc = _library([
+                    os.path.join(lib, "libnvrtc*.so*"),
+                    os.path.join(nvidia, "lib", "libnvrtc.so*"), "libnvrtc.so*"])
                 self.cuda = ctypes.CDLL("libcuda.so.1")
         except (RuntimeError, OSError) as error:
             raise RuntimeError(f"{label}: {error}") from None

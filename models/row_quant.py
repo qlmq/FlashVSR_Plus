@@ -10,8 +10,8 @@ are bit-identical:
 
 * LayerNorm: ATen's vectorized kernel. 128 threads per row; thread t runs
   Welford's update over float4 number t, t + 128, ... (mean += d * (1 / n) and
-  var += d * d' as FMAs), then equal-sized halves are merged (mean = (a + b) / 2,
-  var = (a + b) + d^2 * n / 2) across lanes 16, 8, 4, 2, 1 and warps 2, 1.
+  var += d * d' as FMAs), then equal-sized halves are merged (mean = b + (a - b) / 2,
+  before PyTorch 2.16 (a + b) / 2; var = (a + b) + d^2 * n / 2) across lanes 16, 8, 4, 2, 1 and warps 2, 1.
 * INT8 (comfy-kitchen's ConvRot quantizer): rows in groups of 256 times the
   regular Hadamard matrix as four radix-4 steps with strides 1, 4, 16, 64, one
   scale max|r| * (1 / 127) per row, values rint(bf16(bf16(r) / bf16(scale))).
@@ -85,7 +85,11 @@ __device__ __forceinline__ float activation(float x) {
 }
 __device__ __forceinline__ void merge(float& mean, float& var, float m, float v, float half) {
     float d = m - mean;
+#if WEIGHTED_MEAN
     mean = (mean + m) * 0.5f;
+#else
+    mean = m - d * 0.5f;  // d * 0.5f is exact, so the FMA of ATen is the same
+#endif
     var = (var + v) + (d * d) * half;
 }
 
@@ -300,6 +304,8 @@ row_quant(const u16* __restrict__ a_ptr, const u16* __restrict__ r_ptr, const u1
 """
 
 _THREADS = 128  # the LayerNorm statistics need exactly these
+# PyTorch 2.16 changed how LayerNorm merges two partial means (the last bit differs).
+_WEIGHTED_MEAN = tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 16)
 _LABEL = "row quantizer"
 _WIDE = 384  # wide rows (FFN, 8960): 1.40 ms per 32768 rows; 256 threads 1.52, 512 1.50
 
@@ -318,6 +324,7 @@ class _RowKernel(NvrtcKernel):
         super().__init__(
             _SOURCE, "row_quant",
             [f"-DK={k}", f"-DTHREADS={self.threads}", "-fmad=false",
+             f"-DWEIGHTED_MEAN={int(_WEIGHTED_MEAN)}",
              *(f"-D{name}={int(flag)}" for name, flag in zip(names, flags))],
             (shared + 15) // 16 * 16, _LABEL,
         )

@@ -9,7 +9,7 @@
   `--full-frame`
 - 64 GB of RAM recommended for 4K (the KV caches are kept in page-locked host
   RAM)
-- Python 3.14 with PyTorch 2.15 / CUDA 13.2 on Windows (the original targets
+- Python 3.14 with PyTorch 2.16 / CUDA 13.2 on Windows (the original targets
   Python 3.10 on Linux, see the [original README](README_ORIGINAL.md#requirements))
 
 The input can be any size. With `--tile` / `--full-frame` the output size only
