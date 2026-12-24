@@ -846,7 +846,10 @@ class IncrementalVideoWriter:
         self._dtype = frames.dtype
         self.frame_count += len(frames)
         if release is None:
-            self._room.acquire()
+            # In steps: Windows does not interrupt a wait without a timeout,
+            # and a cancel would have to wait for the encoder.
+            while not self._room.acquire(timeout=0.1):
+                pass
         self._queue.put((frames, ready, release))
 
     def to_frames(self, video, *, out=None, value_range="neg_one_to_one"):
@@ -870,23 +873,29 @@ class IncrementalVideoWriter:
     def close(self, *, raise_errors: bool = True, abort: bool = False):
         """Finish the encode, waiting for ffmpeg to write out what it holds.
 
-        ``abort`` (after a failure or a cancel) drops the queued frames and
-        kills ffmpeg instead; the file is left incomplete for the caller to
-        remove. SVT-AV1 at 4K would otherwise encode for another ~20 s.
+        ``abort`` (after a failure or a cancel, which may have interrupted a
+        close) drops the queued frames and kills ffmpeg instead; the file is
+        left incomplete for the caller to remove. SVT-AV1 at 4K would
+        otherwise encode for another ~20 s.
         """
-        if not self._closed:
-            self._closed = True
+        if abort or not self._closed:
             self._aborting = abort
-            self._queue.put(self._CLOSE)
-            self._thread.join()
+            if not self._closed:
+                self._closed = True
+                self._queue.put(self._CLOSE)
             try:
+                # In steps, see append_frames.
+                while self._thread.is_alive():
+                    if abort and self.writer is not None:
+                        self.writer.kill()  # ends a write that waits for ffmpeg
+                    self._thread.join(0.1)
                 if self.writer is not None:
                     if abort:
                         self.writer.kill()
                     else:
                         self.writer.finish()
             except KeyboardInterrupt:
-                raise  # a cancel while ffmpeg finishes, not an encoder failure
+                raise  # a cancel, not an encoder failure
             except BaseException as error:
                 if self._error is None:
                     self._error = error
@@ -1026,10 +1035,10 @@ def save_tensor_video(
     writer = IncrementalVideoWriter(path, fps, encoder=encoder)
     try:
         writer.append(video, value_range=value_range)
+        writer.close()
     except BaseException:
         writer.close(raise_errors=False, abort=True)
         raise
-    writer.close()
     return writer.verify()
 
 
