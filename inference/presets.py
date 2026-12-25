@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): tiling, FFN token-slab and decoder settings.
+# Modified from the original FlashVSR+ (2026): tiling, FFN token slabs, sparse attention's reach,
+#   kernels and the DiT's precision.
 from __future__ import annotations
 
 from pathlib import Path
@@ -62,11 +63,9 @@ def stream_config_for_mode(
     ffn_chunk_tokens: int | None = None,
     sparse_topk_ratio: float = 2.5,
     sparse_kv_ratio: float = 3.0,
-    sliding_local_range: int = 3,
-    decoder_dtype: str = "bf16",
-    decoder_tensorrt: bool = False,
-    decoder_int8: bool = False,
-    decoder_int8_all: bool = False,
+    decoder_kernel: str | None = None,
+    lq_projection_kernel: str | None = None,
+    dit_dtype: str = "bf16",
 ) -> InferenceConfig:
     mode = validate_inference_mode(mode)
     use_turbo = mode == "turbo"
@@ -75,6 +74,8 @@ def stream_config_for_mode(
     if hardware_profile == "generic":
         selected_attn = "sdpa"
     else:
+        if dit_dtype == "fp16" and attn_kernel == "auto":
+            attn_kernel = "fp16_block_sparse"
         selected_attn = select_kernels(
             detect_hardware(device),
             attention=attn_kernel,
@@ -91,7 +92,7 @@ def stream_config_for_mode(
         is_hybrid_sliding=use_turbo,
         attn_kernel=selected_attn,
         replacement_layers=HYBRID_B25_REPLACEMENT_LAYERS if use_turbo else (),
-        sliding_local_range=sliding_local_range,
+        sliding_local_range=3,
         sliding_spatial_mode="local",
         sliding_temporal_block_size=2,
         sliding_temporal_mode="short_causal",
@@ -108,11 +109,7 @@ def stream_config_for_mode(
             kind="tiny",
             tiny_decoder_parallel_mode=tiny_decoder_mode,
             tiny_decoder_channels_last=tiny_decoder_channels_last,
-            # The TensorRT engine is built from FP16 weights.
-            tiny_dtype="fp16" if decoder_tensorrt else decoder_dtype,
-            tensorrt=decoder_tensorrt,
-            tensorrt_int8=decoder_tensorrt and decoder_int8,
-            tensorrt_int8_all=decoder_tensorrt and decoder_int8_all,
+            kernel=decoder_kernel,
             decode_every=decode_every,
         ),
         color_correction=ColorCorrectionConfig(
@@ -120,6 +117,7 @@ def stream_config_for_mode(
             levels=color_correction_levels,
             chunk_size=color_correction_chunk_size,
         ),
+        lq_projection_kernel=lq_projection_kernel,
         streaming=StreamConfig(chunk_latents=4),
         tiling=tiling if tiling is not None else TilingConfig(),
         temporal_compression=temporal_compression,
@@ -131,6 +129,6 @@ def stream_config_for_mode(
         num_inference_steps=1,
         sigma_shift=5.0,
         seed=seed,
-        dtype="bf16",
+        dtype=dit_dtype,
         device=device,
     )

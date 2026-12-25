@@ -168,7 +168,7 @@ def apply_rope_3d(
 # to float32 and then BF16 gave the float64 kernel's bits on 3.7e9 elements
 # (random Q/K at four scales, four token grids and offsets) without a single
 # mismatch, and the 4K Performance output is bit-identical (FFV1 MD5); it
-# takes 0.83 ms instead of 1.90 ms per call on a 4K tile.
+# takes 0.83 ms instead of 1.90 ms per call on a 4K tile. FP16 takes the same way.
 # ---------------------------------------------------------------------------
 try:
     import triton
@@ -223,8 +223,8 @@ if triton is not None:
         a_raw = tl.load(x_ptr + x_offsets, mask=mask, other=0.0)
         b_raw = tl.load(x_ptr + x_offsets + 1, mask=mask, other=0.0)
         if NORM:
-            # RMSNorm on the way in, with the rounding steps of the fused
-            # --fast-norm kernel: rnd(x * rstd), then rnd(that * weight).
+            # RMSNorm on the way in, with the rounding steps of
+            # fused_ops.rms_norm: rnd(x * rstd), then rnd(that * weight).
             # rs_ptr: [B * tokens] float32 rstd; w_ptr: the [H * D] weight.
             xdt = x_ptr.dtype.element_ty
             rs = tl.load(rs_ptr + b * tokens + n, mask=n < tokens, other=0.0)[:, None]
@@ -309,7 +309,7 @@ def _fused_rope(
         output = torch.empty_like(x)
         win_f = win_h = win_w = 1
     grid_f, grid_h, grid_w = shape
-    double_float = x.dtype == torch.bfloat16 and output.dtype == torch.bfloat16
+    double_float = x.dtype == output.dtype and x.dtype in (torch.bfloat16, torch.float16)
     cos, sin = _rope_axis_tables(shape, dim, x.device, temporal_offset, double_float)
     pairs_f, pairs_h, _ = _axis_pair_counts(dim // 2)
     block_n = 32
@@ -338,9 +338,9 @@ def apply_rope_3d_windows(
 ) -> torch.Tensor:
     """RoPE followed by 3D-window partitioning, as one pass when possible.
 
-    ``norm`` = (rstd, weight) applies the fused RMSNorm first (see
-    ``fast_paths.rms_row_scale``): ``rstd`` is [B * tokens] float32, ``weight``
-    the [H * D] norm weight; same values as normalizing ``x`` beforehand.
+    ``norm`` = (rstd, weight) applies the RMSNorm first (see
+    ``RMSNorm.row_scale``): ``rstd`` is [B * tokens] float32, ``weight`` the
+    [H * D] norm weight; same values as normalizing ``x`` beforehand.
 
     Returns ``[B, H, num_blocks, block_tokens, D]``, identical to
     ``partition_heads(apply_rope_3d(x, ...), shape, window)[0]``. The token

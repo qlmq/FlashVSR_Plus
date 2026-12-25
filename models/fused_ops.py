@@ -358,4 +358,4 @@ def gated_residual(
     return result
 
 
-__all__ = ["modulate", "gated_residual"]
+__all__ = ["gated_residual", "modulate", "rms_norm", "rms_row_scale"]

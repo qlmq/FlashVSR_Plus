@@ -12,13 +12,11 @@ huggingface_hub>=0.28
 python-dotenv>=1.0
 # RAM peak / total in the run_stream summary; optional.
 psutil>=5.9
-# Triton kernels (--fast-norm, fused RoPE/modulation, triton_block_sparse).
+# Triton kernels (fused RoPE / normalization / modulation, INT4, triton_block_sparse).
 # Linux PyTorch wheels already ship triton; Windows needs this build.
 triton-windows; sys_platform == "win32"
-# --int8 / --fp8 quantized DiT layers and --attn-kernel sol_attn; optional.
+# --dit-quant int8; optional.
 comfy-kitchen>=0.2.42
-# --decoder-tensorrt (optional, large, matched to the CUDA major version of the
-# PyTorch build), e.g. for CUDA 13: pip install tensorrt-cu13 onnx onnxscript
 # Baseline fused attention operator. Install with the CUDA/PyTorch combination
 # supported by your machine; PyTorch SDPA remains the fallback for masked sparse
 # attention when this package is unavailable.

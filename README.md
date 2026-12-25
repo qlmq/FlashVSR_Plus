@@ -26,8 +26,9 @@ fork runs it on a 16 GB GPU and adds:
 - **4K on 16 GB:** `--tile` (overlapping tiles blended in memory) or
   `--full-frame` (the whole frame, KV caches parked in host RAM), with color
   correction on the merged frame and no intermediate files.
-- **Faster:** fused Triton kernels, INT8 DiT layers and attention, a TensorRT
-  decoder and a pipelined I/O path (see [Speed and memory](docs/performance.md)).
+- **Faster:** INT8 and FP16 kernels for the DiT, its attention, the decoder and
+  the LQ projection, fused passes over memory and a pipelined I/O path (see
+  [Speed and memory](docs/performance.md)).
 - **Correct input colors** (the stream's own YUV matrix, range and chroma
   siting; anamorphic DVDs keep their aspect) and 16-bit input for 10/12-bit
   sources.

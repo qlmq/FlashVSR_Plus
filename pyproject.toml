@@ -17,7 +17,7 @@ dependencies = []
 
 # uv setup for this fork (Windows, Python 3.14, CUDA 13.2). Dependency groups are
 # not package metadata, so `pip install -e .` keeps installing nothing.
-# `uv sync` installs every group; skip one with e.g. `--no-group tensorrt`.
+# `uv sync` installs every group; skip one with e.g. `--no-group attn`.
 [dependency-groups]
 runtime = [
   "torch>=2.15",
@@ -33,16 +33,10 @@ runtime = [
   "python-dotenv>=1.0",
   "psutil>=5.9",
 ]
-# Triton kernels and the INT8 / FP8 DiT layers.
+# Triton kernels and the INT8 DiT layers.
 kernels = [
   "triton-windows",
   "comfy-kitchen>=0.2.42",
-]
-# --decoder-tensorrt (CUDA 13 build to match the PyTorch wheel).
-tensorrt = [
-  "tensorrt-cu13",
-  "onnx",
-  "onnxscript",
 ]
 # Sparse-attention backends (docs/README_ORIGINAL.md "Install an attention backend").
 attn = [

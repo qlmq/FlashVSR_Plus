@@ -118,13 +118,4 @@ class TemporaryFile:
         return f"Temporary file: {self.path}"
 
 
-def format_timings(timings: dict[str, float]) -> str:
-    total = sum(timings.values())
-    parts = []
-    for name, seconds in sorted(timings.items(), key=lambda item: -item[1]):
-        share = 100.0 * seconds / total if total > 0 else 0.0
-        parts.append(f"{name} {seconds:.1f}s ({share:.0f}%)")
-    return " · ".join(parts)
-
-
-__all__ = ["ChunkProgress", "StageTimer", "format_timings"]
+__all__ = ["ChunkProgress", "StageTimer", "TemporaryFile"]

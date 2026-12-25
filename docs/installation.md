@@ -8,7 +8,8 @@
 - NVIDIA GPU with CUDA; 16 GB of VRAM is enough for 4K output with tiles or
   `--full-frame`
 - 64 GB of RAM recommended for 4K (the KV caches are kept in page-locked host
-  RAM)
+  RAM: about 24 GB in use without `--attn-kernel int8_block_sparse`, 12 GB with
+  it)
 - Python 3.14 with PyTorch 2.16 / CUDA 13.2 on Windows (the original targets
   Python 3.10 on Linux, see the [original README](README_ORIGINAL.md#requirements))
 
@@ -33,12 +34,11 @@ This creates `.venv` in the repository root and installs:
   editable.
 - Prebuilt Windows wheels of `flash-attn` and `block-sparse-attn` from a
   third-party Hugging Face repository.
-- Every dependency group in `pyproject.toml`: `runtime`, `kernels`,
-  `tensorrt` and `attn`.
+- Every dependency group in `pyproject.toml`: `runtime`, `kernels` and `attn`.
 
-Leave out a group with `--no-group`, e.g. `uv sync --no-group tensorrt`. The
-groups are not package dependencies, so `pip install -e .` still installs
-nothing, and `requirements.txt` stays available for pip.
+The groups are not package dependencies, so `pip install -e .` still installs
+nothing, and `requirements.txt` stays available for pip. Leave out a group with
+`--no-group`, e.g. `uv sync --no-group attn`.
 
 - `uv sync` removes packages from `.venv` that are not in the lock file.
 - After changing a group, run `uv lock`.
@@ -68,11 +68,10 @@ of them are optional for plain inference:
 
 | Package | Used for |
 |---|---|
-| `triton-windows` (Windows only) | Fused Triton kernels (`--fast-norm`, RoPE / modulation / residual kernels, `triton_block_sparse`, `sage_block_sparse`). Linux PyTorch wheels already include Triton. |
-| `comfy-kitchen` | `--dit-quant int8`, the fused activation quantizer of `--dit-quant fp8`, and `--attn-kernel sol_attn`. |
+| `triton-windows` (Windows only) | Fused Triton kernels (RoPE, normalization, modulation and residuals, color correction, `--dit-quant w4a4`, `--lq-proj-dtype int4`, `triton_block_sparse`). Linux PyTorch wheels already include Triton. |
+| `comfy-kitchen` | `--dit-quant int8`. |
 | `psutil` | Peak RAM and installed RAM in the run summary. |
 | `python-dotenv` | Reading the [`.env` file](usage.md#environment-file-env). |
-| `tensorrt-cu13` (or `-cu12`), `onnx`, `onnxscript` | `--decoder-tensorrt` only. Not listed as a requirement (large, and tied to the CUDA major version of your PyTorch build). |
 
 ## Model files
 

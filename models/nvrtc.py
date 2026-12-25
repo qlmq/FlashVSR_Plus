@@ -8,8 +8,15 @@ import ctypes
 import glob
 import os
 import sys
+from functools import lru_cache
 
 import torch
+
+
+@lru_cache(maxsize=None)
+def processors(device: torch.device) -> int:
+    """How many blocks run at once with one on each streaming multiprocessor."""
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def _library(patterns: list[str]):
@@ -98,12 +105,13 @@ class NvrtcKernel:
     def launch(self, grid: tuple[int, ...], threads: int, arguments) -> None:
         """Queue the kernel: ``grid`` blocks (up to 3 dimensions) of
         ``threads``. ``arguments``: tensors and None (passed as pointers),
-        ints and floats (passed as int / float), ctypes structures (by value)."""
+        ints and floats (passed as int / float), ctypes structures (by value)
+        and addresses (ctypes.c_void_p)."""
         values = []
         for argument in arguments:
             if argument is None or isinstance(argument, torch.Tensor):
                 values.append(ctypes.c_void_p(0 if argument is None else argument.data_ptr()))
-            elif isinstance(argument, ctypes.Structure):
+            elif isinstance(argument, (ctypes.Structure, ctypes.c_void_p)):
                 values.append(argument)
             elif isinstance(argument, float):
                 values.append(ctypes.c_float(argument))
@@ -117,4 +125,4 @@ class NvrtcKernel:
                                              stream, params, None), "cuLaunchKernel")
 
 
-__all__ = ["NvrtcKernel"]
+__all__ = ["NvrtcKernel", "processors"]

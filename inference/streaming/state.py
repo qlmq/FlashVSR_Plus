@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): host buffer pool and KV prefetch stream fields.
+# Modified from the original FlashVSR+ (2026): host buffer pool, KV prefetch stream and key center
+#   fields.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -36,3 +37,6 @@ class StreamState:
     # Optional CUDA stream that copies the next layer's host KV cache to the
     # GPU while the current layer computes (H2D prefetch, one layer ahead).
     attention_cache_prefetch_stream: Any = None
+    # int8_block_sparse: what each attention layer subtracts from its keys
+    # (AttentionRuntime.stream_key_centers).
+    attention_key_centers: dict[Any, Any] = field(default_factory=dict)

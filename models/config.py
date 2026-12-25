@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): sol_attn and sage_block_sparse kernel choices.
+# Modified from the original FlashVSR+ (2026): fp16_block_sparse and int8_block_sparse kernel choices.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -122,8 +122,8 @@ class AttentionConfig:
             "flash_attn3",
             "block_sparse",
             "triton_block_sparse",
-            "sol_attn",
-            "sage_block_sparse",
+            "fp16_block_sparse",
+            "int8_block_sparse",
         }:
             raise ValueError(f"Unknown attention kernel: {self.kernel}")
         self.causal.validate()
@@ -176,11 +176,14 @@ class AttentionConfig:
                 f"{self.kernel} cannot represent block causal/sparse masks; "
                 "use kernel='block_sparse', 'triton_block_sparse', 'sdpa', or 'auto'"
             )
-        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn", "sage_block_sparse"} and not sparse_masked:
+        block_kernel = self.kernel in {
+            "block_sparse", "triton_block_sparse", "fp16_block_sparse", "int8_block_sparse",
+        }
+        if block_kernel and not sparse_masked:
             raise ValueError(
                 "sparse attention kernels require draft sparse attention or local_range"
             )
-        if self.kernel in {"block_sparse", "triton_block_sparse", "sol_attn", "sage_block_sparse"}:
+        if block_kernel:
             block_tokens = (
                 self.sparse.window_size[0]
                 * self.sparse.window_size[1]
@@ -192,6 +195,9 @@ class AttentionConfig:
                     f"contain 128 tokens, got {self.sparse.window_size} "
                     f"({block_tokens} tokens)"
                 )
+            if (self.kernel in {"fp16_block_sparse", "int8_block_sparse"}
+                    and tuple(self.sparse.window_size) != (2, 8, 8)):
+                raise ValueError(f"kernel={self.kernel!r} requires sparse.window_size=(2, 8, 8)")
 
 
 @dataclass

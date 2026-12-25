@@ -1,4 +1,4 @@
-# Modified from the original FlashVSR+ (2026): pass the TensorRT decoder options.
+# Modified from the original FlashVSR+ (2026): pass the kernel option.
 from __future__ import annotations
 
 from ..config import DecoderConfig
@@ -21,7 +21,5 @@ def build_decoder(config: DecoderConfig, module):
         parallel=False,
         parallel_mode=config.tiny_decoder_parallel_mode,
         channels_last=config.tiny_decoder_channels_last,
-        tensorrt=config.tensorrt,
-        tensorrt_int8=config.tensorrt_int8,
-        tensorrt_int8_all=config.tensorrt_int8_all,
+        kernel=config.kernel,
     )

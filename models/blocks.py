@@ -1,5 +1,5 @@
 # Modified from the original FlashVSR+ (2026): fused modulation / gated residual, FFN token
-#   slabs, residuals + LayerNorm + modulation (+ INT8 quantization) of each Linear input in one pass,
+#   slabs, residuals + LayerNorm + modulation (+ quantization) of each Linear input in one pass,
 #   no division on the meta device at build time.
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import torch.nn as nn
 
 from .attention import AttentionRuntime, CrossAttention, build_self_attention
 from .config import AttentionConfig
-from . import fused_ops, row_quant
-from .int8_norm import quantize_layernorm
+from . import fused_ops, int4_rows, row_quant
 
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -94,20 +93,18 @@ class DiTBlock(nn.Module):
         ffn_output = self.ffn(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x + gate_mlp * ffn_output
 
-    # Set by the quantization setup: every Linear fed by _linear_input takes
-    # an int8_norm.Int8Activation (--dit-quant int8, see
-    # int8_norm.enable_exact_int8_inputs).
-    exact_int8_inputs = False
+    # Set by quant_linear.quantize_dit_linears: _linear_input quantizes to INT8 or
+    # INT4 (8 / 4) for the Linear layers; 0: it returns tensors.
+    input_bits = 0
 
     def _linear_input(self, x, norm, shift=None, scale=None, *, residual=None, gate=None):
         """``(total, norm(total) * (1 + scale) + shift)`` for the next Linear,
         where ``total`` is ``x``, ``x + residual`` or ``x + gate * residual``.
 
         The second value is already quantized when the Linear layers are INT8
-        / INT4. One pass where possible: with --fast-norm in the quantizers of
-        models.int8_norm, else in models.row_quant with the exact bits of the
-        separate steps below. ``x`` and ``residual`` may be lists of
-        consecutive token slabs.
+        / INT4. One pass where possible: in models.row_quant with the exact
+        bits of the separate steps below, for INT4 in models.int4_rows. ``x``
+        and ``residual`` may be lists of consecutive token slabs.
         """
         slabs = isinstance(x, (list, tuple))
         if slabs and len(x) == 1:
@@ -116,15 +113,14 @@ class DiTBlock(nn.Module):
         tokens = sum(part.shape[1] for part in x) if slabs else x.shape[1]
         total = None if residual is None else torch.empty(
             (first.shape[0], tokens, first.shape[2]), dtype=first.dtype, device=first.device)
-        if getattr(self, "int8_layernorm_fusion", False):
-            result = None if slabs else quantize_layernorm(
+        if self.input_bits == 4:
+            result = None if slabs else int4_rows.quantize_layernorm(
                 x, norm, shift, scale, residual=residual, gate=gate, out=total,
-                bits=getattr(self, "quant_bits", 8),  # 4 with --dit-quant w4a4
             )
         else:
             result = row_quant.layernorm(
                 x, norm, shift, scale, residual=residual, gate=gate, out=total,
-                quantize=self.exact_int8_inputs,
+                quantize=self.input_bits == 8,
             )
         if result is not None:
             return (x if total is None else total), result
@@ -142,9 +138,8 @@ class DiTBlock(nn.Module):
         else:
             del total
             total = x + residual if gate is None else fused_ops.gated_residual(x, gate, residual)
-        if residual is not None and getattr(self, "int8_layernorm_fusion", False):
-            # The fused quantizer took the sum apart only.
-            result = quantize_layernorm(total, norm, shift, scale, bits=getattr(self, "quant_bits", 8))
+        if residual is not None and self.input_bits == 4:
+            result = int4_rows.quantize_layernorm(total, norm, shift, scale)
             if result is not None:
                 return total, result
         value = norm(total)

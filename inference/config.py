@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): TilingConfig (tiled / full-frame 4K, KV prefetch
-#   and residency), TensorRT decoder options.
+# Modified from the original FlashVSR+ (2026): TilingConfig (tiled / full-frame 4K, KV prefetch),
+#   kernels for the decoder and the LQ projection.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -49,15 +49,9 @@ class DecoderConfig:
     # Use NHWC storage for BF16 CUDA convolutions. This is mathematically
     # equivalent and can be disabled for strict contiguous-layout regression.
     tiny_decoder_channels_last: bool = True
-    # Tiny Decoder precision. FP16 is as fast as BF16 and much closer to FP32
-    # (activations stay below 4, far from the FP16 limit).
-    tiny_dtype: str = "bf16"
-    # Run the serial Tiny Decoder through a cached TensorRT FP16 engine.
-    tensorrt: bool = False
-    # With tensorrt: INT8 for the MemBlock convolutions (calibrated once).
-    tensorrt_int8: bool = False
-    # With tensorrt: INT8 for every decoder convolution (faster, lossy).
-    tensorrt_int8_all: bool = False
+    # "fp16" or "int8": the Tiny Decoder runs on the kernels of models/conv_kernel.py, made
+    # from its FP32 weights; else in the model's dtype.
+    kernel: str | None = None
     decode_every: int | str = "auto"
 
     def validate(self) -> None:
@@ -68,8 +62,8 @@ class DecoderConfig:
             raise ValueError("decoder tile sizes and strides must be positive")
         if len(self.tiny_channels) != 4 or any(value <= 0 for value in self.tiny_channels):
             raise ValueError("tiny_channels must contain four positive values")
-        if self.tiny_dtype not in {"fp16", "bf16", "fp32"}:
-            raise ValueError("tiny_dtype must be 'fp16', 'bf16' or 'fp32'")
+        if self.kernel not in {None, "fp16", "int8"}:
+            raise ValueError("decoder.kernel must be None, 'fp16' or 'int8'")
         if isinstance(self.decode_every, str):
             self.decode_every = self.decode_every.lower()
             if self.decode_every != "auto":
@@ -132,15 +126,9 @@ class TilingConfig:
     min_overlap: int = 32
     # Frames moved to the GPU at once for post-merge color correction.
     color_batch_frames: int = 4
-    # Use page-locked host buffers for parked tile caches (faster swaps).
-    pin_memory: bool = True
     # Copy the next DiT layer's host KV cache to the GPU on a side stream while
-    # the current layer computes (needs pin_memory; numerically identical).
+    # the current layer computes (numerically identical).
     kv_prefetch: bool = False
-    # Keep the KV cache of the first N DiT layers on the GPU for every tile
-    # instead of offloading it to host memory (costs VRAM per tile, saves RAM
-    # and the synchronous H2D copy of those layers; numerically identical).
-    kv_resident_layers: int = 0
     # The TinyDecoder needs several GB per full-resolution activation, so a
     # DiT tile larger than this is decoded in overlapping sub-tiles, each with
     # its own temporal memory, and feather-blended. The decoder is purely
@@ -170,8 +158,6 @@ class TilingConfig:
             raise ValueError("tiling.auto_max_pixels must be an integer of at least 262144 (512x512)")
         if self.color_batch_frames <= 0:
             raise ValueError("tiling.color_batch_frames must be positive")
-        if type(self.kv_resident_layers) is not int or self.kv_resident_layers < 0:
-            raise ValueError("tiling.kv_resident_layers must be a non-negative integer")
         for name in ("decoder_tile_height", "decoder_tile_width"):
             value = getattr(self, name)
             if type(value) is not int or value < 0 or value % INPUT_MULTIPLE:
@@ -214,6 +200,8 @@ class InferenceConfig:
     sliding_spatial_mode: str = "local"
     sliding_cache_temporal_windows: int = 1
     lq_projection_layers: int = 1
+    # "fp16" or "int8": the LQ projection runs on the kernels of models/lq_kernel.py.
+    lq_projection_kernel: str | None = None
     decoder: DecoderConfig | str = field(default_factory=DecoderConfig)
     color_correction: ColorCorrectionConfig | dict[str, object] = field(
         default_factory=ColorCorrectionConfig
@@ -277,6 +265,8 @@ class InferenceConfig:
             raise ValueError("replacement_layers require hybrid_sliding attention")
         if self.lq_projection_layers <= 0:
             raise ValueError("lq_projection_layers must be positive")
+        if self.lq_projection_kernel not in {None, "fp16", "int8"}:
+            raise ValueError("lq_projection_kernel must be None, 'fp16' or 'int8'")
         if not self.is_causal:
             raise ValueError("stream inference requires is_causal=True")
         if self.block_size <= 0:
@@ -337,6 +327,10 @@ class InferenceConfig:
             raise ValueError("FlashVSR+ inference requires pad_mode='repeat'")
         attention = self.attention_config()
         attention.validate()
+        if attention.kernel == "fp16_block_sparse" and self.dtype != "fp16":
+            raise ValueError("the attention kernel fp16_block_sparse needs the DiT in fp16")
+        if attention.kernel == "int8_block_sparse" and self.dtype == "fp32":
+            raise ValueError("the attention kernel int8_block_sparse needs the DiT in bf16 or fp16")
         self.attn_kernel = attention.kernel
 
     def attention_config(self) -> AttentionConfig:

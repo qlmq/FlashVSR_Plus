@@ -1,8 +1,7 @@
 # Modified from the original FlashVSR+ (2026): segment decoding kept on the GPU, pinned memory
-#   stash, normalized LQ transfer, optional TensorRT engine (FP16 or partly INT8).
+#   stash, normalized LQ transfer, optional convolution kernels.
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 import torch
@@ -27,9 +26,7 @@ class TinyDecoder:
         parallel: bool = False,
         parallel_mode: str = "auto",
         channels_last: bool = True,
-        tensorrt: bool = False,
-        tensorrt_int8: bool = False,
-        tensorrt_int8_all: bool = False,
+        kernel: str | None = None,
     ):
         if not hasattr(module, "decode_video"):
             raise TypeError("Tiny decoder module must expose decode_video")
@@ -57,39 +54,24 @@ class TinyDecoder:
             raise ValueError("parallel_mode must be 'auto', 'serial', or 'parallel'")
         self.last_execution_mode: str | None = None
         self.last_auto_fallbacks = 0
-        # TensorRT replaces the serial executor; it is attached by prepare().
-        self.tensorrt = bool(tensorrt)
-        self.tensorrt_int8 = bool(tensorrt_int8)
-        self.tensorrt_int8_all = bool(tensorrt_int8_all)
-        self.tensorrt_runner = None
+        # "fp16" or "int8": KernelDecoder replaces both executors; made by prepare().
+        self.kernel = kernel
+        self.kernel_decoder = None
 
-    def prepare(self, height: int, width: int, log=None) -> str:
-        """Get ready to decode ``height`` x ``width`` output regions.
+    def prepare(self) -> None:
+        """With ``kernel``: compile its kernels and hand it the weights."""
+        if self.kernel and self.kernel_decoder is None:
+            from .kernel_decoder import KernelDecoder
 
-        With TensorRT this loads, or builds and caches, the engine for the
-        region's latent shape before decoding starts. Returns a short
-        description of the decoder backend.
-        """
-        if not self.tensorrt:
-            return "PyTorch"
-        if self.tensorrt_runner is None:
-            from .trt_engine import TensorRTDecoderRunner, tensorrt_available
+            self.kernel_decoder = KernelDecoder(self.module, self.kernel)
+            self.module.to("meta")  # the weights are the kernels' now
 
-            if not tensorrt_available():
-                self.tensorrt = False
-                message = "Warning: TensorRT is not installed; the decoder runs in PyTorch"
-                if log is not None:
-                    log(message)
-                else:  # the untiled runner prepares without a log
-                    print(message, file=sys.stderr, flush=True)
-                return "PyTorch"
-            self.tensorrt_runner = TensorRTDecoderRunner(
-                self.module, int8=self.tensorrt_int8, int8_all=self.tensorrt_int8_all)
-            self.module.step_runner = self.tensorrt_runner
-        if log is not None:
-            self.tensorrt_runner.log = log
-        self.tensorrt_runner.prepare(height // 8, width // 8)
-        return f"TensorRT {self.tensorrt_runner.precision}"
+    def _placement(self) -> tuple[torch.device, torch.dtype]:
+        """The device and the precision of the decoder's inputs."""
+        if self.kernel_decoder is not None:
+            return self.kernel_decoder.device, torch.float16
+        parameter = next(self.module.parameters())
+        return parameter.device, parameter.dtype
 
     def reset(self) -> None:
         if hasattr(self.module, "clean_mem"):
@@ -140,6 +122,13 @@ class TinyDecoder:
         first: bool = True,
         output_device: torch.device | str = "cpu",
     ) -> torch.Tensor:
+        if self.kernel_decoder is not None:
+            value, self.module.mem = self.kernel_decoder(
+                latents.to(device=device, dtype=dtype),
+                lambda start, count: lq_to(lq_video[:, :, start:start + count], device=device, dtype=dtype),
+                self.module.mem, first,
+            )
+            return value.to(output_device)
         # Decode in bounded temporal segments. The decoder still uses its
         # internal four-latent temporal microsteps for correct memory updates.
         latent_chunk_size = 4
@@ -171,11 +160,6 @@ class TinyDecoder:
         outputs.clear()
         return value
 
-    def finish_calibration(self) -> None:
-        """End of a job: save a TensorRT INT8 calibration still in progress."""
-        if self.tensorrt_runner is not None:
-            self.tensorrt_runner.finish_calibration()
-
     @torch.inference_mode()
     def decode_stream_segment(
         self, latents, lq_video, *, first: bool = False, keep_on_device: bool = False,
@@ -192,13 +176,9 @@ class TinyDecoder:
         if first:
             self.reset()
             self.last_auto_fallbacks = 0
-        if self.tensorrt:
-            self.prepare(*lq_video.shape[-2:])
-        parameter = next(self.module.parameters())
-        device, dtype = parameter.device, parameter.dtype
-        mode = self.parallel_mode
-        if self.tensorrt_runner is not None:
-            mode = "serial"  # the engine replaces the serial executor
+        self.prepare()
+        device, dtype = self._placement()
+        mode = "serial" if self.kernel else self.parallel_mode
         if mode == "auto":
             candidates = self._auto_candidates(lq_video, device)
         elif mode == "parallel":
@@ -251,7 +231,7 @@ class TinyDecoder:
                     else (x.detach().clone() if x.device.type == "cpu" else x.detach().to("cpu"))
                     for x in self.module.mem
                 ]
-            return DecodeResult(value.mul_(2).sub_(1), None)
+            return DecodeResult(value if self.kernel else value.mul_(2).sub_(1), None)
         raise RuntimeError("Tiny Decoder produced no output")
 
     def decode(
@@ -265,17 +245,13 @@ class TinyDecoder:
         del state
         if lq_video is None:
             raise ValueError("Tiny decoder requires the aligned LQ conditioning video")
+        self.prepare()
         try:
-            parameter = next(self.module.parameters())
-            device, dtype = parameter.device, parameter.dtype
+            device, dtype = self._placement()
         except (AttributeError, StopIteration):
             device, dtype = latents.device, latents.dtype
-        requested_mode = self.parallel_mode
-        if self.tensorrt:
-            self.prepare(*lq_video.shape[-2:])
-        if self.tensorrt_runner is not None:
-            requested_mode = "serial"  # the engine replaces the serial executor
-        elif requested_mode == "auto" and self.parallel:
+        requested_mode = "serial" if self.kernel else self.parallel_mode
+        if requested_mode == "auto" and self.parallel:
             # A legacy explicit parallel=True remains a full-parallel request.
             requested_mode = "parallel"
         if requested_mode == "auto":
@@ -308,7 +284,7 @@ class TinyDecoder:
                     continue
                 self.last_execution_mode = mode
                 # The original Tiny Decoder produces approximately [0,1].
-                value = value.mul(2).sub(1)
+                value = value if self.kernel else value.mul(2).sub(1)
                 return DecodeResult(value, None)
             if last_error is not None:
                 raise last_error

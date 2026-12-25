@@ -1,9 +1,9 @@
 # Modified from the original FlashVSR+ (2026): direct KV cache concatenation, RoPE into the
-#   window layout, sol_attn and sage_block_sparse backends (FP16 V cache), fused Q/K/V projection,
-#   Q/K RMSNorm inside RoPE, cached prompt K/V, deduplicated prompt keys.
+#   window layout, fp16_block_sparse and int8_block_sparse (INT8 KV cache) backends, fused Q/K/V
+#   projection, Q/K RMSNorm inside RoPE, cached prompt K/V, deduplicated prompt keys.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import torch
@@ -13,16 +13,15 @@ import torch.nn.functional as F
 from . import fused_ops
 from .config import AttentionConfig
 from .embeddings import apply_rope_3d, apply_rope_3d_windows
-from .fast_paths import rms_row_scale
 from .attention_backends import (
     build_sparse_layout,
     build_temporal_local_sparse_layout,
     run_attention,
 )
+from .attention_backends import fp16, int8
 from .attention_backends.sparse import (
     build_stream_sparse_layout, partition_heads, reverse_heads, windows_to_tokens,
 )
-from .attention_backends.sol import stream_sol_attention
 
 try:
     from flashvsr_attn import stream_block_sparse_attention
@@ -50,6 +49,9 @@ class AttentionRuntime:
     # Stores the layer's next cache (called with views of K and V, right after
     # the attention) and returns what to keep; without it the views are cloned.
     stream_store_cache: Optional[Callable] = None
+    # What int8_block_sparse subtracts from the keys: a layer -> its heads' means
+    # over the first chunk. Belongs to the stream's caches (StreamState).
+    stream_key_centers: dict = field(default_factory=dict)
 
 
 class RMSNorm(nn.Module):
@@ -66,6 +68,11 @@ class RMSNorm(nn.Module):
         value = x.float()
         value = value * torch.rsqrt(value.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return value.to(dtype=x.dtype) * self.weight
+
+    def row_scale(self, x: torch.Tensor) -> torch.Tensor | None:
+        """What ``forward`` multiplies each row of ``x`` by before the weight, for the RoPE
+        kernel, which then applies the norm while it reads ``x``; None when unsupported."""
+        return fused_ops.rms_row_scale(x, self.weight, self.eps)
 
 
 def build_block_causal_mask(
@@ -225,19 +232,48 @@ class BlockSparseSelfAttention(DenseSelfAttention):
         """``(k_full, k_tail, v_full, v_tail)`` for ``AttentionRuntime.stream_prefixed``:
         the cached K/V with space for the current chunk's blocks behind them
         (see _cache_prefixed). ``x_shape`` is the token tensor's shape."""
+        return tuple(
+            tensor
+            for value, (shape, dtype) in zip(cache, self._kv_format(x_shape))
+            for tensor in _cache_prefixed(value, shape, dtype, device, copy_stream=copy_stream)
+        )
+
+    def _kv_format(self, x_shape) -> tuple:
+        """((shape, dtype) of K, the same of V) for the windows of one chunk."""
         window = self.config.sparse.window_size
         block_tokens = window[0] * window[1] * window[2]
-        current = (
-            x_shape[0], self.num_heads, x_shape[1] // block_tokens, block_tokens, self.head_dim,
-        )
-        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
+        blocks = (x_shape[0], self.num_heads, x_shape[1] // block_tokens)
+        if self.config.kernel == "int8_block_sparse":
+            return (
+                ((*blocks, int8.KEY_BYTES), torch.uint8), ((*blocks, int8.VALUE_BYTES), torch.uint8)
+            )
         # x is not projected yet: the K/V dtype is the model's (checked in
         # _forward_stream_impl).
-        dtype = self.norm_k.weight.dtype
-        return (
-            *_cache_prefixed(cache[0], current, dtype, device, copy_stream=copy_stream),
-            *_cache_prefixed(cache[1], current, v_dtype or dtype, device, copy_stream=copy_stream),
-        )
+        return (((*blocks, block_tokens, self.head_dim), self.norm_k.weight.dtype),) * 2
+
+    def _pack_qkv(self, q_proj, k_proj, v_proj, runtime, window, k_out, v_out) -> torch.Tensor:
+        """int8_block_sparse: write the chunk's K and V windows in INT8 to ``k_out`` and
+        ``v_out`` and return the Q windows. Q comes last: the windows of K are gone by
+        then, and the caller frees the projections (one tensor for all three) right after."""
+        int8.pack_values(v_proj, runtime.token_shape, v_out)
+
+        def rotated(projected, norm):
+            # The RMSNorm is applied inside the RoPE kernel where possible.
+            scale = norm.row_scale(projected)
+            return apply_rope_3d_windows(
+                self._heads(projected if scale is not None else norm(projected)),
+                runtime.token_shape, window, temporal_offset=runtime.temporal_offset,
+                norm=None if scale is None else (scale, norm.weight),
+            )
+
+        k_windows = rotated(k_proj, self.norm_k)
+        center = runtime.stream_key_centers.get(self)
+        if center is None:
+            center = k_windows.mean(dim=(2, 3), dtype=torch.float32)
+            runtime.stream_key_centers[self] = center
+        int8.pack_keys(k_windows, center, k_out)
+        del k_windows
+        return rotated(q_proj, self.norm_q)
 
     def forward(self, x: torch.Tensor, runtime: AttentionRuntime) -> torch.Tensor:
         q = apply_rope_3d(self._heads(self.norm_q(self.q(x))), runtime.token_shape)
@@ -296,9 +332,9 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             )
         # RoPE writes Q/K straight into the window-partitioned layout (one
         # pass instead of rotate + permute copy; bit-identical).
-        v_dtype = torch.float16 if self.config.kernel == "sage_block_sparse" else None
+        packed = self.config.kernel == "int8_block_sparse"
         k_full = v_full = k_tail = v_tail = None
-        # x may be an Int8Activation / Int4Activation (fused LayerNorm quantizer).
+        # x may be an Int8Activation / Int4Activation (quantized with its LayerNorm).
         x_device = x.device if isinstance(x, torch.Tensor) else x.qdata.device
         cache_ready = None
         # The current K/V blocks are written straight behind the cached ones
@@ -321,54 +357,62 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             if copy_stream is not None:
                 cache_ready = copy_stream.record_event()
         q_proj, k_proj, v_proj = self._project_qkv(x)
-        # The Q/K RMSNorm is applied inside the RoPE kernel (only the
-        # per-token rstd is computed first; same values).
-        q_scale = rms_row_scale(self.norm_q, q_proj)
-        k_scale = rms_row_scale(self.norm_k, k_proj) if q_scale is not None else None
-        q_windows = apply_rope_3d_windows(
-            self._heads(q_proj if q_scale is not None else self.norm_q(q_proj)),
-            runtime.token_shape,
-            window,
-            temporal_offset=runtime.temporal_offset,
-            norm=None if q_scale is None else (q_scale, self.norm_q.weight),
-        )
-        del q_scale
-        k_heads = self._heads(k_proj if k_scale is not None else self.norm_k(k_proj))
-        if k_full is not None and (
-            k_heads.dtype != k_full.dtype or (v_dtype is None and v_proj.dtype != v_full.dtype)
-        ):
-            raise RuntimeError(
-                f"stream KV cache prepared as {k_full.dtype}/{v_full.dtype}, "
-                f"projection gave {k_heads.dtype}/{v_proj.dtype}"
+        k_pooled = None  # the mean of each key window, for the draft mask
+        if packed:
+            if k_full is None:
+                k_full, v_full = k_tail, v_tail = [
+                    torch.empty(shape, dtype=dtype, device=x_device)
+                    for shape, dtype in self._kv_format(x.shape)
+                ]
+            q_windows = self._pack_qkv(q_proj, k_proj, v_proj, runtime, window, k_tail, v_tail)
+            del q_proj, k_proj, v_proj
+            if cache_ready is not None:
+                torch.cuda.current_stream(x_device).wait_event(cache_ready)
+            k_pooled = int8.key_means(k_full)
+        else:
+            # The Q/K RMSNorm is applied inside the RoPE kernel (only the
+            # per-token rstd is computed first; same values).
+            q_scale = self.norm_q.row_scale(q_proj)
+            k_scale = self.norm_k.row_scale(k_proj) if q_scale is not None else None
+            q_windows = apply_rope_3d_windows(
+                self._heads(q_proj if q_scale is not None else self.norm_q(q_proj)),
+                runtime.token_shape,
+                window,
+                temporal_offset=runtime.temporal_offset,
+                norm=None if q_scale is None else (q_scale, self.norm_q.weight),
             )
-        if cache_ready is not None:
-            torch.cuda.current_stream(x_device).wait_event(cache_ready)
-        k_windows = apply_rope_3d_windows(
-            k_heads,
-            runtime.token_shape,
-            window,
-            temporal_offset=runtime.temporal_offset,
-            out=k_tail,
-            norm=None if k_scale is None else (k_scale, self.norm_k.weight),
-        )
-        del k_scale
-        del k_heads
-        v = self._heads(v_proj)
-        del q_proj, k_proj, v_proj
-        # sage_block_sparse runs P.V in FP16: partition V straight into FP16
-        # (and cache it that way) instead of converting the whole cached +
-        # current V every layer. The single bf16 -> fp16 rounding is the same,
-        # so the output is bit-identical.
-        v_windows, _, grid_shape = partition_heads(
-            v, runtime.token_shape, window, dtype=v_dtype, out=v_tail,
-        )
-        if runtime.stream_release_workspaces:
-            # Window partition has its own storage; the unpartitioned V is
-            # no longer consumed by this inference-only path.
-            del v
+            del q_scale
+            k_heads = self._heads(k_proj if k_scale is not None else self.norm_k(k_proj))
+            if k_full is not None and (
+                k_heads.dtype != k_full.dtype or v_proj.dtype != v_full.dtype
+            ):
+                raise RuntimeError(
+                    f"stream KV cache prepared as {k_full.dtype}/{v_full.dtype}, "
+                    f"projection gave {k_heads.dtype}/{v_proj.dtype}"
+                )
+            if cache_ready is not None:
+                torch.cuda.current_stream(x_device).wait_event(cache_ready)
+            k_windows = apply_rope_3d_windows(
+                k_heads,
+                runtime.token_shape,
+                window,
+                temporal_offset=runtime.temporal_offset,
+                out=k_tail,
+                norm=None if k_scale is None else (k_scale, self.norm_k.weight),
+            )
+            del k_scale
+            del k_heads
+            v = self._heads(v_proj)
+            del q_proj, k_proj, v_proj
+            v_windows, _, _ = partition_heads(v, runtime.token_shape, window, out=v_tail)
+            if runtime.stream_release_workspaces:
+                # Window partition has its own storage; the unpartitioned V is
+                # no longer consumed by this inference-only path.
+                del v
         if k_full is not None:
             k_windows, v_windows = k_full, v_full
             del k_tail, v_tail
+        grid_shape = tuple(size // win for size, win in zip(runtime.token_shape, window))
         spatial = grid_shape[1] * grid_shape[2]
         ratio = self.config.sparse.topk_ratio or 2.0
         topk = runtime.stream_topk
@@ -388,26 +432,19 @@ class BlockSparseSelfAttention(DenseSelfAttention):
             temporal_block_size=runtime.stream_block_size,
             local_range=self._stream_local_range(),
             is_sparse=self.config.is_sparse,
+            k_pooled=k_pooled,
         )
+        del k_pooled  # a view of k_full
         batch, heads, query_blocks, block_tokens, head_dim = q_windows.shape
         key_blocks = k_windows.shape[2]
         # Keep the explicitly selected stream backends distinct:
         # ``block_sparse`` uses the BSA extension through run_attention(),
         # while ``triton_block_sparse`` uses the dedicated Triton kernel.
         use_triton_stream = self.config.kernel == "triton_block_sparse"
-        if self.config.kernel == "sol_attn":
-            # Experimental: comfy-kitchen Sol-Attn routes key blocks itself.
-            output = stream_sol_attention(q_windows, k_windows, v_windows, layout.block_mask)
-        elif self.config.kernel == "sage_block_sparse":
-            # INT8 QK / FP16 P.V with the learned block mask (output changes slightly).
-            # Stored straight in token order: no reverse permute / transpose.
-            # Imported here: the module needs Triton, which is optional.
-            from .attention_backends.sage import stream_sage_attention
-
-            output = stream_sage_attention(
-                q_windows, k_windows, v_windows, layout.block_mask,
-                token_shape=runtime.token_shape, window=window,
-            )
+        in_token_order = packed or self.config.kernel == "fp16_block_sparse"
+        if in_token_order:
+            attend = int8.stream_int8_attention if packed else fp16.stream_fp16_attention
+            output = attend(q_windows, k_windows, v_windows, layout.block_mask, runtime.token_shape)
         elif use_triton_stream:
             if stream_block_sparse_attention is None:
                 raise ImportError(
@@ -433,8 +470,7 @@ class BlockSparseSelfAttention(DenseSelfAttention):
                 block_mask=layout.block_mask,
                 block_token_size=layout.block_token_size,
             )
-        token_ordered = self.config.kernel == "sage_block_sparse"
-        if not token_ordered:
+        if not in_token_order:
             # The token shape is divisible by the window (checked above).
             output = windows_to_tokens(
                 output.reshape(batch, heads, query_blocks * block_tokens, head_dim),

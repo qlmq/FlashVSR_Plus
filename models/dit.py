@@ -1,9 +1,11 @@
 # Modified from the original FlashVSR+ (2026): KV cache offload to reusable pinned buffers, H2D
-#   prefetch, GPU-resident layers, row-major residual stream, prompt embedded once per job.
+#   prefetch, GPU-resident layers, row-major residual stream, prompt embedded once per job, FP16
+#   sums in the blocks (--dit-dtype fp16).
 from __future__ import annotations
 
 import copy
 import math
+from contextlib import contextmanager
 from typing import Optional
 
 import torch
@@ -14,6 +16,18 @@ from .blocks import DiTBlock, OutputHead, PendingResidual
 from .conditioning import LQProjection
 from .config import FlashVSRModelConfig
 from .embeddings import sinusoidal_embedding_1d
+
+
+@contextmanager
+def _fp16_sums(enabled: bool):
+    """FP16 matrix products add up in FP16 (1.5x as fast) instead of FP32."""
+    matmul = torch.backends.cuda.matmul
+    before = matmul.allow_fp16_accumulation
+    matmul.allow_fp16_accumulation = enabled or before
+    try:
+        yield
+    finally:
+        matmul.allow_fp16_accumulation = before
 
 
 def _offload_cache(state, block_index: int, previous, next_cache, device):
@@ -107,6 +121,11 @@ def _copy_to_host(host: torch.Tensor, value: torch.Tensor) -> None:
 
 
 class FlashVSRDiT(nn.Module):
+    # --dit-dtype fp16: FP16 sums (_fp16_sums) in the blocks' large layers. The embeddings and the
+    # head keep FP32 ones: they take no time, and half of the whole error came from them (PSNR
+    # against an FP32 DiT 57.6 instead of 54.5 dB).
+    fp16_sums = False
+
     def __init__(self, config: FlashVSRModelConfig):
         super().__init__()
         config.validate()
@@ -401,6 +420,7 @@ class FlashVSRDiT(nn.Module):
                 stream_cache=None if prefixed is not None else cache,
                 stream_prefixed=prefixed,
                 stream_store_cache=store_cache,
+                stream_key_centers=state.attention_key_centers,
                 stream_topk=state.attention_topk,
                 stream_cache_blocks=state.attention_cache_blocks,
                 stream_block_size=state.attention_block_size,
@@ -439,11 +459,12 @@ class FlashVSRDiT(nn.Module):
             try:
                 # The next block adds this one's FFN residual while it reads
                 # it, unless an LQ condition or the head comes in between.
-                x, next_cache = block.forward_stream(
-                    x, context, time_modulation, runtime, context_mask,
-                    defer_residual=(block_index + 1 < len(self.blocks)
-                                    and block_index + 1 >= len(layer_conditions)),
-                )
+                with _fp16_sums(self.fp16_sums):
+                    x, next_cache = block.forward_stream(
+                        x, context, time_modulation, runtime, context_mask,
+                        defer_residual=(block_index + 1 < len(self.blocks)
+                                        and block_index + 1 >= len(layer_conditions)),
+                    )
             except Exception as error:
                 if trace is not None and device.type == "cuda":
                     trace.append({

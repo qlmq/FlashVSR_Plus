@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): optional FP16 compute (--lq-proj-dtype fp16)
-# and INT8 / INT4 convolutions (--lq-proj-dtype int8 / int4).
+# Modified from the original FlashVSR+ (2026): FP16 and INT8 kernels (--lq-proj-dtype fp16 / int8),
+# W4A4 convolutions (int4).
 from __future__ import annotations
 
 import math
@@ -94,30 +94,47 @@ class LQProjection(nn.Module):
         # use_compute_dtype); None keeps the original single-dtype behavior.
         self.compute_dtype: torch.dtype | None = None
         self.output_dtype: torch.dtype | None = None
-        self._int8: tuple | None = None
+        self._int4: tuple | None = None
+        self.kernels = None
         self.clear_cache()
 
-    def use_int8_convs(self, bits: int = 8) -> None:
-        """Run conv1 / conv2 as INT8 GEMMs (--lq-proj-dtype int8), or W4A4
-        GEMMs with ``bits=4`` (--lq-proj-dtype int4).
+    def use_kernels(self, precision: str, device: torch.device, output_dtype: torch.dtype) -> None:
+        """Run ``stream_forward`` on the kernels of lq_kernel.py, in "fp16" or "int8".
+
+        They are made from the weights as they are now, so call this before those are
+        rounded to the DiT's dtype. The stream caches are then the kernels'.
+        """
+        from .lq_kernel import LQKernels
+
+        self.kernels = LQKernels(self.state_dict(), precision == "fp16", device)
+        self.conv1 = self.norm1 = self.conv2 = self.norm2 = self.linear_layers = None
+        self.compute_dtype, self.output_dtype = torch.float16, output_dtype
+        self.clear_cache()
+
+    def weights(self) -> list[torch.Tensor]:
+        """Everything that ``stream_forward`` reads, for ParkedWeights."""
+        return self.kernels.tensors() if self.kernels is not None else [*self.parameters(), *self.buffers()]
+
+    def use_int4_convs(self) -> None:
+        """Run conv1 / conv2 as W4A4 GEMMs (--lq-proj-dtype int4).
 
         Call after use_compute_dtype(torch.float16, ...). The stream caches are
         then kept channels-last ([T, H, W, C]) instead of [B, C, T, H, W].
         """
-        from .lq_int8 import Int8ConvNormAct
+        from .lq_int4 import Int4ConvNormAct
 
         # conv1 sees the LQ pixels ([-1, 1], no outlier channels). Each
         # wrapper releases its fp16 conv weight and bias once it has quantized
         # them (conv1 now, conv2 on its first call for SmoothQuant): 0.53 GiB
         # of VRAM. Only the stream forward works afterwards.
-        self._int8 = (
-            Int8ConvNormAct(self.conv1, self.norm1, bits=bits),
-            Int8ConvNormAct(self.conv2, self.norm2, smooth=True, bits=bits),
+        self._int4 = (
+            Int4ConvNormAct(self.conv1, self.norm1),
+            Int4ConvNormAct(self.conv2, self.norm2, smooth=True),
         )
         self.clear_cache()
 
-    def _stream_forward_int8(self, x: torch.Tensor) -> list[torch.Tensor] | None:
-        conv1, conv2 = self._int8
+    def _stream_forward_int4(self, x: torch.Tensor) -> list[torch.Tensor] | None:
+        conv1, conv2 = self._int4
         dtype = self.compute_dtype or x.dtype
         x = x[0].permute(1, 2, 3, 0)  # [T, H, W, C]
         cache1 = self._stream_cache1
@@ -176,16 +193,24 @@ class LQProjection(nn.Module):
                 raise ValueError(
                     "the first LQ stream chunk must contain exactly one frame"
                 )
-            first = video_clip[:, :, :1].repeat(1, 1, 3, 1, 1)
-            video_clip = torch.cat([first, video_clip], dim=2)
         elif video_clip.shape[2] != 4:
             raise ValueError(
                 f"later LQ stream chunks must contain 4 frames, got {video_clip.shape[2]}"
             )
+        if self.kernels is not None:
+            # The untiled runner parks the caches on the CPU while it decodes.
+            caches = [None if cache is None else cache.to(video_clip.device)
+                      for cache in (self._stream_cache1, self._stream_cache2)]
+            outputs, self._stream_cache1, self._stream_cache2 = self.kernels(video_clip, *caches)
+            self._stream_clip_index += 1
+            return outputs and [value.to(self.output_dtype) for value in outputs]
+        if self._stream_clip_index == 0:
+            first = video_clip[:, :, :1].repeat(1, 1, 3, 1, 1)
+            video_clip = torch.cat([first, video_clip], dim=2)
 
         x = self.pixel_shuffle(video_clip)
-        if self._int8 is not None:
-            return self._stream_forward_int8(x)
+        if self._int4 is not None:
+            return self._stream_forward_int4(x)
         next_cache1 = x[:, :, -2:].clone()
         x = self.act(self.norm1(self.conv1(x, self._stream_cache1)))
         self._stream_cache1 = next_cache1
@@ -201,10 +226,9 @@ class LQProjection(nn.Module):
         return self._outputs(tokens)
 
     def forward(self, video: torch.Tensor) -> list[torch.Tensor]:
-        if self._int8 is not None:
-            # The INT8 / INT4 convolutions run only in the stream path; the
-            # fp16 conv weights are released once quantized.
-            raise RuntimeError("LQProjection.forward does not support --lq-proj-dtype int8/int4")
+        if self._int4 is not None or self.kernels is not None:
+            # These run only in the stream path; the original weights are gone.
+            raise RuntimeError("LQProjection.forward does not support --lq-proj-dtype")
         if video.ndim != 5:
             raise ValueError(f"LQProjection expects [B,C,F,H,W], got {video.shape}")
         if self.compute_dtype is not None:

@@ -1,5 +1,5 @@
-# Modified from the original FlashVSR+ (2026): Tiny Decoder precision (decoder.tiny_dtype),
-#   denoiser built on the meta device and loaded with assign=True.
+# Modified from the original FlashVSR+ (2026): denoiser built on the meta device and loaded with
+#   assign=True, FP32 weights for the kernels of the Tiny Decoder and the LQ projection.
 from __future__ import annotations
 
 import torch
@@ -103,7 +103,7 @@ def _build_decoder_module(config: InferenceConfig, paths: ModelPaths, factories:
         module = build_tcdecoder(
             new_channels=list(config.decoder.tiny_channels),
             device="cpu",
-            dtype=dtype_from_name(config.decoder.tiny_dtype),
+            dtype=torch.float32 if config.decoder.kernel else dtype_from_name(config.dtype),
             new_latent_channels=config.decoder.tiny_latent_channels,
         )
         if paths.tiny_decoder:
@@ -135,9 +135,10 @@ def build_model_bundle(
     )
     dtype = dtype_from_name(config.dtype)
     device = torch.device(config.device)
+    projection = getattr(denoiser, "LQ_proj_in", None)
+    if config.lq_projection_kernel and projection is not None:
+        projection.use_kernels(config.lq_projection_kernel, device, dtype)
     denoiser.to(device=device, dtype=dtype)
-    decoder_dtype = (
-        dtype_from_name(config.decoder.tiny_dtype) if config.decoder.kind == "tiny" else dtype
-    )
-    decoder_module.to(device=device, dtype=decoder_dtype)
+    # The decoder's kernels are made from the weights before they are rounded, too.
+    decoder_module.to(device=device, dtype=torch.float32 if config.decoder.kernel else dtype)
     return ModelBundle(denoiser, decoder, scheduler, _load_context(paths.context)).eval()

@@ -16,7 +16,7 @@ from inference.streaming.memory_policy import choose_stream_cache_offload
 from inference.postprocessing import WaveletColorCorrector
 from inference.timing import ChunkProgress
 
-from models.lq_int8 import release_scratch
+from models.lq_int4 import release_scratch
 
 from .base import BaseRunner, RunnerOutput
 
@@ -92,7 +92,7 @@ def _offload_dit(bundle, state, device):
     for name in ("_stream_cache1", "_stream_cache2"):
         setattr(projection, name, _move_tree(getattr(projection, name, None), "cpu"))
     _park_module(bundle.denoiser)
-    release_scratch()  # INT8 / INT4 LQ projection buffers
+    release_scratch()  # INT4 LQ projection buffers
     if device.type == "cuda":
         torch.cuda.empty_cache()
 

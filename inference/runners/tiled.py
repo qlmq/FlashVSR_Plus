@@ -37,7 +37,7 @@ from inference.tiling import (
 from inference.timing import ChunkProgress, StageTimer
 
 from inference.streaming.parking import ParkedWeights
-from models.lq_int8 import release_scratch
+from models.lq_int4 import release_scratch
 
 from .base import RunnerOutput
 from .blending import Blend
@@ -112,9 +112,9 @@ class _GpuBuffers:
 
     In a memory pool of their own, which costs exactly their size. Kept where
     the decoder left them instead, the memories changed places every chunk and
-    split the free space of PyTorch's cache: the decoder's workspace (3.9 GiB
-    in one piece at 4K) no longer fit, and one more 0.74 GiB sub-tile could
-    make the cache grow by 1.8 GiB.
+    split the free space of PyTorch's cache: the decoder's scratch memory no
+    longer fit in one piece, and one more 0.74 GiB sub-tile could make the
+    cache grow by 1.8 GiB.
     """
 
     def __init__(self, device: torch.device):
@@ -128,8 +128,8 @@ class _GpuBuffers:
             with torch.cuda.use_mem_pool(self.pool):
                 buffer = torch.empty(value.shape, dtype=value.dtype, device=self.device)
             self.tensors[index] = buffer
-        # The TensorRT decoder already leaves its result in the caller's
-        # buffers after an even number of steps.
+        # KernelDecoder leaves the memory of a whole chunk in the buffers it
+        # was given.
         if buffer.data_ptr() != value.data_ptr():
             buffer.copy_(value, non_blocking=True)
         return buffer
@@ -228,8 +228,10 @@ class _DecoderMemories:
         torch.cuda.synchronize(self.device)
 
 
-# DiT weights of at least this many bytes leave the GPU while a large frame is
-# decoded: BF16 (2.6 GiB), not INT8 (1.4 GiB) or INT4.
+# --full-frame above this many pixels keeps weights in host memory while other
+# stages run. The DiT's leave the GPU for the decoder if they are at least
+# PARK_DIT_BYTES: BF16 (2.6 GiB), not INT8 (1.4 GiB) or INT4.
+LARGE_FRAME = 1152 * 2048
 PARK_DIT_BYTES = 2 << 30
 
 
@@ -268,9 +270,8 @@ class TiledStreamRunner(StreamRunner):
         # Attention layers copy host caches to the GPU on demand.
 
     def _park(self, tile: _TileState) -> None:
-        # The KV needs nothing here: forward_stream already moved the
-        # offloaded layers' to host buffers, and resident layers
-        # (--kv-resident-layers) stay on the GPU.
+        # The KV needs nothing here: forward_stream already moved it to host
+        # buffers.
         projection = self.bundle.denoiser.LQ_proj_in
         tile.projection = {}
         for name in _PROJECTION_STATE:
@@ -424,11 +425,7 @@ class TiledStreamRunner(StreamRunner):
         # so the GPU never holds more than the active layer's cache. This is
         # what makes full-frame 4K fit in 16 GB, and for multiple tiles the
         # caches would have to be parked on the host anyway.
-        # --kv-resident-layers keeps the first N layers' caches on the GPU
-        # (one copy per tile) when VRAM allows.
-        depth = len(self.bundle.denoiser.blocks)
-        resident = min(tiling.kv_resident_layers, depth)
-        offload_layers = frozenset(range(resident, depth))
+        offload_layers = frozenset(range(len(self.bundle.denoiser.blocks)))
         transfer_stream = (
             torch.cuda.Stream(device=device)
             if device.type == "cuda" and self.config.stream_cache_pin_memory
@@ -437,28 +434,21 @@ class TiledStreamRunner(StreamRunner):
         # H2D prefetch of the next layer's KV needs page-locked host buffers.
         prefetch_stream = (
             torch.cuda.Stream(device=device)
-            if transfer_stream is not None and tiling.pin_memory and tiling.kv_prefetch
+            if transfer_stream is not None and tiling.kv_prefetch
             else None
         )
-        pool = HostBufferPool(tiling.pin_memory and self.config.stream_cache_pin_memory)
+        pool = HostBufferPool(self.config.stream_cache_pin_memory)
         if progress is not None:
+            padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
             if single:
-                padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
                 progress(f"Full frame: {width}x{height}{padded}, no tiling")
             else:
-                padded = f" (padded to {model_width}x{model_height})" if pad_h or pad_w else ""
                 progress(
                     f"Tiling: {len(regions)} tiles of {tile_width}x{tile_height}"
                     f"{' (auto)' if tiling.auto else ''} "
                     f"for {width}x{height} output{padded}"
                 )
-            if resident:
-                progress(
-                    f"KV cache: {resident} layers resident on GPU, "
-                    f"{len(offload_layers)} offloaded to host per layer"
-                )
-            else:
-                progress(f"KV cache: all {len(offload_layers)} layers offloaded to host per layer")
+            progress(f"KV cache: all {len(offload_layers)} layers offloaded to host per layer")
             decoder_regions = self._decoder_plan(tile_height, tile_width)[0]
             if len(decoder_regions) > 1:
                 progress(
@@ -466,17 +456,6 @@ class TiledStreamRunner(StreamRunner):
                     f"{decoder_regions[0].width}x{decoder_regions[0].height} per "
                     f"{tile_width}x{tile_height} region"
                 )
-        # Load or build the TensorRT decoder engines (one per sub-tile shape)
-        # before the first chunk, so a first-time build is not counted as decoding.
-        prepare = getattr(self.bundle.decoder, "prepare", None)
-        if prepare is not None:
-            shapes = sorted({
-                (sub.height, sub.width)
-                for region in regions
-                for sub in self._decoder_plan(region.height, region.width)[0]
-            })
-            for sub_height, sub_width in shapes:
-                prepare(sub_height, sub_width, progress)
         tiles = [
             _TileState(
                 region, weight,
@@ -497,7 +476,6 @@ class TiledStreamRunner(StreamRunner):
             # use of GPU memory; one more chunk for the encoder to start.
             settle_chunks=int(self.config.sparse_kv_ratio) + 2,
         )
-        subtiles = decoder_memories.total
         if progress is not None and decoder_memories.resident:
             progress(decoder_memories.describe())
         color_config = self.config.color_correction
@@ -537,10 +515,10 @@ class TiledStreamRunner(StreamRunner):
         # chunk. The DiT's (2.6 GiB) make room for the decoder; quantized they
         # are half as large, and parking them gained only 0.15 GiB.
         parked_projection = parked_dit = weight_stream = None
-        if tiling.full_frame and subtiles > 1 and device.type == "cuda":
+        if tiling.full_frame and model_height * model_width > LARGE_FRAME and device.type == "cuda":
             weight_stream = torch.cuda.Stream(device=device)
-            owned = [*projection.parameters(), *projection.buffers()]
-            if getattr(projection, "_int8", None) is None:
+            owned = projection.weights()
+            if projection._int4 is None:
                 parked_projection = ParkedWeights(owned, pool, ("weights", "lq_projection"))
             owned = {id(tensor) for tensor in owned}
             denoiser = self.bundle.denoiser
@@ -617,7 +595,7 @@ class TiledStreamRunner(StreamRunner):
                     if not single:
                         with timer.stage("tile_swap"):
                             self._park(tile)
-                    release_scratch()  # INT8 / INT4 LQ projection buffers
+                    release_scratch()  # INT4 LQ projection buffers
                     if parked_dit is not None:
                         parked_dit.park(device)
                     with timer.stage("decoder"):

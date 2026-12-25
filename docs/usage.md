@@ -15,31 +15,26 @@ options below. Measurements are from an RTX 4070 Ti SUPER 16 GB, 64 GB RAM,
 # Default tiles (2x2 of 2048x1152), color correction
 python -m inference.run_stream --input input.mp4 --height 2160 --tile --cf
 
-# Fast with little quality loss (the 4K: Performance preset, see Presets): tile
-# size chosen per video (three full-width 768x3840 tiles for 16:9, three
-# 1024x2176 tiles for 4:3), INT8 DiT layers (needs comfy-kitchen), INT8
-# attention, KV prefetch, fused kernels, decoder through TensorRT with INT8
-# MemBlocks (needs tensorrt), INT8 LQ projection convolutions, 16-bit input
-# for 10/12-bit sources
-python -m inference.run_stream --input input.mp4 --height 2160 --tile \
-    --tile-auto --dit-quant int8 --cf --kv-prefetch \
-    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --decoder-int8 --lq-proj-dtype int8 --input-depth auto \
-    --attn-kernel sage_block_sparse \
-    --kv-cache-blocks 1
+# Fast, and closer to the exact result than the original's BF16 (the 4K:
+# Balanced preset, see Presets): the whole frame in one piece, the DiT in FP16
+# with INT8 matrix products (needs comfy-kitchen), attention, decoder and LQ
+# projection on this repository's INT8 kernels, a deduplicated prompt in
+# cross-attention, KV prefetch, 16-bit input for 10/12-bit sources
+python -m inference.run_stream --input input.mp4 --height 2160 --full-frame \
+    --cf --input-depth auto --kv-prefetch --dit-dtype fp16 --dit-quant int8 \
+    --attn-kernel int8_block_sparse --decoder-kernel int8 --lq-proj-dtype int8 \
+    --cross-attn-dedup
 
-# Speed first, visibly lower quality (the 4K: Fastest preset): the
-# above plus INT4 DiT layers and LQ projection convolutions, every decoder
-# convolution in INT8, a smaller sparse-attention budget and a deduplicated
-# prompt in cross-attention
+# Speed first, a little rougher (the 4K: Performance preset): INT4 matrix
+# products in the DiT and the LQ projection, a shorter KV cache, fewer key
+# windows for the sparse attention layers, and tiles whose size is chosen per
+# video
 python -m inference.run_stream --input input.mp4 --height 2160 --tile \
-    --tile-auto --dit-quant w4a4 --cf --kv-prefetch \
-    --fast-norm --decoder-fusion --decoder-dtype fp16 --decoder-tensorrt \
-    --decoder-int8 --decoder-int8-all --lq-proj-dtype int4 --input-depth auto \
-    --attn-kernel sage_block_sparse \
+    --tile-auto --cf --input-depth auto --kv-prefetch --dit-quant w4a4 \
+    --attn-kernel int8_block_sparse --decoder-kernel int8 --lq-proj-dtype int4 \
     --kv-cache-blocks 1 --sparse-topk-ratio 1.5 --cross-attn-dedup
 
-# Whole frame, no tiling (no tile seams, about 7% slower than --tile)
+# Whole frame, no tiling and no other option
 python -m inference.run_stream --input input.mp4 --height 2160 --full-frame --cf
 ```
 
@@ -55,12 +50,15 @@ each layer copies its new cache to an exact-size, reused page-locked buffer
 on a side CUDA stream (overlapped with compute) and pulls it back just before
 it runs. The GPU therefore holds only the weights, the active layer's cache and
 the chunk workspace. With `--full-frame` the DiT FFN is also processed in
-token slabs (`--ffn-chunk-tokens`, 32768 tokens by default there).
+token slabs (`--ffn-chunk-tokens`, by default 32768 tokens there and 16384 with
+`--dit-quant int8`).
 
 `--full-frame` processes the whole frame as a single tile. The frame is padded
 to the model's 128-pixel grid (3840x2160 runs as 3840x2176) and cropped back.
-For 4K this needs about 16 GB of page-locked host RAM for the KV caches.
-The DiT always sees the whole frame; only the TinyDecoder, which needs several
+For 4K this needs about 16 GB of page-locked host RAM for the KV caches (half
+of it with `--attn-kernel int8_block_sparse`).
+The DiT always sees the whole frame, and with `--decoder-kernel` so does the
+decoder. Without it the TinyDecoder, which then needs several
 GB per full-resolution activation, works on overlapping sub-tiles (default
 2048x1152 with at least 128 px overlap, each with its own temporal memory,
 feather-blended). The decoder is purely convolutional with a local receptive
@@ -78,7 +76,8 @@ is always read in segments, and `--decode-every` is ignored
 (`--cache-offload-mode` / `--offload-original-cache` are ignored with a
 warning).
 
-Tile size, measured with `--dit-quant int8 --cf` (45 frames):
+Tile size, measured with `--dit-quant int8 --cf` (45 frames, before the kernels
+of `--decoder-kernel` and `--attn-kernel int8_block_sparse`):
 
 | Tiles (height x width) | Count | Speed vs 768 x 3840 | DiT | VRAM peak |
 |---|---:|---:|---:|---:|
@@ -246,26 +245,21 @@ python -m inference.run_stream ... --video-codec ffv1 --video-pix-fmt yuv444p10l
 ## Presets
 
 The speed and memory figures in [Speed and memory](performance.md) name
-these option sets. They were the built-in processing presets of this fork's
-batch GUI (removed on 2026-12-22); a front end now holds them. The options
-that do not degrade the output are `--cf --decoder-fusion --decoder-dtype fp16
---lq-proj-dtype fp16 --input-depth auto` ("lossless" below). Without the
-`tensorrt` package the decoder runs in PyTorch.
+these option sets; a front end holds them. All of them have `--cf
+--input-depth auto` too.
 
-| Preset | Options |
+| Preset | Options besides those |
 | --- | --- |
-| `4K: Quality` | `--height 2160 --full-frame`, lossless |
-| `4K: Balanced` | `4K: Quality` plus `--kv-prefetch --dit-quant int8 --decoder-tensorrt --decoder-int8 --attn-kernel sage_block_sparse` |
-| `4K: Performance` | `--height 2160 --tile --tile-auto --kv-prefetch`, lossless except `--lq-proj-dtype int8`, plus `--fast-norm --dit-quant int8 --decoder-tensorrt --decoder-int8 --attn-kernel sage_block_sparse --kv-cache-blocks 1` |
-| `4K: Fastest` | `4K: Performance` with `--dit-quant w4a4 --lq-proj-dtype int4`, plus `--decoder-int8-all --sparse-topk-ratio 1.5 --cross-attn-dedup` |
-| `FHD: Quality` | `--height 1080 --decode-every 60`, lossless (no tiling: processed at 1152 and downscaled; without `--decode-every` the whole input is loaded into RAM) |
-| `FHD: Balanced` | `--height 1080 --full-frame`, lossless, plus the `4K: Balanced` additions except `--kv-prefetch` |
-| `FHD: Performance` | `--height 1080 --tile`, the `4K: Performance` options except `--tile-auto --kv-prefetch` (one default tile covers 1080p) |
-| `FHD: Fastest` | `FHD: Performance` with the `4K: Fastest` changes |
+| `4K: Quality` | `--height 2160 --full-frame --dit-dtype fp16 --decoder-kernel fp16 --lq-proj-dtype fp16` |
+| `4K: Balanced` | `--height 2160 --full-frame --kv-prefetch --dit-dtype fp16 --dit-quant int8 --attn-kernel int8_block_sparse --decoder-kernel int8 --lq-proj-dtype int8 --cross-attn-dedup` |
+| `4K: Performance` | `--height 2160 --tile --tile-auto --kv-prefetch --dit-quant w4a4 --attn-kernel int8_block_sparse --decoder-kernel int8 --lq-proj-dtype int4 --kv-cache-blocks 1 --sparse-topk-ratio 1.5 --cross-attn-dedup` |
+| `FHD: Quality` | `--height 1080 --decode-every 60` and the rest of `4K: Quality` except `--full-frame` (no tiling: processed at 1152 and downscaled; without `--decode-every` the whole input is loaded into RAM) |
+| `FHD: Balanced` | `--height 1080 --full-frame` and the rest of `4K: Balanced` except `--kv-prefetch` |
+| `FHD: Performance` | `--height 1080 --full-frame` and the rest of `4K: Performance` except `--tile --tile-auto --kv-prefetch` |
 
 `AV1 NVENC` in the measurements is the encoding `--video-codec av1_nvenc
 --video-preset p7 --video-tune uhq --video-quality 20` with the NVENC options
-of [Output encoding](#output-encoding) (the GUI's default encoding preset).
+of [Output encoding](#output-encoding).
 
 ## Console report and progress
 
@@ -341,8 +335,8 @@ IMAGEIO_FFMPEG_EXE=C:\Enc\FFmpeg\bin\ffmpeg.exe
 With `--tile` / `--full-frame`, `run_stream` sets
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` unless it is already set
 (in the environment or `.env`). Without it, PyTorch's cache fragments between
-the DiT and the TensorRT decoder's multi-GiB workspace: at 4K the reserved
-VRAM was 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it), close enough to
+the DiT's buffers and the decoder's scratch memory: at 4K the reserved
+VRAM was once 14.7 GiB for an 11.1 GiB peak (11.6 GiB with it), close enough to
 16 GB for Windows to start moving memory to the shared GPU memory. Speed and
 output are unchanged. Set the variable to an empty value to use PyTorch's
 default. Runs without tiles keep PyTorch's default: there, running out of
@@ -354,7 +348,7 @@ Quality reserves about 0.7 GiB more without it, same output).
 ## Options added or changed
 
 These rows supersede the corresponding rows of [CLI Options](README_ORIGINAL.md#cli-options).
-Options that have no effect with the others given (`--decoder-int8` without `--decoder-tensorrt`, `--tile-auto` without `--tile`, ...) are listed as warnings at the start of the run.
+Options that have no effect with the others given (`--tiny-decoder-mode` with `--decoder-kernel`, `--tile-auto` without `--tile`, ...) are listed as warnings at the start of the run.
 
 | Option | Default | Description |
 |---|---:|---|
@@ -370,27 +364,20 @@ Options that have no effect with the others given (`--decoder-int8` without `--d
 | `--tile-max-pixels N` | `2949120` | Largest tile area (768x3840) `--tile-auto` may choose. |
 | `--tile-overlap N` | `32` | Minimum overlap between tiles (multiple of 8). |
 | `--color-correction-batch N` | `4` | With `--tile` / `--full-frame`: frames per GPU batch of the `--cf` color correction on the merged frames. |
-| `--pin-host-memory/--no-pin-host-memory` | on | With `--tile` / `--full-frame`: keep the caches parked in host RAM in page-locked memory. |
-| `--ffn-chunk-tokens N` | `32768` with `--full-frame`, else `0` | FFN token slab size; `0` disables slabbing (as in the original). Tiles of up to 768x3840 have at most 46080 tokens per chunk, and running them as one slab made the DiT about 4% faster than 32768-token slabs with no change in peak VRAM. With `--dit-quant int8` the slab size does not change the output; with BF16 Linear layers cuBLAS rounds differently by slab size (PSNR about 58 dB). |
-| `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
+| `--ffn-chunk-tokens N` | `16384` with `--dit-quant int8`, else `32768` with `--full-frame`, else `0` | FFN token slab size; `0` disables slabbing (as in the original). With `--dit-quant int8` the output is the same with any size, and 16384 is 6 to 9% faster per call: what the matrix products read again and again then fits the L2 cache. With `--full-frame` slabs also save about 2 GiB. With BF16 or FP16 Linear layers cuBLAS rounds differently by slab size (PSNR about 58 dB). |
+| `--decoder-tile-height N` / `--decoder-tile-width N` | `1152` / `2048`, with `--decoder-kernel` `0` | Decode larger regions in sub-tiles of this size (multiples of 128); `0` disables. |
 | `--decoder-tile-overlap N` | `128` | Minimum decoder sub-tile overlap (multiple of 8). |
 | `--kv-prefetch/--no-kv-prefetch` | off | Copy the next layer's KV cache to the GPU during the current layer (about 1 GiB more VRAM). |
-| `--kv-resident-layers N` | `0` | Keep the first N DiT layers' KV caches on the GPU for every tile (more VRAM, less RAM). |
-| `--decoder-mem-resident N\|all\|auto` | `auto` | With `--tile` / `--full-frame`: keep the Tiny Decoder's temporal memory of the first N decoder sub-tiles (tile by tile), or of all, on the GPU between chunks instead of host memory. Same output; saves a device-to-host and a host-to-device copy per sub-tile and chunk for 0.5 GiB (768x2048 sub-tile) to 0.74 GiB (1152x2048) of VRAM each. `auto` measures the whole GPU once the job's memory use has settled (after about 5 chunks; the encoder, the desktop and other programs count) and keeps as many as fit within 87% of its memory, and while Windows has RAM and page file left to promise; above 90% it moves some back. `0` keeps all of them in host memory. |
+| `--decoder-mem-resident N\|all\|auto` | `auto` | With `--tile` / `--full-frame`: keep the Tiny Decoder's temporal memory of the first N decoder sub-tiles (tile by tile), or of all, on the GPU between chunks instead of host memory. Same output; saves a device-to-host and a host-to-device copy per sub-tile and chunk for 0.5 GiB (768x2048 sub-tile) to 0.74 GiB (1152x2048) of VRAM each (with `--decoder-kernel`, which has no sub-tiles, 2.6 GiB in `fp16` and 1.3 GiB in `int8` for a 4K frame). `auto` measures the whole GPU once the job's memory use has settled (after about 5 chunks; the encoder, the desktop and other programs count) and keeps as many as fit within 87% of its memory, and while Windows has RAM and page file left to promise; above 90% it moves some back. `0` keeps all of them in host memory. |
 | `--kv-cache-blocks N` | `3` | Temporal KV cache length of the 5 sparse (original) layers; `1` saves about 3 GiB RAM at 4K, changes the output (experimental). |
-| `--cross-attn-dedup` | off | Attend to each distinct prompt token once (the 451 padding tokens as one, weighted by their count); about 1.5% faster, PSNR 52 dB. |
+| `--cross-attn-dedup` | off | Attend to each distinct prompt token once (the 451 padding tokens as one, weighted by their count): the same computation up to rounding, 1 to 2% faster. |
 | `--sparse-topk-ratio R` | `2.5` | Top-k budget of the sparse layers; smaller changes the output, about 2% faster at best (experimental). |
-| `--sliding-local-range N` | `3` | Spatial range of the 25 sliding (turbo) layers; `2` visibly changes the output and is not faster (experimental). |
 | `--input-depth {8,16,auto}` | `8` | Decode the input as 8-bit or 16-bit RGB (`auto`: 16 for 10/12-bit sources). |
-| `--fast-norm/--no-fast-norm` | off | Fused Triton RMSNorm in the DiT (faster, not bit-identical); with `--dit-quant int8` also LayerNorm + modulation fused into the INT8 activation quantizer. |
-| `--decoder-fusion/--no-decoder-fusion` | off | Fused cuDNN conv + ReLU / conv + add + ReLU in the Tiny Decoder (about 13% faster decoding, not bit-identical). |
-| `--decoder-dtype {fp16,bf16}` | `bf16` | Tiny Decoder precision (`bf16`: the model dtype, as in the original). FP16 is as fast and much closer to FP32; `--decoder-tensorrt` always uses FP16. |
-| `--lq-proj-dtype {fp16,bf16,int8,int4}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). FP16 is as fast and closer to FP32, and takes the input pixels without BF16 rounding. `int8`: FP16 with the two convolutions as INT8 GEMMs (7-8% faster overall, 48.5 dB against FP16; needs Triton). `int4`: the two convolutions as W4A4 GEMMs like `--dit-quant w4a4` (about 1.5-2% faster than `int8`, 45.4 dB against it). |
-| `--decoder-tensorrt/--no-decoder-tensorrt` | off | Run the Tiny Decoder through a cached TensorRT FP16 engine (needs `tensorrt`; see [Speed and memory](performance.md)). |
-| `--decoder-int8/--no-decoder-int8` | off | With `--decoder-tensorrt`: run the decoder's MemBlock convolutions as INT8 (8-9% faster overall, 52 dB against FP16). The first job calibrates and stays FP16. |
-| `--decoder-int8-all/--no-decoder-int8-all` | off | With `--decoder-tensorrt`: run every decoder convolution as INT8, including the full-resolution layers (faster, visibly softer: 39.6 dB against `--decoder-int8`). Calibrated like `--decoder-int8`, with its own ranges. |
-| `--dit-quant {none,fp8,int8,w4a4}` | `none` | Experimental quantized Linear layers in the DiT, all with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster), `fp8` (about 7% faster) or `w4a4` (INT4 weights and activations, GEMMs 10-15% faster than `int8`, visibly noisier: 37.7 dB against `int8`; see [Speed-first options](performance.md#speed-first-options-fastest-presets)). |
-| `--attn-kernel NAME` | `auto` | Adds `sage_block_sparse` (INT8 QK / FP16 PV Triton kernel with the learned mask, faster, not bit-identical) and `sol_attn` (experimental, comfy-kitchen) to the original backends (`auto`, `sdpa`, `block_sparse`, `triton_block_sparse`). |
+| `--decoder-kernel {none,fp16,int8}` | `none` | Run the Tiny Decoder on this repository's convolution kernels instead of cuDNN, made from its FP32 weights. `fp16`: 2.5x the speed and much closer to an FP32 decode (70.1 against 51.3 dB); `int8`: 4.1x the speed (45.9 dB). A 4K frame decodes in one piece. `--tiny-decoder-mode` and the like have no effect then. Needs an Ampere or newer GPU. See [Speed and memory](performance.md#kernels-for-the-decoder-the-lq-projection-and-attention). |
+| `--lq-proj-dtype {fp16,bf16,int8,int4}` | `bf16` | LQ projection precision (`bf16`: the model dtype, as in the original). `fp16` and `int8` run on the same convolution kernels as `--decoder-kernel`, made from the FP32 weights: `fp16` is 1.6x and `int8` 3x as fast as the original's convolutions, with a relative error of 0.0003 and 0.003 against FP32. Both take the input pixels without BF16 rounding. `int4`: the two convolutions as W4A4 matrix products like `--dit-quant w4a4` (15% faster than `int8`, relative error 0.04). |
+| `--dit-dtype {bf16,fp16}` | `bf16` | Working precision of the DiT (`bf16`: the original's), and of the Tiny Decoder without `--decoder-kernel`. `fp16` is much closer to an FP32 DiT (57.7 instead of 43.2 dB; with `--dit-quant int8` and `int8_block_sparse` 49.7 instead of 42.2 dB) and faster: 4K without `--dit-quant` runs 27% faster. |
+| `--dit-quant {none,int8,w4a4}` | `none` | The DiT's large Linear layers as quantized matrix products, with less VRAM and lower quality: `int8` (comfy-kitchen INT8, about 17% faster) or `w4a4` (INT4 weights and activations, another 6% faster and less precise: about 30 dB against an FP32 DiT; see [Speed-first options](performance.md#speed-first-options)). |
+| `--attn-kernel NAME` | `auto` | Adds to the original backends (`auto`, `sdpa`, `block_sparse`, `triton_block_sparse`): `int8_block_sparse` (scores, weighted sums and the KV cache in INT8, with the learned mask; 2.9x `block_sparse`'s speed, half the KV memory) and `fp16_block_sparse` (only with `--dit-dtype fp16`, whose `auto` it is; 1.6x `block_sparse`'s speed and closer to FP32). |
 | `--video-codec NAME` | `libx264` | `libx264` / `h264_nvenc` (H.264), `libx265` / `hevc_nvenc` (HEVC), `av1_nvenc` (AV1, RTX 40 and newer), `libsvtav1` (AV1 on the CPU, needs an ffmpeg with libsvtav1), `ffv1` (lossless, `.mkv`). The default is the original's (until 2026-12-22 `hevc_nvenc`). Each codec's defaults are in [Output encoding](#output-encoding). |
 | `--video-preset NAME` | per codec (`veryfast` for libx264) | `p1`-`p7` for NVENC (default `p4`), `ultrafast`-`placebo` for x264 / x265 (default `veryfast` / `fast`), `0` (slowest)-`13` for libsvtav1 (default `8`). |
 | `--video-quality N` | per codec (`25` for libx264) | CQ for NVENC (0-51, `av1_nvenc` 0-63; default `h264_nvenc` 26, `hevc_nvenc` 28, `av1_nvenc` 33), CRF for x264 / x265 (default 25 / 27), integer CRF 0-63 for libsvtav1 (default 32); lower is higher quality and larger. |
@@ -401,27 +388,37 @@ Options that have no effect with the others given (`--decoder-int8` without `--d
 | `--x264-params STR` | empty | `key=value:key=value` x264 parameters, passed as given (no built-in tuning since 2026-12-22). |
 | `--svtav1-params STR` | empty | Extra `key=value:key=value` SVT-AV1 parameters (e.g. `film-grain=8`, `lp=4`); they override the built-in tune and tuning. libsvtav1 does not take `--video-threads`. |
 | `--audio-fallback {stop,flac,alac,pcm,aac}` | `stop` | When the source audio cannot be copied into the output container as it is (DVD LPCM into `.mp4` / `.mkv` / `.mov`, TrueHD into `.mp4` / `.mov`, FLAC / Opus into `.mov`): `stop` before inference starts (checked by writing a second of it while the model loads), or convert it to FLAC (lossless, not into `.mov`), ALAC (lossless), PCM (lossless, 16 or 24-bit as the source) or AAC 320 kb/s. Audio that can be copied is always copied. |
+| `--no-audio` | off | Write the video only, straight to the output: the source audio is neither checked nor copied. |
 | `--nvenc-options STR` | empty | Extra raw ffmpeg options for `hevc_nvenc` / `h264_nvenc` / `av1_nvenc`, e.g. `"-bf 3 -rc-lookahead 48"`; they override the built-in options, `-tune` and the quality included. |
 | `--progress-json` | off | Also print machine-readable `@@progress {json}` lines (`start`, `chunk`, `done`, `temporary`) and stop like Ctrl+C on a `cancel` line on stdin. |
+
+## Removed options
+
+Removed on 2026-12-25, with what to use instead:
+
+| Removed | Instead |
+|---|---|
+| `--decoder-tensorrt`, `--decoder-int8`, `--decoder-int8-all` | `--decoder-kernel int8` (faster, more precise, no engine to build) |
+| `--decoder-fusion`, `--decoder-dtype` | `--decoder-kernel fp16` |
+| `--attn-kernel sage_block_sparse`, `--attn-kernel sol_attn` | `--attn-kernel int8_block_sparse` |
+| `--dit-quant fp8` | `--dit-quant int8` |
+| `--fast-norm` | nothing: `--dit-quant w4a4` includes what it was good for |
+| `--pin-host-memory`, `--kv-resident-layers`, `--sliding-local-range` | nothing: their defaults were the best setting |
+
+The folder `ckpts/tensorrt` is no longer used and can be deleted.
 
 ## Attention backends
 
 The original backends (`block_sparse`, `triton_block_sparse`, `--hardware-profile
 generic` for SDPA) are described in the
-[original README](README_ORIGINAL.md#attention-backend-examples). This fork adds:
+[original README](README_ORIGINAL.md#attention-backend-examples). This fork adds
+two with the same learned sparse mask.
 
-Try comfy-kitchen's Sol-Attn instead of the learned sparse mask (this fork,
-experimental, see [Speed and memory](performance.md)):
-
-```bash
-python -m inference.run_stream ... \
-    --attn-kernel sol_attn
-```
-
-Use the SageAttention-style INT8 kernel with the learned sparse mask (this
-fork, faster, output changes slightly):
+INT8 products, and the KV cache in INT8 (the fastest; the DiT in BF16 or FP16):
 
 ```bash
 python -m inference.run_stream ... \
-    --attn-kernel sage_block_sparse
+    --attn-kernel int8_block_sparse
 ```
+
+FP16 products (`fp16_block_sparse`), which `--dit-dtype fp16` uses by default.

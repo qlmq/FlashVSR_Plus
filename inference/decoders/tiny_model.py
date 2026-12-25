@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Modified from the original FlashVSR+ (2026): cuDNN fused conv + ReLU and conv + add + ReLU,
-#   optional TensorRT step runner (step_runner).
 """
 Tiny AutoEncoder for Hunyuan Video (Decoder-only, pruned)
 - Inference-only BF16 decoder executor
@@ -37,39 +35,6 @@ class IdentityConv2d(nn.Conv2d):
 def conv(n_in, n_out, **kwargs):
     return nn.Conv2d(n_in, n_out, 3, padding=1, **kwargs)
 
-# cuDNN fused epilogues (conv + ReLU, conv + residual add + ReLU) for the
-# BF16/FP16 CUDA path: about 13% faster decoding. Not bit-identical: cuDNN picks
-# other convolution algorithms for the fused calls, and the residual is added
-# before rounding. Against an FP32 decode the result is slightly closer than the
-# unfused BF16 path (59.4 vs 58.9 dB). Off by default; run_stream --decoder-fusion enables it.
-FUSE_CONV_RELU = False
-
-
-def _fusable(x, conv) -> bool:
-    return (
-        FUSE_CONV_RELU
-        and x.is_cuda
-        and x.dtype in (torch.float16, torch.bfloat16)
-        and isinstance(conv, nn.Conv2d)
-        and conv.groups == 1
-        and conv.padding_mode == "zeros"
-        and isinstance(conv.padding, tuple)
-    )
-
-
-def _conv_relu(conv, x):
-    return torch.cudnn_convolution_relu(
-        x, conv.weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups
-    )
-
-
-def _conv_add_relu(conv, x, residual):
-    return torch.cudnn_convolution_add_relu(
-        x, conv.weight, residual, 1.0, conv.bias,
-        conv.stride, conv.padding, conv.dilation, conv.groups,
-    )
-
-
 class Clamp(nn.Module):
     def forward(self, x):
         return torch.tanh(x / 3) * 3
@@ -85,11 +50,6 @@ class MemBlock(nn.Module):
         self.skip = nn.Conv2d(n_in, n_out, 1, bias=False) if n_in != n_out else nn.Identity()
         self.act = nn.ReLU(inplace=False)
     def forward(self, x, past):
-        first, _, second, _, third = self.conv
-        if _fusable(x, first):
-            hidden = _conv_relu(first, torch.cat([x, past], 1))
-            hidden = _conv_relu(second, hidden)
-            return _conv_add_relu(third, hidden, self.skip(x))
         return self.act(self.conv(torch.cat([x, past], 1)) + self.skip(x))
 
 class TPool(nn.Module):
@@ -253,13 +213,6 @@ def apply_model_with_memblocks(
                     NT, C_, H_, W_ = xt.shape
                     for xt_next in reversed(xt.view(N, b.stride*C_, H_, W_).chunk(b.stride, 1)):
                         work_queue.appendleft(TWorkItem(xt_next, i + 1))
-                elif (
-                    i + 1 < len(model)
-                    and isinstance(model[i + 1], nn.ReLU)
-                    and _fusable(xt, b)
-                ):
-                    # Conv2d followed by ReLU: one fused cuDNN call (see FUSE_CONV_RELU).
-                    work_queue.appendleft(TWorkItem(_conv_relu(b, xt), i + 2))
                 else:
                     xt = _apply_block(b, (xt,))
                     work_queue.appendleft(TWorkItem(xt, i + 1))
@@ -326,9 +279,6 @@ class TAEHV(nn.Module):
         # Initialize decoder mem state
         self.mem = [None] * len(self.decoder)
         self.use_channels_last = False
-        # Optional replacement for the serial executor (TensorRTDecoderRunner):
-        # step_runner(x_ntchw, mem) -> (frames_ntchw, mem).
-        self.step_runner = None
 
     @staticmethod
     def _apply_identity_deepen(decoder: nn.Sequential, how_many_each=1, k=3) -> nn.Sequential:
@@ -369,17 +319,14 @@ class TAEHV(nn.Module):
         if cond is not None:
             x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
 
-        if self.step_runner is not None and not parallel:
-            x, self.mem = self.step_runner(x, self.mem)
-        else:
-            x, self.mem = apply_model_with_memblocks(
-                self.decoder,
-                x,
-                parallel,
-                show_progress_bar,
-                mem=self.mem,
-                channels_last=self.use_channels_last,
-            )
+        x, self.mem = apply_model_with_memblocks(
+            self.decoder,
+            x,
+            parallel,
+            show_progress_bar,
+            mem=self.mem,
+            channels_last=self.use_channels_last,
+        )
 
         if trim_flag:
             return x[:, self.frames_to_trim:]

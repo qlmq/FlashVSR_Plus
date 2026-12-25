@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): sol_attn and sage_block_sparse kernel registration.
+# Modified from the original FlashVSR+ (2026): fp16_block_sparse and int8_block_sparse, no copy of
+#   Q, K and V for block_sparse_attn.
 from __future__ import annotations
 
 import importlib
@@ -15,9 +16,11 @@ SUPPORTED_KERNELS = {
     "flash_attn3",
     "block_sparse",
     "triton_block_sparse",
-    "sol_attn",
-    "sage_block_sparse",
+    "fp16_block_sparse",
+    "int8_block_sparse",
 }
+# These take the unflattened windows of the stream (forward_stream).
+STREAM_KERNELS = {"triton_block_sparse", "fp16_block_sparse", "int8_block_sparse"}
 
 
 @lru_cache(maxsize=None)
@@ -35,8 +38,8 @@ def attention_kernel_status() -> dict[str, bool]:
         "flash_attn3": _optional_module("flash_attn_interface") is not None,
         "block_sparse": _optional_module("block_sparse_attn") is not None,
         "triton_block_sparse": _optional_module("flashvsr_attn") is not None,
-        "sol_attn": _optional_module("comfy_kitchen") is not None,
-        "sage_block_sparse": _optional_module("triton") is not None,
+        "fp16_block_sparse": True,
+        "int8_block_sparse": True,
     }
 
 
@@ -216,7 +219,7 @@ def run_attention(
         # layout directly. Each entry represents one 128-token window.
         return _run_block_sparse(q, k, v, block_mask)
 
-    if kernel in {"triton_block_sparse", "sol_attn", "sage_block_sparse"}:
+    if kernel in STREAM_KERNELS:
         raise ValueError(
             f"{kernel} accepts the unflattened stream window layout; "
             "call it through forward_stream()"

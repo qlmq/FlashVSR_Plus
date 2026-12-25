@@ -1,7 +1,6 @@
-# Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, INT8 / FP8
-#   (--dit-quant) and KV options, timing report, progress events for front ends, sage_block_sparse kernel choice,
-#   input read-ahead started before model loading, start-up checks and large imports run while the
-#   model loads.
+# Modified from the original FlashVSR+ (2026): tiling, encoder, output path / size, kernels, precision
+#   and quantization, KV options, timing report, progress events for front ends, input read-ahead,
+#   start-up checks and large imports while the model loads.
 from __future__ import annotations
 
 import argparse
@@ -93,13 +92,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--attn-kernel",
-        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse", "sol_attn",
-                 "sage_block_sparse"],
+        choices=["auto", "sdpa", "block_sparse", "triton_block_sparse", "fp16_block_sparse",
+                 "int8_block_sparse"],
         default="auto",
         help="override the causal/sparse stream attention backend "
-        "(sol_attn: experimental comfy-kitchen Sol-Attn, approximates the learned mask; "
-        "sage_block_sparse: SageAttention-style INT8 QK / FP16 PV Triton kernel with the "
-        "learned mask, DiT about 13%% faster, output changes slightly)",
+        "(int8_block_sparse: the products and the KV cache in INT8, 2.9x the speed of block_sparse "
+        "with half the KV memory and transfers, output changes slightly; fp16_block_sparse: only "
+        "with --dit-dtype fp16, whose auto it is, 1.6x the speed, closer to FP32 than block_sparse)",
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
@@ -201,10 +200,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="process the DiT FFN in token slabs of this size to bound VRAM; 0 disables. "
-             "Default: 32768 with --full-frame (about 130k tokens per chunk), otherwise 0 "
-             "like the original (tiles of up to 768x3840 have at most 46080 tokens; whole "
-             "slabs are a few %% faster). With --dit-quant int8 the slab size does not change the "
-             "output; with BF16 Linear layers it can by rounding (PSNR ~58 dB)",
+             "Default: 16384 with --dit-quant int8 (a slab that fits the GPU's L2 cache is a few "
+             "%% faster; the output is the same), else 32768 with --full-frame (about 130k tokens "
+             "per chunk), else 0 like the original. With BF16 Linear layers the slab size can "
+             "change the output by rounding (PSNR ~58 dB)",
     )
     # Attention reach (trades quality for speed; the defaults are the released model's).
     parser.add_argument(
@@ -216,11 +215,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--kv-cache-blocks", type=int, default=3,
         help="temporal KV cache length of the sparse (original) layers, in 2-frame "
              "latent blocks; smaller is faster and uses less RAM (default: 3)",
-    )
-    parser.add_argument(
-        "--sliding-local-range", type=int, default=3,
-        help="spatial window range of the sliding (turbo replacement) layers "
-             "(default: 3)",
     )
     parser.add_argument("--tile-height", type=int, default=1152,
                         help="tile height in output pixels, multiple of 128 (default: 1152)")
@@ -239,32 +233,18 @@ def build_parser() -> argparse.ArgumentParser:
                              "(default: 2949120 = 768x3840, fits 16 GB with --kv-prefetch)")
     parser.add_argument("--tile-overlap", type=int, default=32,
                         help="minimum overlap between tiles in pixels, multiple of 8 (default: 32)")
-    parser.add_argument("--decoder-tile-height", type=int, default=1152,
+    parser.add_argument("--decoder-tile-height", type=int,
                         help="decode regions taller/wider than this in overlapping sub-tiles to "
-                             "bound decoder VRAM; multiple of 128, 0 disables (default: 1152)")
-    parser.add_argument("--decoder-tile-width", type=int, default=2048,
-                        help="decoder sub-tile width, multiple of 128, 0 disables (default: 2048)")
+                             "bound decoder VRAM; multiple of 128, 0 disables (default: 1152, "
+                             "with --decoder-kernel 0)")
+    parser.add_argument("--decoder-tile-width", type=int,
+                        help="decoder sub-tile width, multiple of 128, 0 disables (default: 2048, "
+                             "with --decoder-kernel 0)")
     parser.add_argument("--decoder-tile-overlap", type=int, default=128,
                         help="minimum decoder sub-tile overlap in pixels, multiple of 8 (default: 128)")
     parser.add_argument("--color-correction-batch", type=int, default=4,
                         help="with --tile / --full-frame, frames per GPU batch of the --cf color "
                              "correction on the merged frames (default: 4)")
-    parser.add_argument(
-        "--pin-host-memory",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="with --tile / --full-frame, keep the caches parked in host RAM in page-locked "
-             "memory for faster transfers (default: true)",
-    )
-    parser.add_argument(
-        "--kv-resident-layers",
-        type=int,
-        default=0,
-        metavar="N",
-        help="with --tile / --full-frame, keep the KV cache of the first N DiT layers "
-             "(of 30) on the GPU for every tile instead of host memory: less RAM and "
-             "fewer transfers for more VRAM (default: 0, numerically identical)",
-    )
     parser.add_argument(
         "--decoder-mem-resident",
         type=_resident_count,
@@ -273,7 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --tile / --full-frame, keep the decoder's temporal memory of the first N "
              "decoder sub-tiles (or all) on the GPU between chunks instead of host memory: "
              "faster for 0.5 GiB (4K tiles) to 0.74 GiB (FHD, 4K full frame) of VRAM per "
-             "sub-tile; auto: as many as keep the whole GPU (encoder, desktop and other "
+             "sub-tile, with --decoder-kernel for a whole 4K frame 2.6 (fp16) or 1.3 GiB (int8); "
+             "auto: as many as keep the whole GPU (encoder, desktop and other "
              "programs included) below 90%% of its memory (default: auto, numerically identical)",
     )
     parser.add_argument(
@@ -302,78 +283,41 @@ def build_parser() -> argparse.ArgumentParser:
              "math, but the result differs by rounding (default: false)",
     )
     parser.add_argument(
-        "--fast-norm",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="run the DiT RMSNorm as a fused Triton kernel (about 6%% faster; rare 1-ulp "
-             "BF16 differences, so not bit-identical; --no-fast-norm for the exact "
-             "original numerics); with --dit-quant int8 the LayerNorm + modulation in front of the "
-             "INT8 layers also run inside the activation quantizer (DiT about 5%% faster) "
-             "(default: false)",
-    )
-    parser.add_argument(
-        "--decoder-fusion",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="run the Tiny Decoder's conv + ReLU and conv + residual + ReLU as fused "
-             "cuDNN calls (about 13%% faster decoding; not bit-identical, slightly "
-             "closer to FP32) (default: false)",
-    )
-    parser.add_argument(
-        "--decoder-dtype",
-        choices=("fp16", "bf16"),
-        default="bf16",
-        help="Tiny Decoder precision; bf16 is the original (the model dtype); fp16 is as "
-             "fast and much closer to an FP32 decode; --decoder-tensorrt always uses fp16 "
-             "(default: bf16)",
-    )
-    parser.add_argument(
-        "--decoder-int8",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="with --decoder-tensorrt: run the decoder's MemBlock convolutions (its three "
-             "lower-resolution levels, about 70%% of its work) as INT8; faster, lower quality. "
-             "The first job calibrates the activation ranges (ckpts/tensorrt) and uses FP16; "
-             "INT8 engines are built and used from the next job on (default: false)",
-    )
-    parser.add_argument(
-        "--decoder-int8-all",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="with --decoder-tensorrt: run every decoder convolution as INT8, including the "
-             "full-resolution layers; faster than --decoder-int8 but visibly softer (about "
-             "32.5 dB against FP32). Calibrated like --decoder-int8, with its own ranges "
-             "(default: false)",
+        "--decoder-kernel",
+        choices=("none", "fp16", "int8"),
+        default="none",
+        help="run the Tiny Decoder on this repository's convolution kernels instead of cuDNN, "
+             "without sub-tiles, made from its FP32 weights. fp16: 2.5x the speed and much closer to "
+             "an FP32 decode (70 dB); int8: 4.1x the speed (46 dB). Needs an Ampere (sm_80) or newer "
+             "GPU (default: none)",
     )
     parser.add_argument(
         "--lq-proj-dtype",
         choices=("fp16", "bf16", "int8", "int4"),
         default="bf16",
         help="LQ projection (the input-side conv stack) precision; bf16 is the original "
-             "(the model dtype); fp16 is as fast and much closer to FP32, and takes the "
-             "input pixels without rounding them through bf16; int8 is fp16 with the two "
-             "convolutions as INT8 GEMMs (dynamic per-tensor activation scales), about "
-             "2.4x faster there and less precise; int4 runs them as W4A4 GEMMs like "
+             "(the model dtype); fp16 and int8 run on this repository's convolution kernels, made "
+             "from the FP32 weights: fp16 is 1.6x as fast as bf16 and much closer to FP32; int8 is "
+             "3x as fast and nearly as close; int4 runs the convolutions as W4A4 GEMMs like "
              "--dit-quant w4a4 (faster, visibly less precise) (default: bf16)",
     )
     parser.add_argument(
-        "--decoder-tensorrt",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="run the Tiny Decoder through a TensorRT FP16 engine (about 27%% faster "
-             "decoding; needs the tensorrt package; the engine for each decoder tile size "
-             "is built once, about a minute, and cached in ckpts/tensorrt) (default: false)",
+        "--dit-dtype",
+        choices=("bf16", "fp16"),
+        default="bf16",
+        help="working precision of the DiT; bf16 is the original; fp16 is faster (its matrix "
+             "products and attention add up in FP16 what bf16 needs FP32 for) and much closer to "
+             "an FP32 DiT, also with --dit-quant int8. Without --decoder-kernel the Tiny Decoder "
+             "has it too (default: bf16)",
     )
     parser.add_argument(
         "--dit-quant",
-        choices=("none", "fp8", "int8", "w4a4"),
+        choices=("none", "int8", "w4a4"),
         default="none",
-        help="run the DiT's 240 large Linear layers as quantized GEMMs (experimental, "
-             "both save about 1.2 GiB of VRAM). int8: comfy-kitchen INT8 GEMMs (ConvRot, "
-             "per-channel weights; about 17%% faster, PSNR about 47 dB). fp8: e4m3 GEMMs "
-             "(Ada or newer; about 7%% faster, PSNR about 46 dB). w4a4: INT4 weights and "
-             "activations (Ampere or newer; GEMMs 10-15%% faster than int8, visibly noisier, "
-             "PSNR about 38 dB) (default: none)",
+        help="run the DiT's 240 large Linear layers as quantized GEMMs, with at least 1.2 GiB less "
+             "VRAM. int8: comfy-kitchen INT8 GEMMs (ConvRot, per-channel weights; about 17%% faster). "
+             "w4a4: INT4 weights and activations (Ampere or newer; another 6%% faster, less precise: "
+             "about 30 dB against an FP32 DiT) (default: none)",
     )
     parser.add_argument(
         "--no-audio", dest="audio", action="store_false",
@@ -431,37 +375,27 @@ def _watch_cancel() -> None:
 
 
 def _preload_modules(args: argparse.Namespace) -> None:
-    """Import the large packages the setup imports anyway on a thread, so
-    they load during the checks and the weight loading: comfy_kitchen (about
-    2 s, with torch._dynamo) and tensorrt. A failed import is ignored here;
-    the import where the package is used raises it again."""
-    names = []
-    if (args.dit_quant in ("int8", "w4a4") or args.lq_proj_dtype == "int4"
-            or args.attn_kernel == "sol_attn"):
-        names.append("comfy_kitchen")
-    if args.decoder_tensorrt:
-        names.append("tensorrt")
-    if not names:
+    """Import comfy_kitchen (about 2 s, with torch._dynamo) on a thread if the
+    setup is going to, so that it loads during the checks and the weight
+    loading. A failed import is ignored here; the import where the package is
+    used raises it again."""
+    if args.dit_quant != "int8":
         return
-    if "comfy_kitchen" in names:
-        # The DiT is built on the meta device, where the first random
-        # initialization imports this module and sympy (about 490 modules,
-        # 0.5 s); comfy_kitchen imports them too. Two threads importing the
-        # same modules at once can see one partly initialized, so this thread
-        # imports them first (the build would anyway).
-        try:
-            import torch.fx.experimental.symbolic_shapes  # noqa: F401
-        except ImportError:
-            pass
+    # The DiT is built on the meta device, where the first random
+    # initialization imports this module and sympy (about 490 modules,
+    # 0.5 s); comfy_kitchen imports them too. Two threads importing the
+    # same modules at once can see one partly initialized, so this thread
+    # imports them first (the build would anyway).
+    try:
+        import torch.fx.experimental.symbolic_shapes  # noqa: F401
+    except ImportError:
+        pass
 
     def load() -> None:
-        import importlib
-
-        for name in names:
-            try:
-                importlib.import_module(name)
-            except Exception:
-                pass
+        try:
+            import comfy_kitchen  # noqa: F401
+        except Exception:
+            pass
 
     threading.Thread(target=load, name="preload", daemon=True).start()
 
@@ -504,21 +438,19 @@ def _ignored_options(args: argparse.Namespace) -> list[str]:
             rules.append((given(*tile_only), "with --full-frame (the frame is one tile)"))
         elif not args.tile_auto:
             rules.append((given("tile_max_pixels"), "without --tile-auto"))
-        if args.kv_prefetch and not args.pin_host_memory:
-            rules.append(("--kv-prefetch", "with --no-pin-host-memory"))
     else:
         rules += [
             (given(*tile_only), "without --tile"),
             (given("decoder_tile_height", "decoder_tile_width", "decoder_tile_overlap",
-                   "pin_host_memory", "kv_prefetch", "kv_resident_layers",
-                   "color_correction_batch"),
+                   "kv_prefetch", "color_correction_batch"),
              "without --tile / --full-frame"),
             (given("decoder_mem_resident"),
              "without --tile / --full-frame (the decoder memory moves to host memory once per "
              "--decode-every segment)"),
         ]
-    if not args.decoder_tensorrt:
-        rules.append((given("decoder_int8", "decoder_int8_all"), "without --decoder-tensorrt"))
+    if args.decoder_kernel != "none":
+        rules.append((given("tiny_decoder_mode", "serial_tiny_decoder", "tiny_decoder_channels_last"),
+                      "with --decoder-kernel"))
     if not args.color_correction:
         rules.append((given("color_correction_levels", "color_correction_chunk_size",
                             *(("color_correction_batch",) if split else ())), "without --cf"))
@@ -639,8 +571,10 @@ def _total_ram_gib() -> float | None:
 
 
 OUTPUT_SUFFIX = "-flashvsrp"
-# FFN token slab size used with --full-frame unless --ffn-chunk-tokens is given
-# (a 4K frame is ~130k tokens per chunk; whole-chunk FFN would need ~2 GB more).
+# FFN token slab sizes unless --ffn-chunk-tokens is given. INT8: the GEMM reads its input many
+# times; where that and the weights fit the L2 cache the FFN is 6 to 9% faster. --full-frame: a 4K
+# frame is ~130k tokens per chunk; whole-chunk FFN would need ~2 GB more.
+INT8_FFN_CHUNK_TOKENS = 16384
 FULL_FRAME_FFN_CHUNK_TOKENS = 32768
 
 
@@ -730,10 +664,10 @@ def main() -> None:
     started = time.perf_counter()
     args = parse_args()
     if args.tile or args.full_frame:
-        # Read when CUDA first allocates. Without it the TensorRT decoder's
-        # multi-GiB workspace and the DiT's buffers fragment the cache: 4K
-        # full frame reserved 14.6 GiB for an 11.1 GiB peak (11.5 GiB with
-        # it), same speed and output. Not without tiles: running out of
+        # Read when CUDA first allocates. Without it the decoder's scratch
+        # memory and the DiT's buffers fragment the cache: 4K full frame
+        # once reserved 14.6 GiB for an 11.1 GiB peak (11.5 GiB with it),
+        # same speed and output. Not without tiles: running out of
         # memory there raises a RuntimeError (cuMemSetAccess) instead of
         # torch.OutOfMemoryError and leaves the allocator unusable, so the
         # Tiny Decoder's parallel-to-serial fallback (auto mode, the
@@ -764,6 +698,7 @@ def main() -> None:
     tiny_decoder_mode = (
         "serial" if args.serial_tiny_decoder else args.tiny_decoder_mode
     )
+    kernel = None if args.decoder_kernel == "none" else args.decoder_kernel
     config = stream_config_for_mode(
         args.mode,
         device=args.device,
@@ -783,15 +718,14 @@ def main() -> None:
         color_correction_chunk_size=args.color_correction_chunk_size,
         ffn_chunk_tokens=(
             args.ffn_chunk_tokens if args.ffn_chunk_tokens is not None
+            else INT8_FFN_CHUNK_TOKENS if args.dit_quant == "int8"
             else FULL_FRAME_FFN_CHUNK_TOKENS if args.full_frame else 0
         ),
         sparse_topk_ratio=args.sparse_topk_ratio,
         sparse_kv_ratio=float(args.kv_cache_blocks),
-        sliding_local_range=args.sliding_local_range,
-        decoder_dtype=args.decoder_dtype,
-        decoder_tensorrt=args.decoder_tensorrt,
-        decoder_int8=args.decoder_int8,
-        decoder_int8_all=args.decoder_int8_all,
+        decoder_kernel=kernel,
+        lq_projection_kernel=args.lq_proj_dtype if args.lq_proj_dtype in ("fp16", "int8") else None,
+        dit_dtype=args.dit_dtype,
         tiling=TilingConfig(
             enabled=args.tile or args.full_frame,
             full_frame=args.full_frame,
@@ -801,12 +735,13 @@ def main() -> None:
             auto_max_pixels=args.tile_max_pixels,
             min_overlap=args.tile_overlap,
             color_batch_frames=args.color_correction_batch,
-            pin_memory=args.pin_host_memory,
             kv_prefetch=args.kv_prefetch,
-            kv_resident_layers=args.kv_resident_layers,
             decoder_mem_resident=args.decoder_mem_resident,
-            decoder_tile_height=args.decoder_tile_height,
-            decoder_tile_width=args.decoder_tile_width,
+            # The kernels work in bands of lines: a frame of any size in one piece.
+            decoder_tile_height=(args.decoder_tile_height if args.decoder_tile_height is not None
+                                 else 0 if kernel else 1152),
+            decoder_tile_width=(args.decoder_tile_width if args.decoder_tile_width is not None
+                                else 0 if kernel else 2048),
             decoder_min_overlap=args.decoder_tile_overlap,
         ),
     )
@@ -868,78 +803,41 @@ def main() -> None:
         if config.tiling.enabled:
             early_input = open_tiled_input(config, request)
         kernels = []
-        if args.fast_norm:
-            from models.fast_paths import enable_fast_rmsnorm
+        # Compiled now rather than in the first chunk (1.8 s the first time, then found on disk).
+        if config.attn_kernel == "int8_block_sparse":
+            from models.attention_backends import int8
 
-            enable_fast_rmsnorm()
-            kernels.append(f"RMSNorm {console.paint('fused (Triton)', '32')}")
-        else:
-            kernels.append("RMSNorm standard")
+            int8.compile_kernels(torch.float16 if args.dit_dtype == "fp16" else torch.bfloat16)
+        elif config.attn_kernel == "fp16_block_sparse":
+            from models.attention_backends import fp16
+
+            fp16.compile_kernels()
+        pipeline.bundle.denoiser.fp16_sums = args.dit_dtype == "fp16"
         if args.cross_attn_dedup:
             from models.attention import CrossAttention
 
             CrossAttention.dedup_context = True
             kernels.append(f"cross-attention {console.paint('deduplicated prompt', '32')}")
-        from inference.decoders import tiny_model
-
-        tiny_model.FUSE_CONV_RELU = args.decoder_fusion
-        if args.decoder_tensorrt:
-            precision = "FP16"
-            if args.decoder_int8 or args.decoder_int8_all:
-                from inference.decoders.trt_engine import int8_calibrated
-
-                calibrated = int8_calibrated(pipeline.bundle.decoder.module,
-                                             all_layers=args.decoder_int8_all)
-                kind = "INT8 (all layers)" if args.decoder_int8_all else "INT8"
-                precision = kind if calibrated else f"FP16 (calibrating {kind})"
-            kernels.append(f"decoder {console.paint('TensorRT ' + precision, '32')}")
+        if kernel:
+            # Compiled now (1.5 s the first time, then found in the driver's cache).
+            pipeline.bundle.decoder.prepare()
+            kernels.append(f"decoder {console.paint(f'kernel {kernel.upper()}', '32')}")
         else:
-            kernels.append(
-                f"decoder {args.decoder_dtype} conv {console.paint('fused (cuDNN)', '32')}"
-                if args.decoder_fusion else f"decoder {args.decoder_dtype} conv standard"
-            )
+            kernels.append("decoder cuDNN")
         projection = getattr(pipeline.bundle.denoiser, "LQ_proj_in", None)
-        if args.lq_proj_dtype in ("fp16", "int8", "int4") and projection is not None:
+        if args.lq_proj_dtype == "int4" and projection is not None:
             model_dtype = next(projection.parameters()).dtype
-            if model_dtype != torch.float16:
-                projection.use_compute_dtype(torch.float16, model_dtype)
-            if args.lq_proj_dtype in ("int8", "int4"):
-                bits = 4 if args.lq_proj_dtype == "int4" else 8
-                projection.use_int8_convs(bits)
-                kernels.append(f"LQ projection {console.paint(f'INT{bits} conv', '32')}")
-            else:
-                kernels.append(f"LQ projection {console.paint('fp16', '32')}")
-        if args.dit_quant == "int8":
-            from models.fast_paths import convert_dit_linears_to_int8
+            projection.use_compute_dtype(torch.float16, model_dtype)
+            projection.use_int4_convs()
+        if args.lq_proj_dtype != "bf16" and projection is not None:
+            name = "INT4 conv" if args.lq_proj_dtype == "int4" else f"kernel {args.lq_proj_dtype.upper()}"
+            kernels.append(f"LQ projection {console.paint(name, '32')}")
+        if args.dit_quant != "none":
+            from models.quant_linear import quantize_dit_linears
 
-            converted = convert_dit_linears_to_int8(pipeline.bundle.denoiser)
-            kernels.append(console.paint(f"INT8 {converted} DiT Linear layers (experimental)", "33"))
-            if args.fast_norm:
-                from models.int8_norm import enable_int8_layernorm_fusion
-
-                problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
-                if problem is None:
-                    kernels.append(f"LayerNorm+INT8 quantize {console.paint('fused (Triton)', '32')}")
-                else:
-                    warnings.append(f"LayerNorm is not fused into the INT8 quantizer: {problem}")
-        if args.dit_quant == "w4a4":
-            from models.fast_paths import convert_dit_linears_to_w4a4
-
-            converted = convert_dit_linears_to_w4a4(pipeline.bundle.denoiser)
-            kernels.append(console.paint(f"W4A4 {converted} DiT Linear layers (experimental)", "33"))
-            if args.fast_norm:
-                from models.int8_norm import enable_int8_layernorm_fusion
-
-                problem = enable_int8_layernorm_fusion(pipeline.bundle.denoiser)
-                if problem is None:
-                    kernels.append(f"LayerNorm+INT4 quantize {console.paint('fused (Triton)', '32')}")
-                else:
-                    warnings.append(f"LayerNorm is not fused into the INT4 quantizer: {problem}")
-        if args.dit_quant == "fp8":
-            from models.fast_paths import convert_dit_linears_to_fp8
-
-            converted = convert_dit_linears_to_fp8(pipeline.bundle.denoiser)
-            kernels.append(console.paint(f"FP8 {converted} DiT Linear layers (experimental)", "33"))
+            converted = quantize_dit_linears(pipeline.bundle.denoiser, args.dit_quant)
+            name = f"{args.dit_quant.upper()} {converted} DiT Linear layers"
+            kernels.append(console.paint(name, "32"))
         torch.cuda.synchronize(device)
         console.live(None)
         console.row(
@@ -1032,9 +930,6 @@ def main() -> None:
         torch.cuda.synchronize(device)
         finished_ok = True
         bar.produced = max(bar.produced, result.frames)
-        finish_calibration = getattr(pipeline.bundle.decoder, "finish_calibration", None)
-        if finish_calibration is not None:
-            finish_calibration()
     finally:
         bar.close(finished=finished_ok)
     finished = time.perf_counter()

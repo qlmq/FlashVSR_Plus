@@ -1,4 +1,5 @@
-# Modified from the original FlashVSR+ (2026): partition_heads can convert dtype in its copy.
+# Modified from the original FlashVSR+ (2026): partition_heads into a given tensor, windows straight
+#   to token order, the parts of the stream mask that do not depend on Q and K kept.
 from __future__ import annotations
 
 import math
@@ -40,14 +41,12 @@ def partition_heads(
     value: torch.Tensor,
     token_shape: tuple[int, int, int],
     window: tuple[int, int, int],
-    dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, tuple[int, int, int], tuple[int, int, int]]:
     """Partition [B,H,S,D] into [B,H,num_blocks,block_tokens,D].
 
-    ``dtype`` converts in the same copy (one rounding, like ``.to`` after).
-    ``out`` ([B,H,num_blocks,block_tokens,D] of the result dtype, contiguous
-    over blocks, tokens and D) receives the result instead of a new tensor.
+    ``out`` ([B,H,num_blocks,block_tokens,D], contiguous over blocks, tokens
+    and D) receives the result instead of a new tensor.
     """
     batch, heads, tokens, dim = value.shape
     frames, height, width = token_shape
@@ -70,10 +69,7 @@ def partition_heads(
     if out is not None:
         out.view(value.shape).copy_(value)
         return out, (fp, hp, wp), (nf, nh, nw)
-    if dtype is None or dtype == value.dtype:
-        value = value.contiguous()
-    else:
-        value = torch.empty(value.shape, dtype=dtype, device=value.device).copy_(value)
+    value = value.contiguous()
     return value.view(batch, heads, nf * nh * nw, wf * wh * ww, dim), (fp, hp, wp), (nf, nh, nw)
 
 
@@ -439,6 +435,7 @@ def build_stream_sparse_layout(
     temporal_block_size: int,
     local_range: int | None,
     is_sparse: bool = True,
+    k_pooled: torch.Tensor | None = None,
 ) -> StreamSparseAttentionLayout:
     """Block-causal draft mask/cache policy used by FlashVSR 1.1 stream.
 
@@ -447,6 +444,9 @@ def build_stream_sparse_layout(
     mask is required inside that block. Cached context is bounded in complete
     temporal windows; retaining only the last few raster-ordered spatial
     windows causes severe regional flicker.
+
+    ``k_pooled``: the FP32 mean of each key window if the caller has it;
+    ``k_windows`` then only tells the shape.
     """
     if q_windows.shape[:2] != k_windows.shape[:2]:
         raise ValueError("stream q/k batch and head dimensions must match")
@@ -473,7 +473,8 @@ def build_stream_sparse_layout(
     )
     if is_sparse and not keeps_all:
         q_pooled = q_windows.mean(dim=3, dtype=torch.float32)
-        k_pooled = k_windows.mean(dim=3, dtype=torch.float32)
+        if k_pooled is None:
+            k_pooled = k_windows.mean(dim=3, dtype=torch.float32)
         scores = torch.einsum("bhqd,bhkd->bhqk", q_pooled, k_pooled)
         scores = scores / math.sqrt(head_dim)
         # The grouped selector ranks per-query softmax probabilities. Keep
@@ -502,3 +503,39 @@ def build_stream_sparse_layout(
         key_blocks,
     )
     return StreamSparseAttentionLayout(block_mask, keep, block_tokens)
+
+
+def _packed_mask(block_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[B,H,Qb,Kb] bool -> per-row counts [B*H,Qb] and selected key indices [B*H,Qb,Kb]."""
+    batch, heads, query_blocks, key_blocks = block_mask.shape
+    flat = block_mask.reshape(batch * heads, query_blocks, key_blocks).bool()
+    counts = flat.sum(dim=-1, dtype=torch.int32)
+    # Stable sort puts the selected key blocks first, in ascending order,
+    # without a host synchronization.
+    order = torch.sort((~flat).to(torch.uint8), dim=-1, stable=True).indices
+    return counts.contiguous(), order.to(torch.int32).contiguous()
+
+
+_STATIC_PACKED: dict = {}
+
+
+def packed_mask(block_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """A block mask as the kernels read it: ``(counts, indices, step)``, step being the
+    distance between two (batch, head)s' masks.
+
+    A mask broadcast over heads (and batch) is the static candidate mask of
+    ``build_stream_sparse_layout``, the same object on every call for one
+    shape: it is packed once, for one head only (full-frame 4K: 12 MB instead
+    of 125 MB per shape), and the kernel reads it with a step of 0.
+    """
+    # A batch of one keeps its own stride after expand(), so only the head
+    # stride tells a broadcast mask apart. The entry keeps the mask alive, so
+    # its id is not reused while cached.
+    if block_mask.stride(1) == 0 and (block_mask.stride(0) == 0 or block_mask.shape[0] == 1):
+        entry = _STATIC_PACKED.get(id(block_mask))
+        if entry is None or entry[0] is not block_mask:
+            counts, order = _packed_mask(block_mask[:1, :1])
+            entry = _STATIC_PACKED[id(block_mask)] = (block_mask, counts, order)
+        return entry[1], entry[2], 0
+    counts, order = _packed_mask(block_mask)
+    return counts, order, 1
